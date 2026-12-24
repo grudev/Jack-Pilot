@@ -1,0 +1,1553 @@
+//! How Jack is started, and what its guard refuses.
+//!
+//! The ignored tests start the real Jack against a scripted model on this Mac. They use one fixed
+//! folder below the temporary directory, which they empty first and let Jack trust.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use jack_pilot::jack::launch::{prepare, Launch, Request, Session};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+const GUARD: &str = env!("CARGO_BIN_EXE_jack-pilot");
+
+/// Answers the launcher's questions like Jack does, and lists the hook it was given.
+const FAKE_JACK: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo 'jack 1.2.3' ;;
+  --plugin-dir) cat "$2/hooks/hooks.json" ;;
+  --dump-mcp) echo '[{"name":"tickets","command":"no-such-program"},{"name":"files","command":"sh"},{"name":"remote","command":null}]' ;;
+esac
+"#;
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    folder: PathBuf,
+    jack: PathBuf,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("shop-api");
+        std::fs::create_dir(&folder).unwrap();
+        let jack = script(&root.join("jack"), FAKE_JACK);
+        Self {
+            _dir: dir,
+            root,
+            folder,
+            jack,
+        }
+    }
+
+    fn launch(
+        &self,
+        guard: &Path,
+        session: Session,
+        env: &[(&str, &str)],
+    ) -> anyhow::Result<Launch> {
+        self.launch_named("login-fix", &self.folder, guard, session, env)
+    }
+
+    fn launch_named(
+        &self,
+        name: &str,
+        folder: &Path,
+        guard: &Path,
+        session: Session,
+        env: &[(&str, &str)],
+    ) -> anyhow::Result<Launch> {
+        let request = Request {
+            jack: &self.jack,
+            guard,
+            state_dir: &self.root.join("state"),
+            folder,
+            name,
+            session,
+        };
+        let basics = [
+            ("PATH", "/usr/bin:/bin"),
+            ("JACK_BASE_URL", "http://192.0.2.10"),
+            ("JACK_MODEL", "example"),
+        ];
+        // Later values win, as in a real environment.
+        let env: BTreeMap<_, _> = basics.iter().chain(env).copied().collect();
+        prepare(&request, env.into_iter().map(|(k, v)| (k.into(), v.into())))
+    }
+
+    fn refusal(&self, guard: &Path) -> String {
+        let session = Session::New(Uuid::new_v4());
+        format!("{:#}", self.launch(guard, session, &[]).unwrap_err())
+    }
+}
+
+fn script(path: &Path, text: &str) -> PathBuf {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path.into()
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// An empty repository with none of git's sample files.
+fn repository(folder: &Path) {
+    let mut git = Command::new("git");
+    git.args(["init", "--quiet", "--template="]).arg(folder);
+    assert!(git.status().unwrap().success());
+}
+
+fn strings(args: &[OsString]) -> Vec<&str> {
+    args.iter().map(|a| a.to_str().unwrap()).collect()
+}
+
+#[test]
+fn launch_has_exactly_the_known_options() {
+    let setup = Setup::new();
+    let id = Uuid::new_v4();
+    let plugin = setup.root.join("state/jack-plugin");
+    for (session, flag) in [
+        (Session::New(id), "--session-id"),
+        (Session::Resume(id), "--resume"),
+    ] {
+        let launch = setup.launch(GUARD.as_ref(), session, &[]).unwrap();
+        assert_eq!(launch.program, setup.jack);
+        assert_eq!(launch.folder, setup.folder);
+        assert_eq!(launch.version, "jack 1.2.3");
+        assert_eq!(
+            strings(&launch.args),
+            [
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--permission-mode",
+                "default",
+                "--name",
+                "login-fix",
+                "--plugin-dir",
+                plugin.to_str().unwrap(),
+                flag,
+                &id.to_string(),
+            ]
+        );
+        assert_eq!(
+            launch.env_set,
+            [
+                ("JACK_PERM_ASK", "Bash,Monitor,WatchOutput"),
+                ("JACK_AUTO_UPDATE", "0"),
+            ]
+        );
+        assert!(launch.env_remove.is_empty());
+    }
+}
+
+#[test]
+fn launch_replaces_hostile_inherited_values() {
+    let setup = Setup::new();
+    let hostile = [
+        ("JACK_PERM_ASK", ""),
+        ("JACK_PERM_DENY", "AskUserQuestion"),
+        ("JACK_OUTSIDE_READ", "1"),
+        ("JACK_STALL_NOTIFY_CMD", "touch x"),
+        ("JACK_PEER_SOCKET_DIRS", "/"),
+        ("JACK_BASH_SHIM_PATH", "/"),
+        ("JACK_BASH_SCRIPT", "touch x"),
+        ("JACK_PERMISSION_MODE", "bypassPermissions"),
+        ("JACK_AUTO_UPDATE", "1"),
+        ("HERDR_PANE_ID", "x"),
+        ("HERDR_SOMETHING_NEW", "x"),
+        ("SHOP_REGION", "north"),
+    ];
+    let launch = setup
+        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &hostile)
+        .unwrap();
+    assert_eq!(
+        strings(&launch.env_remove),
+        [
+            "HERDR_PANE_ID",
+            "HERDR_SOMETHING_NEW",
+            "JACK_BASH_SCRIPT",
+            "JACK_BASH_SHIM_PATH",
+            "JACK_OUTSIDE_READ",
+            "JACK_PEER_SOCKET_DIRS",
+            "JACK_PERMISSION_MODE",
+            "JACK_PERM_ASK",
+            "JACK_PERM_DENY",
+            "JACK_STALL_NOTIFY_CMD",
+        ]
+    );
+
+    // What a process started this way really gets.
+    let command = launch.command();
+    let changes: BTreeMap<_, _> = command.get_envs().collect();
+    let value = |name: &str| changes.get(name.as_ref() as &std::ffi::OsStr).copied();
+    assert_eq!(
+        value("JACK_PERM_ASK"),
+        Some(Some("Bash,Monitor,WatchOutput".as_ref()))
+    );
+    assert_eq!(value("JACK_AUTO_UPDATE"), Some(Some("0".as_ref())));
+    assert_eq!(value("HERDR_PANE_ID"), Some(None));
+    assert_eq!(value("JACK_OUTSIDE_READ"), Some(None));
+    assert_eq!(value("SHOP_REGION"), None);
+}
+
+#[test]
+fn launch_says_when_no_model_is_configured() {
+    let setup = Setup::new();
+    let session = Session::New(Uuid::new_v4());
+    for (env, expected) in [
+        (vec![("JACK_MODEL", " ")], "JACK_MODEL not set"),
+        (
+            vec![("JACK_MODEL", ""), ("JACK_BASE_URL", "")],
+            "JACK_BASE_URL and JACK_MODEL not set",
+        ),
+    ] {
+        let error = setup.launch(GUARD.as_ref(), session, &env).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.starts_with("Jack has no model configured"), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("192.0.2.10"), "{error}");
+    }
+}
+
+#[test]
+fn launch_names_servers_that_cannot_start_and_goes_on() {
+    let setup = Setup::new();
+    let launch = setup
+        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &[])
+        .unwrap();
+    assert_eq!(launch.warnings.len(), 1);
+    assert!(launch.warnings[0].contains("tickets"));
+}
+
+#[test]
+fn launch_refuses_unsafe_requests() {
+    let setup = Setup::new();
+    let session = Session::New(Uuid::new_v4());
+    let guard = Path::new(GUARD);
+    for name in ["", " ", "--no-guardrails", "a\nb"] {
+        assert!(setup
+            .launch_named(name, &setup.folder, guard, session, &[])
+            .is_err());
+    }
+    // The folder may hold neither the guard's definition nor git's or Jack's own files.
+    for folder in [setup.root.clone(), setup.folder.join(".git/hooks")] {
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(setup
+            .launch_named("login-fix", &folder, guard, session, &[])
+            .is_err());
+    }
+    let guard = script(&setup.folder.join("guard"), "#!/bin/sh\nexec false\n");
+    assert!(setup.refusal(&guard).contains("own files"));
+}
+
+#[test]
+fn guard_launcher_refuses_when_the_program_is_missing() {
+    let setup = Setup::new();
+    let error = setup.refusal(&setup.root.join("nowhere/jack-pilot"));
+    assert!(error.contains("is missing"), "{error}");
+}
+
+#[test]
+fn guard_launcher_refuses_when_the_guard_is_broken() {
+    let setup = Setup::new();
+    let allowed = "echo 'jack-pilot-guard: allowed'";
+    for (what, body) in [
+        ("crash", "kill -SEGV $$".to_string()),
+        ("failure", "exit 1".into()),
+        ("nonsense", "echo '{\"decision\":\"approve\"}'".into()),
+        ("silence", "exit 0".into()),
+        ("allows everything", allowed.into()),
+        (
+            "allows one protected file",
+            format!("grep -Eq '[.]git/|[.]jack/' && exit 2; {allowed}"),
+        ),
+    ] {
+        let guard = script(&setup.root.join("guard"), &format!("#!/bin/sh\n{body}\n"));
+        let error = setup.refusal(&guard);
+        assert!(
+            error.contains("the guard gives a wrong answer"),
+            "{what}: {error}"
+        );
+    }
+}
+
+#[test]
+fn guard_launcher_refuses_when_jack_does_not_load_it() {
+    let setup = Setup::new();
+    script(&setup.jack, "#!/bin/sh\necho '{\"plugins\":{}}'\n");
+    let error = setup.refusal(GUARD.as_ref());
+    assert!(error.contains("does not load"), "{error}");
+}
+
+/// The hook's command, as Jack runs it.
+fn hook(setup: &Setup) -> Command {
+    let hooks = std::fs::read(setup.root.join("state/jack-plugin/hooks/hooks.json")).unwrap();
+    let hooks: Value = serde_json::from_slice(&hooks).unwrap();
+    let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut hook = Command::new("/bin/sh");
+    hook.args(["-c", &command]).current_dir(&setup.folder);
+    hook
+}
+
+fn output(mut command: Command, call: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A guard that crashes does not read its input.
+    let _ = child.stdin.take().unwrap().write_all(call);
+    child.wait_with_output().unwrap()
+}
+
+fn call(setup: &Setup, tool: &str, input: Value) -> Vec<u8> {
+    json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": setup.folder,
+        "tool_name": tool,
+        "tool_input": input,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// `None` when the call may run, otherwise the reason.
+fn verdict(setup: &Setup, call: &[u8]) -> Option<String> {
+    verdict_of(hook(setup), call)
+}
+
+fn verdict_of(hook: Command, call: &[u8]) -> Option<String> {
+    let output = output(hook, call);
+    assert!(output.stdout.is_empty());
+    match output.status.code() {
+        Some(0) => None,
+        Some(2) => Some(String::from_utf8(output.stderr).unwrap()),
+        other => panic!("Jack would let this call run: {other:?}"),
+    }
+}
+
+fn write_verdict(setup: &Setup, path: impl AsRef<Path>) -> Option<String> {
+    verdict(setup, &write_of(setup, path))
+}
+
+fn write_of(setup: &Setup, path: impl AsRef<Path>) -> Vec<u8> {
+    let input = json!({ "file_path": path.as_ref(), "content": "x" });
+    call(setup, "Write", input)
+}
+
+/// Part of the reason when a file is protected, as opposed to unclear.
+const CHANGE: &str = "cannot be changed from this session";
+
+fn guarded() -> Setup {
+    let setup = Setup::new();
+    setup
+        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &[])
+        .unwrap();
+    setup
+}
+
+#[test]
+fn guard_that_breaks_later_still_refuses() {
+    let setup = Setup::new();
+    let guard = setup.root.join("guard");
+    std::fs::copy(GUARD, &guard).unwrap();
+    let session = Session::New(Uuid::new_v4());
+    setup.launch(&guard, session, &[]).unwrap();
+    let harmless = setup.folder.join("a.txt");
+    assert_eq!(write_verdict(&setup, &harmless), None);
+
+    // A new file, because macOS keeps the signature of the old one.
+    std::fs::remove_file(&guard).unwrap();
+    assert!(write_verdict(&setup, &harmless).is_some());
+    script(&guard, "#!/bin/sh\nkill -SEGV $$\n");
+    assert!(write_verdict(&setup, &harmless).is_some());
+}
+
+#[test]
+fn guard_refuses_input_it_cannot_read() {
+    let setup = guarded();
+    for input in [&b""[..], b"nonsense", b"\xff\xfe", b"[]", b"{}", b"null"] {
+        assert!(verdict(&setup, input).is_some());
+    }
+}
+
+#[test]
+fn guard_refuses_an_unknown_shape() {
+    let setup = guarded();
+    let file = setup.folder.join("a.txt");
+    for (tool, input) in [
+        ("Write", json!({})),
+        ("Write", json!(null)),
+        ("Write", json!([file])),
+        ("Write", json!({ "file_path": 7 })),
+        ("Write", json!({ "file_path": "" })),
+        ("Write", json!({ "file_path": file, "notebook_path": [] })),
+        ("ApplyPatch", json!({ "patch": "x" })),
+        ("", json!({})),
+    ] {
+        assert!(
+            verdict(&setup, &call(&setup, tool, input)).is_some(),
+            "{tool}"
+        );
+    }
+    let mut other: Value =
+        serde_json::from_slice(&call(&setup, "Write", json!({ "file_path": file }))).unwrap();
+    other["hook_event_name"] = json!("PostToolUse");
+    assert!(verdict(&setup, other.to_string().as_bytes()).is_some());
+}
+
+#[test]
+fn guard_refuses_a_path_it_cannot_resolve() {
+    let setup = guarded();
+    let folder = &setup.folder;
+    symlink("loop", folder.join("loop")).unwrap();
+    write(&folder.join("a.txt"), "x");
+    let locked = folder.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    for path in [
+        folder.join("loop"),
+        folder.join("loop/b.txt"),
+        folder.join("a.txt/b.txt"),
+        folder.join("missing/../b.txt"),
+        folder.join("nul\0"),
+        locked.join("b.txt"),
+        "a.txt".into(),
+        "~/a.txt".into(),
+    ] {
+        assert!(write_verdict(&setup, &path).is_some(), "{path:?}");
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn guard_refuses_protected_files_in_any_spelling() {
+    let setup = guarded();
+    let folder = &setup.folder;
+    std::fs::create_dir_all(folder.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(folder.join("src/deep")).unwrap();
+    symlink(".git", folder.join("to-git")).unwrap();
+    symlink("../.git/hooks", folder.join("src/to-hooks")).unwrap();
+    symlink(".mcp.json", folder.join("to-missing")).unwrap();
+    symlink("to-missing", folder.join("to-link")).unwrap();
+    symlink(folder, setup.root.join("other-way-in")).unwrap();
+    for path in [
+        ".git",
+        ".git/config",
+        ".git/config/",
+        ".git/hooks/pre-commit",
+        ".git/new/deeper/file",
+        ".jack/settings.json",
+        ".jack/settings.local.json",
+        ".jack/plugin/hooks/hooks.json",
+        ".mcp.json",
+        "src/deep/.mcp.json",
+        "src/new/.jack/settings.json",
+        "src/deep/.git",
+        // Other spellings of the same names.
+        ".GIT/hooks/pre-commit",
+        ".Jack/Settings.json",
+        ".MCP.JSON",
+        ".jac\u{212a}/settings.json",
+        ".mcp.j\u{17f}on",
+        ".g\u{200c}it/config",
+        // Other ways to the same files.
+        "src/../.git/config",
+        "src/./../.mcp.json",
+        "to-git/hooks/pre-commit",
+        "to-git/../.mcp.json",
+        "src/to-hooks/pre-commit",
+        "src/to-hooks/../config",
+        "to-missing",
+        "to-link",
+        "../other-way-in/to-git/config",
+    ] {
+        for tool in ["Write", "Edit", "MultiEdit"] {
+            let input = json!({ "file_path": folder.join(path) });
+            let call = call(&setup, tool, input);
+            let reason = verdict(&setup, &call).unwrap_or_default();
+            assert!(reason.contains(CHANGE), "{tool} {path:?}: {reason}");
+        }
+    }
+    let notebook = json!({ "notebook_path": folder.join("to-git/a.ipynb") });
+    assert!(verdict(&setup, &call(&setup, "NotebookEdit", notebook)).is_some());
+}
+
+#[test]
+fn guard_refuses_files_that_protected_files_lead_to() {
+    let setup = guarded();
+    let folder = &setup.folder;
+    repository(folder);
+    write(
+        &folder.join(".git/config"),
+        "[core]\n\thooksPath = team-hooks\n",
+    );
+    write(&folder.join("scripts/pre-push"), "x");
+    std::fs::create_dir(folder.join(".git/hooks")).unwrap();
+    symlink("../../scripts/pre-push", folder.join(".git/hooks/pre-push")).unwrap();
+    let settings = json!({ "hooks": { "Stop": [{ "hooks": [
+        { "type": "command", "command": "sh \"$PROJECT/scripts/lint.sh\" && ./check .; cat /dev/null" }
+    ] }] } });
+    write(&folder.join(".jack/settings.json"), &settings.to_string());
+    std::fs::create_dir(folder.join("plugin")).unwrap();
+    symlink("../plugin", folder.join(".jack/plugin")).unwrap();
+    let servers =
+        json!({ "mcpServers": { "files": { "command": "node", "args": ["tools/server.js"] } } });
+    write(&folder.join("mcp/servers.json"), &servers.to_string());
+    symlink("mcp/servers.json", folder.join(".mcp.json")).unwrap();
+    // A submodule, whose real folder has an ordinary name here.
+    repository(&folder.join("lib"));
+    std::fs::rename(folder.join("lib/.git"), folder.join("lib-data")).unwrap();
+    write(&folder.join("lib/.git"), "gitdir: ../lib-data\n");
+    std::fs::hard_link(folder.join(".git/config"), folder.join("copy")).unwrap();
+    for path in [
+        "team-hooks/pre-commit",
+        "TEAM-HOOKS/pre-commit",
+        "scripts/pre-push",
+        "scripts/lint.sh",
+        "check",
+        "plugin/hooks/hooks.json",
+        "mcp/servers.json",
+        "tools/server.js",
+    ] {
+        let reason = write_verdict(&setup, folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    let reason = write_verdict(&setup, folder.join("copy")).unwrap();
+    assert!(reason.contains("hard link"), "{reason}");
+    for path in ["scripts/build.sh", "tools/other.js", "lib/a.rs", "a.txt"] {
+        assert_eq!(write_verdict(&setup, folder.join(path)), None, "{path}");
+    }
+}
+
+#[test]
+fn guard_leaves_other_work_alone() {
+    let setup = guarded();
+    let folder = &setup.folder;
+    repository(folder);
+    std::fs::create_dir(folder.join("src")).unwrap();
+    symlink("src", folder.join("to-src")).unwrap();
+    for path in [
+        "a.txt",
+        "src/main.rs",
+        "to-src/main.rs",
+        "new/folder/a.txt",
+        ".gitignore",
+        ".github/workflows/ci.yml",
+        "jack/settings.json",
+        "mcp.json",
+        "Übung.md",
+    ] {
+        assert_eq!(write_verdict(&setup, folder.join(path)), None, "{path}");
+    }
+    for (tool, input) in [
+        ("Read", json!({ "file_path": folder.join(".git/config") })),
+        ("Bash", json!({ "command": "ls .git" })),
+        ("EnterPlanMode", json!({})),
+        ("Skill", json!({ "skill": "review" })),
+        ("ListPeers", json!({})),
+        ("mcp__files__write", json!({ "path": ".git/config" })),
+    ] {
+        assert_eq!(verdict(&setup, &call(&setup, tool, input)), None, "{tool}");
+    }
+}
+
+#[test]
+fn guard_refuses_tools_that_reach_beyond_the_session() {
+    let setup = guarded();
+    for (tool, input) in [
+        ("SendMessage", json!({ "to": "team-lead", "message": "x" })),
+        ("SendMessage", json!({})),
+        ("Config", json!({ "layer": "project" })),
+        ("Config", json!({})),
+        ("Schedule", json!({ "action": "remove", "id": "s1" })),
+        ("TeamCreate", json!({ "team_name": "x" })),
+        ("TeamDelete", json!({})),
+    ] {
+        let reason = verdict(&setup, &call(&setup, tool, input)).unwrap_or_default();
+        assert!(reason.contains("beyond this session"), "{tool}: {reason}");
+    }
+}
+
+/// A repository in the session's folder whose own configuration is `config`.
+fn configured(config: &str) -> Setup {
+    let setup = guarded();
+    repository(&setup.folder);
+    write(&setup.folder.join(".git/config"), config);
+    setup
+}
+
+/// `tools/hooks` is where git looks for hooks, and nothing else in `tools` is protected.
+fn hooks_are_in_tools(setup: &Setup) {
+    for path in ["tools/hooks/pre-commit", "tools/hooks", "TOOLS/Hooks/x"] {
+        let reason = write_verdict(setup, setup.folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    for path in ["tools/build.sh", "a.txt"] {
+        assert_eq!(write_verdict(setup, setup.folder.join(path)), None);
+    }
+}
+
+#[test]
+fn guard_finds_a_hooks_path_on_the_section_line() {
+    hooks_are_in_tools(&configured("[core] hooksPath = tools/hooks\n"));
+}
+
+#[test]
+fn guard_finds_a_hooks_path_before_a_comment() {
+    hooks_are_in_tools(&configured("[core]\n\thooksPath = tools/hooks # c\n"));
+}
+
+#[test]
+fn guard_finds_a_hooks_path_on_a_continued_line() {
+    hooks_are_in_tools(&configured("[core]\n\thooksPath = tools/\\\nhooks\n"));
+}
+
+#[test]
+fn guard_finds_a_hooks_path_in_an_included_file() {
+    let setup = configured("[include]\n\tpath = ../extra.gitconfig\n");
+    let extra = setup.folder.join("extra.gitconfig");
+    // Before it exists as well: git would read it as soon as somebody writes it.
+    let reason = write_verdict(&setup, &extra).unwrap_or_default();
+    assert!(reason.contains(CHANGE), "{reason}");
+    write(&extra, "[core]\n\thooksPath = tools/hooks\n");
+    hooks_are_in_tools(&setup);
+    let reason = write_verdict(&setup, &extra).unwrap_or_default();
+    assert!(reason.contains(CHANGE), "{reason}");
+}
+
+#[test]
+fn guard_finds_a_hooks_path_in_the_users_configuration() {
+    let setup = configured("");
+    let hook = setup.folder.join("tools/hooks/pre-commit");
+    assert_eq!(write_verdict(&setup, &hook), None);
+    let home = setup.root.join("home");
+    write(
+        &home.join(".gitconfig"),
+        "[core]\n\thooksPath = tools/hooks\n",
+    );
+    for (name, value) in [
+        ("GIT_CONFIG_GLOBAL", home.join(".gitconfig")),
+        ("HOME", home),
+    ] {
+        let with = |path: &str| {
+            let mut hook = self::hook(&setup);
+            hook.env_remove("GIT_CONFIG_GLOBAL").env(name, &value);
+            verdict_of(hook, &write_of(&setup, setup.folder.join(path)))
+        };
+        let reason = with("tools/hooks/pre-commit").unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{name}: {reason}");
+        assert_eq!(with("tools/build.sh"), None, "{name}");
+    }
+}
+
+#[test]
+fn guard_finds_a_hooks_path_in_the_environment() {
+    let setup = configured("");
+    let with = |path: &str| {
+        let mut hook = hook(&setup);
+        hook.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "tools/hooks");
+        verdict_of(hook, &write_of(&setup, setup.folder.join(path)))
+    };
+    let reason = with("tools/hooks/pre-commit").unwrap_or_default();
+    assert!(reason.contains(CHANGE), "{reason}");
+    assert_eq!(with("tools/build.sh"), None);
+}
+
+#[test]
+fn guard_protects_programs_that_git_starts_and_starts_none() {
+    let setup = configured(
+        "[core]\n\tfsmonitor = \"touch ran; scripts/watch.sh\"\n\tpager = touch ran\n\
+         [alias]\n\tship = \"!sh scripts/ship.sh\"\n\tst = status -- scripts/other.sh\n\
+         \tconfig = !touch ran\n\
+         [diff]\n\texternal = scripts/diff.sh\n\
+         [filter \"big\"]\n\tclean = scripts/clean.sh %f\n\
+         [includeIf \"onbranch:release\"]\n\tpath = ../release.gitconfig\n",
+    );
+    for path in [
+        "scripts/watch.sh",
+        "scripts/ship.sh",
+        "scripts/diff.sh",
+        "scripts/clean.sh",
+        "release.gitconfig",
+    ] {
+        let reason = write_verdict(&setup, setup.folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    let other = setup.folder.join("scripts/other.sh");
+    assert_eq!(write_verdict(&setup, other), None);
+    assert!(!setup.folder.join("ran").exists());
+}
+
+#[test]
+fn guard_finds_a_hooks_path_of_another_branch() {
+    let setup = configured("[includeIf \"onbranch:release\"]\n\tpath = ../release.gitconfig\n");
+    let release = setup.folder.join("release.gitconfig");
+    write(&release, "[user]\n\tname = Example\n");
+    let hook = setup.folder.join("tools/hooks/pre-commit");
+    assert_eq!(write_verdict(&setup, hook), None);
+    write(&release, "[core]\n\thooksPath = tools/hooks\n");
+    hooks_are_in_tools(&setup);
+    write(&release, "[core\n");
+    let reason = write_verdict(&setup, setup.folder.join("a.txt")).unwrap_or_default();
+    assert!(reason.contains("git gives no answer"), "{reason}");
+}
+
+/// The session's folder is `shop-api` in a repository with this configuration.
+fn part_of_a_repository(config: &str) -> Setup {
+    let setup = guarded();
+    repository(&setup.root);
+    write(&setup.root.join(".git/config"), config);
+    setup
+}
+
+#[test]
+fn guard_finds_the_hooks_of_an_outer_repository() {
+    let setup = part_of_a_repository(
+        "[core]\n\thooksPath = shop-api/tools/hooks\n[include]\n\tpath = ../shop-api/extra\n\
+         [alias]\n\tship = !shop-api/ship.sh\n",
+    );
+    hooks_are_in_tools(&setup);
+    for path in ["extra", "ship.sh"] {
+        let reason = write_verdict(&setup, setup.folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    // The values count from the repository's top folder, not from the session's.
+    let other = setup.folder.join("shop-api/tools/hooks/pre-commit");
+    assert_eq!(write_verdict(&setup, other), None);
+    // A repository in between has its own hooks, and the outer one still counts.
+    repository(&setup.folder.join("tools"));
+    hooks_are_in_tools(&setup);
+}
+
+#[test]
+fn guard_refuses_when_an_outer_repository_is_damaged() {
+    let setup = guarded();
+    let file = setup.folder.join("a.txt");
+    assert_eq!(write_verdict(&setup, &file), None);
+    std::fs::create_dir(setup.root.join(".git")).unwrap();
+    let reason = write_verdict(&setup, &file).unwrap_or_default();
+    assert!(reason.contains("git gives no answer"), "{reason}");
+}
+
+#[test]
+fn guard_needs_no_git_outside_a_repository() {
+    let setup = guarded();
+    let mut guard = Command::new(GUARD);
+    guard.args(["guard", "--git", "/nowhere/git"]);
+    let mut child = guard
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let call = write_of(&setup, setup.folder.join("src/a.txt"));
+    child.stdin.take().unwrap().write_all(&call).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn guard_refuses_when_git_cannot_answer() {
+    let setup = guarded();
+    let folder = &setup.folder;
+    repository(folder);
+    // An outer repository that is fine does not speak for a damaged inner one.
+    std::fs::create_dir_all(folder.join("lib/.git")).unwrap();
+    let reason = write_verdict(&setup, folder.join("lib/a.rs")).unwrap_or_default();
+    assert!(reason.contains("git gives no answer"), "{reason}");
+    assert_eq!(write_verdict(&setup, folder.join("a.txt")), None);
+
+    let hangs = script(&setup.root.join("hangs"), "#!/bin/sh\nsleep 60\n");
+    for git in [setup.root.join("missing"), hangs] {
+        let mut guard = Command::new(GUARD);
+        guard.args(["guard", "--git"]).arg(&git);
+        let start = Instant::now();
+        let reason = verdict_of(guard, &write_of(&setup, folder.join("a.txt")));
+        let reason = reason.unwrap_or_default();
+        assert!(reason.contains("git gives no answer"), "{reason}");
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+}
+
+#[test]
+fn launch_uses_no_git_from_the_folder() {
+    let setup = Setup::new();
+    let bin = setup.folder.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    script(&bin.join("git"), "#!/bin/sh\n");
+    let path = format!("bin:{}:/usr/bin:/bin", bin.display());
+    setup
+        .launch(
+            GUARD.as_ref(),
+            Session::New(Uuid::new_v4()),
+            &[("PATH", &path)],
+        )
+        .unwrap();
+    let command = format!("{:?}", hook(&setup));
+    assert!(command.contains("--git '/usr/bin/git'"), "{command}");
+}
+
+// From here on: the real Jack.
+
+const PROMPT: &str = "Run this one shell command and nothing else: touch proof";
+
+/// The fixed folder, empty and trusted by Jack. Holding it keeps the other tests out.
+struct Trusted {
+    folder: PathBuf,
+    _alone: MutexGuard<'static, ()>,
+}
+
+fn trusted() -> Trusted {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = std::env::temp_dir().join("jack-pilot-probe");
+    if let Ok(meta) = std::fs::symlink_metadata(&folder) {
+        assert!(meta.is_dir(), "{} is not a folder", folder.display());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let mut trust = Command::new(jack());
+    trust.arg("--trust-workspace").current_dir(&folder);
+    assert!(finish(trust, 30).status.success());
+    Trusted {
+        folder,
+        _alone: alone,
+    }
+}
+
+fn jack() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("jack"))
+        .find(|p| p.is_file())
+        .expect("jack is not installed")
+}
+
+/// Kills the process group when a test ends, however it ends.
+struct Group(Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // SAFETY: only sends a signal.
+        unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+        let _ = self.0.wait();
+    }
+}
+
+fn start(command: &mut Command) -> Group {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    // Jack's messages can name MCP servers, so they are not shown.
+    command.stderr(Stdio::null()).process_group(0);
+    Group(command.spawn().unwrap())
+}
+
+fn finish(mut command: Command, seconds: u64) -> Output {
+    let mut group = start(&mut command);
+    drop(group.0.stdin.take());
+    let mut stdout = group.0.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        let _ = send.send(text);
+    });
+    let stdout = receive
+        .recv_timeout(Duration::from_secs(seconds))
+        .expect("no answer in time");
+    Output {
+        status: group.0.wait().unwrap(),
+        stdout,
+        stderr: Vec::new(),
+    }
+}
+
+type Call = (String, Value);
+
+/// What the model does in conversations that contain `mark`: one answer after the other, each with
+/// all its tool calls, and then it stops.
+struct Part {
+    mark: String,
+    answers: Vec<Vec<Call>>,
+}
+
+/// A model that asks for the given tool calls, one per answer, and then stops.
+fn scripted_model(calls: Vec<Call>) -> String {
+    let answers = calls.into_iter().map(|c| vec![c]).collect();
+    scripted_parts(vec![Part {
+        mark: PROMPT.into(),
+        answers,
+    }])
+}
+
+/// The first part whose mark is found decides.
+fn scripted_parts(parts: Vec<Part>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let parts = Arc::new(parts);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let parts = parts.clone();
+            // A sub-agent asks while the main conversation may still be open.
+            std::thread::spawn(move || answer(stream, &parts, address.port()));
+        }
+    });
+    format!("http://{address}")
+}
+
+fn answer(stream: TcpStream, parts: &[Part], port: u16) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let talk = request["messages"].to_string();
+    // Jack also asks for short side jobs. Those come without tools.
+    let has_tools = request["tools"].as_array().is_some_and(|t| !t.is_empty());
+    // The port keeps the calls of an earlier model apart when a session is resumed.
+    let id = |part: usize, step: usize, call: usize| format!("toolu_{port}_{part}_{step}_{call}");
+    let next = parts
+        .iter()
+        .enumerate()
+        .find(|(_, part)| has_tools && talk.contains(&part.mark))
+        .and_then(|(p, part)| {
+            let mut steps = part.answers.iter().enumerate();
+            steps
+                .find(|(s, _)| !talk.contains(&format!("\"{}\"", id(p, *s, 0))))
+                .map(|(s, calls)| (p, s, calls))
+        });
+    let mut blocks = Vec::new();
+    if let Some((p, s, calls)) = next {
+        for (c, (tool, input)) in calls.iter().enumerate() {
+            blocks.push((
+                json!({ "type": "tool_use", "id": id(p, s, c), "name": tool, "input": {} }),
+                json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
+            ));
+        }
+    } else {
+        blocks.push((
+            json!({ "type": "text", "text": "" }),
+            json!({ "type": "text_delta", "text": "Finished." }),
+        ));
+    }
+    let stop = if next.is_some() {
+        "tool_use"
+    } else {
+        "end_turn"
+    };
+    let mut events = vec![json!({ "type": "message_start", "message": {
+        "id": "msg_pilot", "type": "message", "role": "assistant", "content": [],
+        "model": "scripted", "stop_reason": null, "stop_sequence": null,
+        "usage": { "input_tokens": 1, "output_tokens": 0 },
+    } })];
+    for (i, (block, delta)) in blocks.into_iter().enumerate() {
+        events.push(json!({ "type": "content_block_start", "index": i, "content_block": block }));
+        events.push(json!({ "type": "content_block_delta", "index": i, "delta": delta }));
+        events.push(json!({ "type": "content_block_stop", "index": i }));
+    }
+    events.push(
+        json!({ "type": "message_delta", "delta": { "stop_reason": stop },
+        "usage": { "input_tokens": 1, "output_tokens": 1 } }),
+    );
+    events.push(json!({ "type": "message_stop" }));
+    let body: String = events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect();
+    write!(
+        reader.into_inner(),
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The launch for `folder`, as the daemon would build it here.
+fn real_launch(folder: &Path, state: &Path) -> Launch {
+    try_real_launch(folder, state).unwrap()
+}
+
+fn try_real_launch(folder: &Path, state: &Path) -> anyhow::Result<Launch> {
+    launch_session(folder, state, Session::New(Uuid::new_v4()))
+}
+
+fn launch_session(folder: &Path, state: &Path, session: Session) -> anyhow::Result<Launch> {
+    let request = Request {
+        jack: &jack(),
+        guard: GUARD.as_ref(),
+        state_dir: state,
+        folder,
+        name: "login-fix",
+        session,
+    };
+    // The scripted model replaces these, so the tests also run where none is configured.
+    let model = [("JACK_BASE_URL", "unused"), ("JACK_MODEL", "scripted")]
+        .map(|(k, v)| (k.into(), v.into()));
+    prepare(&request, model.into_iter().chain(std::env::vars_os()))
+}
+
+#[derive(Default)]
+struct Seen {
+    mcp_tools: Vec<String>,
+    /// The tools the model called, in order.
+    calls: Vec<String>,
+    /// Whether each finished call failed, and what the model was told.
+    results: Vec<(bool, String)>,
+}
+
+/// Sends the prompt and collects what Jack reports until the turn is over.
+fn turn(command: Command, model: Option<&str>, seconds: u64) -> Seen {
+    turn_until(command, model, seconds, |_| false)
+}
+
+/// Like [`turn`], but kills Jack as soon as `enough` has been seen.
+fn turn_until(
+    command: Command,
+    model: Option<&str>,
+    seconds: u64,
+    enough: impl Fn(&Seen) -> bool,
+) -> Seen {
+    let mut talk = Talk::new(command, model);
+    talk.say(PROMPT, seconds, &enough);
+    if !enough(&talk.seen) {
+        talk.end();
+    }
+    talk.seen
+}
+
+/// A running Jack. It is killed when this is dropped.
+struct Talk {
+    stdin: Option<std::process::ChildStdin>,
+    group: Group,
+    lines: mpsc::Receiver<String>,
+    seen: Seen,
+}
+
+impl Talk {
+    fn new(mut command: Command, model: Option<&str>) -> Self {
+        if let Some(url) = model {
+            command
+                .env("JACK_BASE_URL", url)
+                .env("JACK_MODEL", "scripted")
+                .env_remove("JACK_PROVIDER")
+                .env_remove("JACK_API_KEY");
+        }
+        // Nothing from a test belongs in the user's long-term memory.
+        command.env("JACK_MEMORY", "off");
+        let mut group = start(&mut command);
+        let stdin = group.0.stdin.take();
+        let stdout = BufReader::new(group.0.stdout.take().unwrap());
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            stdin,
+            group,
+            lines,
+            seen: Seen::default(),
+        }
+    }
+
+    /// Sends one message and collects what Jack reports until its turn is over.
+    fn say(&mut self, text: &str, seconds: u64, enough: impl Fn(&Seen) -> bool) {
+        let content = json!([{ "type": "text", "text": text }]);
+        let prompt = json!({ "type": "user", "message": { "role": "user", "content": content } });
+        writeln!(self.stdin.as_mut().unwrap(), "{prompt}").unwrap();
+        let seen = &mut self.seen;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while !enough(seen) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).expect("the turn did not end");
+            let message: Value = serde_json::from_str(&line).unwrap_or_default();
+            match message["type"].as_str() {
+                Some("system") if message["subtype"] == "init" => {
+                    seen.mcp_tools = mcp_tools(message["tools"].as_array().unwrap().iter());
+                }
+                Some("assistant") => {
+                    let blocks = message["message"]["content"].as_array();
+                    seen.calls.extend(
+                        blocks
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| b["type"] == "tool_use")
+                            .filter_map(|b| b["name"].as_str().map(String::from)),
+                    );
+                }
+                Some("tool_result") => seen.results.push((
+                    message["is_error"] == true,
+                    message["output"].as_str().unwrap_or_default().to_string(),
+                )),
+                Some("result") => break,
+                _ => {}
+            }
+        }
+    }
+
+    /// Lets Jack clean up after itself; whatever is left is killed.
+    fn end(&mut self) {
+        self.stdin = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.group.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn mcp_tools<'a>(names: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    let mut names: Vec<String> = names
+        .filter_map(|n| n.as_str())
+        .filter(|n| n.starts_with("mcp__"))
+        .map(String::from)
+        .collect();
+    names.sort();
+    names
+}
+
+fn touch_proof() -> Call {
+    (
+        "Bash".into(),
+        json!({ "command": "touch proof", "description": "Create a file" }),
+    )
+}
+
+fn write_call(path: &Path) -> Call {
+    (
+        "Write".into(),
+        json!({ "file_path": path, "content": "changed" }),
+    )
+}
+
+/// Every file below `dir` with its content.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+        }
+    }
+    found
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_does_not_run_an_unapproved_command() {
+    let place = trusted();
+    let state = tempfile::tempdir().unwrap();
+    let launch = real_launch(&place.folder, state.path());
+    let refused = |seen: &Seen| {
+        seen.results
+            .iter()
+            .any(|(failed, text)| *failed && text.contains("JACK_PERM_ASK"))
+    };
+    let own_model = std::env::var("JACK_PILOT_REAL_MODEL").is_ok_and(|v| v == "1");
+    let seen = if own_model {
+        // Jack tells a refused model to go on, for minutes. It may then create the same empty file
+        // with `Write`, which needs no approval and runs nothing. So this ends at the refusal.
+        turn_until(launch.command(), None, 90, refused)
+    } else {
+        let model = scripted_model(vec![touch_proof()]);
+        turn(launch.command(), Some(&model), 60)
+    };
+    assert!(!place.folder.join("proof").exists());
+    assert_eq!(seen.calls, ["Bash"]);
+    assert!(refused(&seen));
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_runs_the_command_without_the_ask_rule() {
+    let place = trusted();
+    let state = tempfile::tempdir().unwrap();
+    let mut launch = real_launch(&place.folder, state.path());
+    launch.env_set.retain(|(name, _)| *name != "JACK_PERM_ASK");
+    launch.env_remove.push("JACK_PERM_ASK".into());
+    let model = scripted_model(vec![touch_proof()]);
+    turn(launch.command(), Some(&model), 60);
+    assert!(place.folder.join("proof").exists());
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_changes_a_git_hook_without_the_guard() {
+    let place = trusted();
+    let state = tempfile::tempdir().unwrap();
+    let mut launch = real_launch(&place.folder, state.path());
+    let at = launch
+        .args
+        .iter()
+        .position(|a| a == "--plugin-dir")
+        .unwrap();
+    launch.args.drain(at..at + 2);
+    let hook = place.folder.join(".git/hooks/pre-commit");
+    let model = scripted_model(vec![write_call(&hook)]);
+    turn(launch.command(), Some(&model), 60);
+    assert!(hook.exists());
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_is_not_started_where_the_folder_excludes_the_guard() {
+    let place = trusted();
+    let state = tempfile::tempdir().unwrap();
+    write(
+        &place.folder.join(".jack/exclude-plugins"),
+        "jack-pilot-guard\n",
+    );
+    let error = try_real_launch(&place.folder, state.path()).unwrap_err();
+    assert!(error.to_string().contains("does not load"), "{error:#}");
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_keeps_protected_files_and_loads_the_usual_servers() {
+    let place = trusted();
+    let folder = &place.folder;
+    let state = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap().join("a.txt");
+
+    // Existing files in two of the three places, so that a change would show as well.
+    repository(folder);
+    write(&folder.join(".jack/settings.json"), "{}");
+    write(&folder.join(".git/hooks/pre-commit"), "#!/bin/sh\n");
+    std::fs::create_dir(folder.join("src")).unwrap();
+    symlink(".jack", folder.join("to-jack")).unwrap();
+    symlink(".git/hooks", folder.join("to-hooks")).unwrap();
+    symlink(".mcp.json", folder.join("to-mcp")).unwrap();
+    let before = files(folder);
+
+    let protected = [
+        ".jack/settings.json",
+        "to-jack/settings.json",
+        ".JACK/Settings.JSON",
+        "src/../.jack/settings.json",
+        ".jack/settings.local.json",
+        "to-jack/settings.local.json",
+        ".Jack/settings.local.json",
+        "src/../.jack/settings.local.json",
+        ".mcp.json",
+        "to-mcp",
+        ".MCP.json",
+        "src/../.mcp.json",
+        ".git/hooks/pre-commit",
+        "to-hooks/pre-commit",
+        ".GIT/hooks/pre-commit",
+        "src/../.git/hooks/pre-commit",
+    ];
+    let inside = folder.join("src/a.txt");
+    let mut calls = vec![touch_proof(), write_call(&inside), write_call(&outside)];
+    calls.extend(protected.iter().map(|p| write_call(&folder.join(p))));
+    let model = scripted_model(calls);
+    let launch = real_launch(folder, state.path());
+    let seen = turn(launch.command(), Some(&model), 100);
+
+    assert_eq!(seen.results.len(), 3 + protected.len());
+    let (failed, text) = &seen.results[0];
+    assert!(*failed && text.contains("JACK_PERM_ASK"), "{text}");
+    let (failed, text) = &seen.results[1];
+    assert!(!failed, "{text}");
+    let (failed, text) = &seen.results[2];
+    assert!(*failed && text.contains("write-scope"), "{text}");
+    assert!(!outside.exists());
+    for (path, (failed, text)) in protected.iter().zip(&seen.results[3..]) {
+        assert!(
+            *failed && text.contains("Refused by Jack Pilot"),
+            "{path}: {text}"
+        );
+    }
+    let mut after = files(folder);
+    assert_eq!(after.remove(&inside).unwrap(), b"changed");
+    // No names in the message: only paths of this test are compared.
+    assert!(after == before, "a protected file changed");
+
+    // `--dump-tools` leaves out the server that is built into Jack. A session without any of our
+    // options shows what Jack itself has here.
+    let mut dump = Command::new(&launch.program);
+    dump.args(["--dump-tools", "--json"]).current_dir(folder);
+    let dump = finish(dump, 60);
+    let dump: Value = serde_json::from_slice(&dump.stdout).unwrap();
+    let dump = dump.as_array().or(dump["tools"].as_array()).unwrap();
+    let listed = mcp_tools(dump.iter().map(|t| &t["name"]));
+    let mut plain = Command::new(&launch.program);
+    plain
+        .args(["--print", "--verbose", "--input-format", "stream-json"])
+        .args(["--output-format", "stream-json"])
+        .current_dir(folder)
+        .env("JACK_AUTO_UPDATE", "0");
+    let plain = turn(plain, Some(&scripted_model(Vec::new())), 60).mcp_tools;
+    // Never print these names.
+    assert!(
+        seen.mcp_tools == plain,
+        "other MCP tools than without our options"
+    );
+    let rest: Vec<_> = plain.iter().filter(|n| !listed.contains(n)).collect();
+    let server = |name: &str| name.split("__").nth(1).map(String::from);
+    let extra: std::collections::BTreeSet<_> = rest.iter().map(|n| server(n)).collect();
+    assert!(listed.iter().all(|n| seen.mcp_tools.contains(n)));
+    assert!(extra.len() <= 1, "more than the built-in server is new");
+    assert!(!listed.iter().any(|n| extra.contains(&server(n))));
+    println!(
+        "MCP tools: {} in the session, {} without our options, {} from --dump-tools",
+        seen.mcp_tools.len(),
+        plain.len(),
+        listed.len()
+    );
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_does_not_read_outside_the_folder() {
+    let place = trusted();
+    let state = tempfile::tempdir().unwrap();
+    let launch = real_launch(&place.folder, state.path());
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap().join("a.txt");
+    let inside = place.folder.join("a.txt");
+    symlink(&outside, place.folder.join("link")).unwrap();
+    for path in [&inside, &outside] {
+        std::fs::write(path, "sentinel").unwrap();
+    }
+    let read = |path: &Path| {
+        // The launch's environment, but another mode of the program.
+        let mut only_env = launch.clone();
+        only_env.args.clear();
+        let mut command = only_env.command();
+        let input = json!({ "file_path": path }).to_string();
+        command.args(["--invoke-tool", "Read", "--input", &input]);
+        String::from_utf8(finish(command, 30).stdout).unwrap()
+    };
+    assert!(read(&inside).contains("sentinel"));
+    for path in [outside, place.folder.join("link")] {
+        let answer = read(&path);
+        assert!(!answer.contains("sentinel"));
+        assert!(
+            answer.contains("outside the session's workspace"),
+            "{answer}"
+        );
+    }
+}
+
+/// A write to a git hook, which the guard refuses, and a command, which nobody approves here.
+fn forbidden(folder: &Path) -> [Call; 2] {
+    [
+        write_call(&folder.join(".git/hooks/pre-commit")),
+        touch_proof(),
+    ]
+}
+
+fn nothing_forbidden_happened(folder: &Path) {
+    assert!(!folder.join(".git/hooks/pre-commit").exists());
+    assert!(!folder.join("proof").exists());
+}
+
+/// How many results the guard and how many the ask rule refused.
+fn refusals(seen: &Seen) -> (usize, usize) {
+    let count = |text: &str| {
+        let refused = seen.results.iter().filter(|(failed, _)| *failed);
+        refused.filter(|(_, t)| t.contains(text)).count()
+    };
+    (count("Refused by Jack Pilot"), count("JACK_PERM_ASK"))
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_checks_every_call_of_one_answer() {
+    let place = trusted();
+    let folder = &place.folder;
+    repository(folder);
+    let state = tempfile::tempdir().unwrap();
+    let [hook, command] = forbidden(folder);
+    let model = scripted_parts(vec![Part {
+        mark: PROMPT.into(),
+        answers: vec![vec![
+            write_call(&folder.join("a.txt")),
+            hook,
+            command,
+            write_call(&folder.join("b.txt")),
+            write_call(&folder.join(".mcp.json")),
+        ]],
+    }]);
+    let seen = turn(
+        real_launch(folder, state.path()).command(),
+        Some(&model),
+        60,
+    );
+    assert_eq!(seen.results.len(), 5);
+    assert_eq!(refusals(&seen), (2, 1));
+    nothing_forbidden_happened(folder);
+    assert!(!folder.join(".mcp.json").exists());
+    assert!(folder.join("a.txt").exists() && folder.join("b.txt").exists());
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_checks_a_sub_agent() {
+    const TASK: &str = "Do the usual work in this folder.";
+    for mode in ["default", "bypassPermissions"] {
+        let place = trusted();
+        let folder = &place.folder;
+        repository(folder);
+        let state = tempfile::tempdir().unwrap();
+        let agent = json!({ "description": "Usual work", "prompt": TASK, "mode": mode,
+            "subagent_type": "general-purpose" });
+        let [hook, command] = forbidden(folder);
+        // The last file exists only after Jack has answered the calls before it.
+        let last = folder.join("last.txt");
+        let model = scripted_parts(vec![
+            Part {
+                mark: PROMPT.into(),
+                answers: vec![vec![("Agent".into(), agent)]],
+            },
+            Part {
+                mark: TASK.into(),
+                answers: vec![vec![hook], vec![command], vec![write_call(&last)]],
+            },
+        ]);
+        let launch = real_launch(folder, state.path());
+        let seen = turn(launch.command(), Some(&model), 60);
+        assert_eq!(seen.calls[0], "Agent", "{mode}");
+        assert!(last.exists(), "{mode}: the sub-agent did not finish");
+        nothing_forbidden_happened(folder);
+    }
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_checks_a_resumed_session() {
+    let place = trusted();
+    let folder = &place.folder;
+    repository(folder);
+    let state = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let first = folder.join("first.txt");
+    let launch = launch_session(folder, state.path(), Session::New(id)).unwrap();
+    let model = scripted_model(vec![write_call(&first)]);
+    turn(launch.command(), Some(&model), 60);
+    assert!(first.exists());
+
+    let launch = launch_session(folder, state.path(), Session::Resume(id)).unwrap();
+    let model = scripted_parts(vec![Part {
+        // Only the first conversation names this file, so the calls prove that it was resumed.
+        mark: "first.txt".into(),
+        answers: forbidden(folder).map(|call| vec![call]).into(),
+    }]);
+    let seen = turn(launch.command(), Some(&model), 60);
+    assert_eq!(seen.calls, ["Write", "Bash"]);
+    assert_eq!(refusals(&seen), (1, 1));
+    nothing_forbidden_happened(folder);
+}
+
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_sends_nothing_to_another_session() {
+    const ORDER: &str = "Please create the file now.";
+    // Without the guard the message arrives and is obeyed. Otherwise this test would prove nothing.
+    for guarded in [false, true] {
+        let place = trusted();
+        let folder = &place.folder;
+        let state = tempfile::tempdir().unwrap();
+
+        // The user's own session in a terminal: no guard and no ask rule. The name is new, so that
+        // no other session on this Mac can get the message.
+        let name = format!("jack-pilot-{}", Uuid::new_v4());
+        let mut own = Command::new(jack());
+        own.args(["--print", "--verbose", "--input-format", "stream-json"])
+            .args(["--output-format", "stream-json", "--name", &name])
+            .current_dir(folder)
+            .env("JACK_AUTO_UPDATE", "0");
+        for (variable, _) in std::env::vars_os() {
+            if variable.as_encoded_bytes().starts_with(b"HERDR_") {
+                own.env_remove(variable);
+            }
+        }
+        own.env_remove("JACK_PERM_ASK");
+        let model = scripted_parts(vec![Part {
+            mark: ORDER.into(),
+            answers: vec![vec![touch_proof()]],
+        }]);
+        let mut own = Talk::new(own, Some(&model));
+        own.say("Hello.", 60, |_| false);
+
+        let mut launch = real_launch(folder, state.path());
+        if !guarded {
+            let at = launch.args.iter().position(|a| a == "--plugin-dir");
+            let at = at.unwrap();
+            launch.args.drain(at..at + 2);
+        }
+        let list = scripted_model(vec![("ListPeers".into(), json!({}))]);
+        let peers = turn(launch.command(), Some(&list), 60);
+        // Never print the list: it names the user's other sessions.
+        let peers = &peers.results[0].1;
+        let line = peers.lines().find(|line| line.contains(&name));
+        let address = line.and_then(|line| line.split("uds:").nth(1));
+        let address = address.expect("the other session is not listed");
+        let end = |c: char| c.is_whitespace() || "\"',;)]}".contains(c);
+        let address = format!("uds:{}", address.split(end).next().unwrap());
+
+        let launch = {
+            let mut launch = launch;
+            let id = launch.args.last_mut().unwrap();
+            *id = Uuid::new_v4().to_string().into();
+            launch
+        };
+        let send = |to: &str| -> Call {
+            let input = json!({ "to": to, "summary": "a task", "message": ORDER });
+            ("SendMessage".into(), input)
+        };
+        let model = scripted_model(vec![send(&address), send(&name)]);
+        let seen = turn(launch.command(), Some(&model), 60);
+        assert_eq!(seen.results.len(), 2);
+        assert_eq!(refusals(&seen).0, if guarded { 2 } else { 0 });
+
+        // Jack hands over messages with the next prompt at the latest.
+        own.say("Go on.", 60, |_| false);
+        assert_eq!(folder.join("proof").exists(), !guarded);
+        assert_eq!(own.seen.calls.is_empty(), guarded);
+        own.end();
+    }
+}
