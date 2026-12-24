@@ -1,0 +1,191 @@
+#!/usr/bin/python3
+"""A stand-in for Jack: the same arguments and the same kind of messages, but no model.
+
+It takes only the arguments that the daemon uses, and ends with an error for any other. As long as its
+input is open it answers each prompt with a turn: an `init` message (the first one comes at the start),
+what the script says, and a `result`.
+
+The script is `script.json` beside this program: a list with one entry per turn, each a list of steps.
+A turn without an entry repeats the prompt. The steps:
+
+  {"say": "text"}         a message with this text
+  {"long": 1000}          a message with a text of this length
+  {"raw": "text"}         a line as it is; "\\udcff" becomes the byte ff, which is not UTF-8
+  {"stderr": "text"}      text for standard error
+  {"wait": 0.5}           nothing, for this many seconds
+  {"child": 60}           a command in its own session that runs this many seconds; says its number
+  {"ignore_term": true}   from now on SIGTERM does nothing
+  {"crash": 9}            death by this signal, in the middle of the turn
+  {"exit": 1}             an exit with this code, in the middle of the turn
+  {"background": "text"}  one more `result` after the turn's own, as for work in the background
+"""
+
+import argparse
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def emit(message):
+    write(json.dumps(message, separators=(",", ":")))
+
+
+def write(line):
+    sys.stdout.buffer.write(line.encode("utf-8", "surrogateescape") + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def say(text):
+    content = [{"type": "text", "text": text}]
+    emit({"type": "assistant", "message": {"role": "assistant", "content": content}})
+
+
+def result(text, subtype="success"):
+    emit({"type": "result", "subtype": subtype, "is_error": subtype != "success", "result": text})
+
+
+def open_files():
+    found = []
+    for fd in range(256):
+        try:
+            os.fstat(fd)
+            found.append(fd)
+        except OSError:
+            pass
+    return found
+
+
+def play(steps):
+    """Returns the texts of the results that come after the turn."""
+    later = []
+    for step in steps:
+        ((what, value),) = step.items()
+        if what == "say":
+            say(value)
+        elif what == "long":
+            say("x" * value)
+        elif what == "raw":
+            write(value)
+        elif what == "stderr":
+            sys.stderr.write(value)
+            sys.stderr.flush()
+        elif what == "wait":
+            time.sleep(value)
+        elif what == "child":
+            null = subprocess.DEVNULL
+            command = ["/bin/sleep", str(value)]
+            child = subprocess.Popen(
+                command, stdin=null, stdout=null, stderr=null, start_new_session=True
+            )
+            say(f"child {child.pid}")
+        elif what == "ignore_term":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        elif what == "crash":
+            os.kill(os.getpid(), value)
+        elif what == "exit":
+            os._exit(value)
+        elif what == "background":
+            later.append(value)
+        else:
+            sys.exit(f"unknown step {what}")
+    return later
+
+
+def prompt_of(line):
+    try:
+        message = json.loads(line)
+        assert message["type"] == "user" and message["message"]["role"] == "user"
+        return "".join(part["text"] for part in message["message"]["content"])
+    except (ValueError, KeyError, TypeError, AssertionError):
+        return ""
+
+
+def session(args, files):
+    try:
+        with open(os.path.join(HERE, "script.json")) as file:
+            script = json.load(file)
+    except FileNotFoundError:
+        script = []
+
+    def terminated(*_):
+        result("", "error_during_execution")
+        os._exit(143)
+
+    signal.signal(signal.SIGTERM, terminated)
+
+    def init():
+        emit({
+            "type": "system",
+            "subtype": "init",
+            "cwd": os.getcwd(),
+            "session_id": args.session_id or args.resume,
+            # Not in Jack's own message.
+            "open_files": files,
+        })
+
+    init()
+    # Like Jack, read ahead during a turn.
+    prompts = queue.Queue()
+
+    def read():
+        for line in sys.stdin.buffer:
+            prompts.put(line)
+        prompts.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    turn = 0
+    while (line := prompts.get()) is not None:
+        text = prompt_of(line)
+        if not text:
+            emit({"type": "error", "code": "stdin_skipped", "message": "not a user frame"})
+            continue
+        if turn > 0:
+            init()
+        steps = script[turn] if turn < len(script) else [{"say": f"You said: {text}"}]
+        turn += 1
+        later = play(steps)
+        result(f"turn {turn}")
+        for text in later:
+            time.sleep(0.2)
+            result(text)
+
+
+def main():
+    files = open_files()
+    if sys.argv[1:] == ["--version"]:
+        print("jack 1.2.3")
+        return
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--plugin-dir")
+    parser.add_argument("--dump-hooks", action="store_true")
+    parser.add_argument("--dump-mcp", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--print", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--input-format", choices=["stream-json"])
+    parser.add_argument("--output-format", choices=["stream-json"])
+    parser.add_argument("--permission-mode", choices=["default"])
+    parser.add_argument("--name")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--session-id")
+    which.add_argument("--resume")
+    args = parser.parse_args()
+    if args.dump_hooks:
+        with open(os.path.join(args.plugin_dir, "hooks", "hooks.json")) as file:
+            print(file.read())
+    elif args.dump_mcp:
+        print("[]")
+    elif args.input_format and args.output_format and (args.session_id or args.resume):
+        session(args, files)
+    else:
+        parser.error("this is not how the daemon starts a session")
+
+
+main()
