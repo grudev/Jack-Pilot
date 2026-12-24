@@ -1,0 +1,6 @@
+{
+  "id": 5,
+  "op": "rename_session",
+  "session": "s-0001",
+  "name": "login-fix"
+}

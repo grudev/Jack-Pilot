@@ -1,0 +1,17 @@
+{
+  "type": "frame",
+  "seq": 42,
+  "ts": 1700000000042,
+  "msg": {
+    "type": "assistant",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "The login test passes now."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,103 @@
+# Sample messages
+
+One file for each message type of the Jack Pilot protocol. The Rust tests read them. The app's tests will read the same files, so that both sides agree on the format. The types, and the order of messages on each connection, are in [`crates/proto/src/wire.rs`](../crates/proto/src/wire.rs).
+
+All content is invented. The keys and secrets are repeated bytes and open nothing. The addresses are from the ranges reserved for documentation.
+
+## File names
+
+`<group>.<type>.json`, or `<group>.<type>.<case>.json` when a type has more than one sample. The case says what is different: in `no_name`, the optional `name` is absent.
+
+| Files | Connection | Direction | What it is |
+|---|---|---|---|
+| `pairing_code.json` | none | shown on the Mac, read by the phone | The pairing code (`uri`), next to the values it contains. This file is not a message. |
+| `pair_request.json` | pairing | phone to daemon | The only message the phone sends here. It has no type field. |
+| `pair_reply.*.json` | pairing | daemon to phone | The type is in `type`. |
+| `control_hello.*.json` | control | phone to daemon | The first message. The type is in `type`. |
+| `control_request.*.json` | control | phone to daemon | A request. The type is in `op`, and the phone chooses the `id`. |
+| `control_link.*.json` | control | daemon to phone | About the connection itself: `ready`, or an error. The type is in `type`. |
+| `control_reply.*.json` | control | daemon to phone | The answer to the request with the same `id`. The type is in `result`. |
+| `control_event.*.json` | control | daemon to phone | News that no request asked for. The type is in `event`. It never answers a request, even if it has a field called `id`. |
+| `client_frame.*.json` | session | phone to daemon | The type is in `type`. `hello` comes first. |
+| `agent_frame.*.json` | session | daemon to phone | The type is in `type`. |
+| `pilot_message.*.json` | session | daemon to phone | A whole `frame` message whose `msg` is one of the daemon's own messages. The type is in `msg.type` and starts with `pilot_`. |
+
+On the control connection the daemon sends three groups. Look at which field is there: `type`, `result` or `event`.
+
+## Connections
+
+The path of the WebSocket request chooses the kind of connection:
+
+| Path | Port | Connection |
+|---|---|---|
+| `/pair` | pairing | pairing |
+| `/control` | main | control |
+| `/session/<session id>` | main | session |
+
+A session id has only the letters `a` to `z` and `A` to `Z`, digits, `-` and `_`, so nothing in a path needs escaping. The daemon refuses any other path during the WebSocket handshake, with HTTP 404.
+
+On a session connection the path names the session. No message does. If there is no such session, the daemon still completes the handshake and reads the `hello`. Then it sends an `error` with the code `no_such_session` in place of `ready`, and closes the connection. It checks `proto` first.
+
+### What a session replays
+
+- **`hello` with `from_seq`:** the daemon sends the frames after that number, then new frames as they come.
+- **`hello` without `from_seq`:** the daemon sends every frame it still holds, then new frames as they come.
+- **`from_seq: 0`:** the same as no `from_seq`, because the first frame has `seq` 1.
+
+In the last two cases, an `oldest_seq` above 1 in `ready` means that older history is gone.
+
+### After an error
+
+These errors close the connection:
+
+- `proto_mismatch`
+- `too_large`
+- `no_such_session` on a session connection
+- `bad_frame` for the first message
+
+After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `not_running` and `busy`.
+
+On the control connection, an error that belongs to a request is a reply with the `id` of that request. This includes `no_such_session`, which does not close a control connection. If the daemon could not read an `id`, it sends the connection's own error (`control_link.error.json`).
+
+The pairing connection has no error message. The daemon sends `refused` and closes.
+
+## Rules for all messages
+
+- **Numbers:** a number in `id`, `seq` or `ts` is always below 2^53, so every JSON reader can hold it exactly.
+- **Optional fields:** an absent field is left out. It is never sent as `null`.
+- **Repeated keys:** a sender never puts the same key twice in one object. A receiver takes the last one or refuses the message.
+- **Size:** the limit applies to the raw message, before it is decoded. It is 1 MiB from phone to daemon and 16 MiB from daemon to phone.
+- **Addresses:** the phone ignores addresses in `addresses` that are not private. Do this after decoding: the sample has documentation addresses, which are not private, and it must still decode.
+
+## Unknown types
+
+A newer app or daemon can send a type that the other side does not know. This must never break the connection. The files with `unknown` in the name are samples of this.
+
+- **Unknown type:** ignore the message and keep the connection open.
+- **Unknown `op` in a control request:** the daemon reads the `id` and answers with an error, code `unknown_op`.
+- **Unknown `result` in a control reply:** the phone reads the `id` and treats that request as failed.
+- **An `id` anywhere else:** only an unknown `op` or `result` has the `id` of a request. An unknown `event` or `type` can have an `id` that means something else. Ignore the whole message, and do not touch the request with that number. The sample is `control_event.unknown.with_id.json`.
+- **Unknown `msg.type` that starts with `pilot_`:** ignore `msg`, but count the frame's `seq` as received. Other `msg` types come from Jack.
+- **Unknown field in a known type:** ignore the field.
+- **Known type with a missing or wrong field:** this is an error, code `bad_frame`. It is not an unknown type.
+- **No type field at all:** also `bad_frame`. `pair_request.json` is the only message without one.
+- **First message:** it must be the right one. The daemon refuses anything else and closes the connection.
+
+## Error codes
+
+| Code | Meaning |
+|---|---|
+| `proto_mismatch` | The two sides speak different protocol versions. The connection closes. |
+| `bad_frame` | Not JSON, or a known type with missing or wrong fields. The connection closes only if it was the first message. |
+| `too_large` | The message is over the size limit. The connection closes. |
+| `unknown_op` | The daemon does not know this control request. |
+| `no_such_project` | There is no project with this name. |
+| `no_such_session` | There is no session with this id. A session connection closes. |
+| `not_running` | The session exists, but Jack does not run in it. |
+| `busy` | The session cannot do this now. Try again later. |
+
+More codes can come later. Treat an unknown code as a plain failure and show `message`.
+
+## Changing a file
+
+The expected values are written out in [`crates/proto/tests/fixtures.rs`](../crates/proto/tests/fixtures.rs). That test fails when a file and its value differ, when a message type has no file, and when a file here is not read by the test. Change the file and the test together.

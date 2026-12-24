@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- For the gallery only: checks the components with Cyrillic labels. -->
+<resources>
+    <string name="status_connected">Свързан</string>
+    <string name="status_connecting">Свързване</string>
+    <string name="status_offline">Няма връзка</string>
+    <string name="sender_you">Вие</string>
+    <string name="sender_jack">Jack</string>
+    <string name="tool_safe">Готово</string>
+    <string name="tool_refused">Отказано</string>
+    <string name="row_selected">Избрано</string>
+    <string name="key_matches">Съвпада</string>
+    <string name="key_differs">Не съвпада</string>
+    <string name="action_back">Назад</string>
+    <string name="action_send">Изпращане</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "type": "hello",
+  "proto": 1,
+  "client": "My Android",
+  "from_seq": 40
+}

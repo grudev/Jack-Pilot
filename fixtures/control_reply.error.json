@@ -1,0 +1,6 @@
+{
+  "id": 8,
+  "result": "error",
+  "code": "unknown_op",
+  "message": "This daemon does not know that request."
+}

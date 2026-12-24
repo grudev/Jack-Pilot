@@ -42,7 +42,10 @@ impl PairingCode {
     }
 
     pub fn parse(uri: &str) -> Result<Self> {
-        let query = uri.trim().strip_prefix(PREFIX).context("not a Jack Pilot pairing code")?;
+        let query = uri
+            .trim()
+            .strip_prefix(PREFIX)
+            .context("not a Jack Pilot pairing code")?;
         let field = |key: &str| {
             query
                 .split('&')
@@ -60,7 +63,11 @@ impl PairingCode {
             .collect::<Result<Vec<IpAddr>>>()?;
         Ok(Self {
             fingerprint: field("f")?.parse()?,
-            secret: B64.decode(field("s")?)?.try_into().ok().context("bad secret length")?,
+            secret: B64
+                .decode(field("s")?)?
+                .try_into()
+                .ok()
+                .context("bad secret length")?,
             addrs,
             port: field("p")?.parse()?,
             pair_port: field("q")?.parse()?,

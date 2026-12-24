@@ -1,0 +1,9 @@
+{
+  "type": "frame",
+  "seq": 43,
+  "ts": 1700000000043,
+  "msg": {
+    "type": "pilot_session_started",
+    "resumed": true
+  }
+}

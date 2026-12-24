@@ -1,0 +1,68 @@
+package dev.jackpilot.android.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import dev.jackpilot.android.R
+import dev.jackpilot.android.ui.theme.JackPairs
+import dev.jackpilot.android.ui.theme.JackPilotTheme
+import dev.jackpilot.android.ui.theme.JackShapes
+import dev.jackpilot.android.ui.theme.JackType
+import dev.jackpilot.android.ui.theme.LocalJackMotion
+
+/** Says that the connection is lost, and what the app does about it. */
+@Composable
+fun OfflineBanner(text: String, modifier: Modifier = Modifier, visible: Boolean = true) {
+    val motion = LocalJackMotion.current
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = fadeIn(motion.fade()) + expandVertically(motion.move()),
+        exit = fadeOut(motion.fade()) + shrinkVertically(motion.move()),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(JackPairs.Offline.container, JackShapes.Row)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+                .padding(horizontal = 15.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            InlineIcon(
+                JackIcons.Offline,
+                stringResource(R.string.status_offline),
+                JackPairs.Offline.content,
+            )
+            Text(
+                text = text,
+                modifier = Modifier.weight(1f),
+                color = JackPairs.Offline.content,
+                style = JackType.Body,
+            )
+        }
+    }
+}
+
+@Preview(showBackground = true, backgroundColor = 0xFF151A4A)
+@Composable
+private fun OfflineBannerPreview() {
+    JackPilotTheme { OfflineBanner("No connection. Trying again.") }
+}

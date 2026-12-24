@@ -1,0 +1,646 @@
+//! Every file in `fixtures/` against the value it stands for. The values are written out here, because
+//! a file that lost an optional field would still survive a plain round trip.
+
+use std::collections::BTreeSet;
+use std::fmt::Debug;
+use std::path::PathBuf;
+
+use jack_pilot_proto::wire::{
+    error_code, AgentFrame, ClientFrame, ControlEvent, ControlHello, ControlLink, ControlMessage,
+    ControlOp, ControlReply, ControlRequest, ControlResult, Incoming, PairReply, PairRequest,
+    PilotMessage, SessionInfo, Tagged,
+};
+use jack_pilot_proto::{Fingerprint, PairingCode, PROTO};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
+use Incoming::{Known, Unknown};
+
+type Samples<T> = Vec<(&'static str, T)>;
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+fn read(file: &str) -> String {
+    std::fs::read_to_string(dir().join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+}
+
+/// The file decodes to the value, and the value encodes to exactly the JSON in the file.
+fn check<T>(file: &str, expected: &T)
+where
+    T: Serialize + DeserializeOwned + PartialEq + Debug,
+{
+    let text = read(file);
+    let decoded: T = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file}: {e}"));
+    assert_eq!(&decoded, expected, "{file} decodes to another value");
+    let json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        serde_json::to_value(expected).unwrap(),
+        json,
+        "the value for {file} encodes to other JSON"
+    );
+}
+
+/// The files that were checked, to find those that no table names.
+#[derive(Default)]
+struct Checked(BTreeSet<String>);
+
+impl Checked {
+    fn add(&mut self, file: &str) {
+        assert!(self.0.insert(file.into()), "{file} is listed twice");
+    }
+
+    fn all<T>(&mut self, samples: Samples<T>)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        for (file, expected) in &samples {
+            check(file, expected);
+            self.add(file);
+        }
+    }
+}
+
+fn unknown<T>(raw: Value) -> Incoming<T> {
+    Unknown(raw.as_object().unwrap().clone())
+}
+
+fn session() -> SessionInfo {
+    SessionInfo {
+        session: "s-0001".into(),
+        name: "login-fix".into(),
+        project: "shop-api".into(),
+        started_at: 1_700_000_000_000,
+        running: true,
+        seq: 42,
+    }
+}
+
+fn pair_requests() -> Samples<PairRequest> {
+    vec![(
+        "pair_request.json",
+        PairRequest {
+            proto: PROTO,
+            secret: "AgICAgICAgICAgICAgICAg".into(),
+            device_name: "My Android".into(),
+        },
+    )]
+}
+
+fn pair_replies() -> Samples<Incoming<PairReply>> {
+    vec![
+        ("pair_reply.confirming.json", Known(PairReply::Confirming)),
+        (
+            "pair_reply.paired.json",
+            Known(PairReply::Paired {
+                daemon_name: "My Mac".into(),
+            }),
+        ),
+        (
+            "pair_reply.refused.json",
+            Known(PairReply::Refused {
+                reason: "The code has expired.".into(),
+            }),
+        ),
+        (
+            "pair_reply.unknown.json",
+            unknown(json!({"type": "from_the_future", "detail": "example"})),
+        ),
+    ]
+}
+
+fn control_hellos() -> Samples<ControlHello> {
+    vec![(
+        "control_hello.hello.json",
+        ControlHello::Hello {
+            proto: PROTO,
+            client: "My Android".into(),
+        },
+    )]
+}
+
+fn control_requests() -> Samples<Incoming<ControlRequest>> {
+    let request = |id, op| Known(ControlRequest { id, op });
+    vec![
+        (
+            "control_request.list_projects.json",
+            request(1, ControlOp::ListProjects),
+        ),
+        (
+            "control_request.list_sessions.json",
+            request(2, ControlOp::ListSessions),
+        ),
+        (
+            "control_request.start_session.json",
+            request(
+                3,
+                ControlOp::StartSession {
+                    project: "shop-api".into(),
+                    name: Some("login-fix".into()),
+                },
+            ),
+        ),
+        (
+            "control_request.start_session.no_name.json",
+            request(
+                4,
+                ControlOp::StartSession {
+                    project: "shop-api".into(),
+                    name: None,
+                },
+            ),
+        ),
+        (
+            "control_request.rename_session.json",
+            request(
+                5,
+                ControlOp::RenameSession {
+                    session: "s-0001".into(),
+                    name: "login-fix".into(),
+                },
+            ),
+        ),
+        (
+            "control_request.stop_session.json",
+            request(
+                6,
+                ControlOp::StopSession {
+                    session: "s-0001".into(),
+                },
+            ),
+        ),
+        (
+            "control_request.resume_session.json",
+            request(
+                7,
+                ControlOp::ResumeSession {
+                    session: "s-0001".into(),
+                },
+            ),
+        ),
+        (
+            "control_request.unknown.json",
+            unknown(json!({"id": 8, "op": "from_the_future", "detail": "example"})),
+        ),
+    ]
+}
+
+fn control_messages() -> Samples<Incoming<ControlMessage>> {
+    let link = |link| Known(ControlMessage::Link(link));
+    let reply = |id, result| Known(ControlMessage::Reply(ControlReply { id, result }));
+    let event = |event| Known(ControlMessage::Event(event));
+    vec![
+        (
+            "control_link.ready.json",
+            link(ControlLink::Ready { proto: PROTO }),
+        ),
+        (
+            "control_link.error.json",
+            link(ControlLink::Error {
+                code: error_code::PROTO_MISMATCH.into(),
+                message: "This daemon speaks version 1.".into(),
+            }),
+        ),
+        (
+            "control_link.unknown.json",
+            unknown(json!({"type": "from_the_future", "detail": "example"})),
+        ),
+        (
+            "control_reply.projects.json",
+            reply(
+                1,
+                ControlResult::Projects {
+                    projects: vec!["shop-api".into(), "shop-web".into()],
+                },
+            ),
+        ),
+        (
+            "control_reply.sessions.json",
+            reply(
+                2,
+                ControlResult::Sessions {
+                    sessions: vec![session()],
+                },
+            ),
+        ),
+        (
+            "control_reply.started.json",
+            reply(3, ControlResult::Started { session: session() }),
+        ),
+        (
+            "control_reply.renamed.json",
+            reply(5, ControlResult::Renamed { session: session() }),
+        ),
+        (
+            "control_reply.stopped.json",
+            reply(6, ControlResult::Stopped),
+        ),
+        (
+            "control_reply.resumed.json",
+            reply(7, ControlResult::Resumed { session: session() }),
+        ),
+        (
+            "control_reply.error.json",
+            reply(
+                8,
+                ControlResult::Error {
+                    code: error_code::UNKNOWN_OP.into(),
+                    message: "This daemon does not know that request.".into(),
+                },
+            ),
+        ),
+        (
+            "control_reply.unknown.json",
+            unknown(json!({"id": 9, "result": "from_the_future", "detail": "example"})),
+        ),
+        (
+            "control_event.addresses.json",
+            event(ControlEvent::Addresses {
+                addrs: vec![
+                    "192.0.2.10".parse().unwrap(),
+                    "2001:db8::10".parse().unwrap(),
+                ],
+            }),
+        ),
+        (
+            "control_event.unknown.json",
+            unknown(json!({"event": "from_the_future", "detail": "example"})),
+        ),
+        (
+            "control_event.unknown.with_id.json",
+            unknown(json!({"event": "from_the_future", "id": 5})),
+        ),
+    ]
+}
+
+fn client_frames() -> Samples<Incoming<ClientFrame>> {
+    vec![
+        (
+            "client_frame.hello.json",
+            Known(ClientFrame::Hello {
+                proto: PROTO,
+                client: "My Android".into(),
+                from_seq: Some(40),
+            }),
+        ),
+        (
+            "client_frame.hello.no_cursor.json",
+            Known(ClientFrame::Hello {
+                proto: PROTO,
+                client: "My Android".into(),
+                from_seq: None,
+            }),
+        ),
+        (
+            "client_frame.say.json",
+            Known(ClientFrame::Say {
+                id: "p-0001".into(),
+                text: "Fix the login test.".into(),
+            }),
+        ),
+        (
+            "client_frame.interrupt.json",
+            Known(ClientFrame::Interrupt {
+                id: "i-0001".into(),
+            }),
+        ),
+        (
+            "client_frame.unknown.json",
+            unknown(json!({"type": "from_the_future", "detail": "example"})),
+        ),
+    ]
+}
+
+fn agent_frames() -> Samples<Incoming<AgentFrame>> {
+    vec![
+        (
+            "agent_frame.ready.json",
+            Known(AgentFrame::Ready {
+                proto: PROTO,
+                session: "s-0001".into(),
+                seq: 42,
+                oldest_seq: 1,
+                running: true,
+            }),
+        ),
+        (
+            "agent_frame.frame.json",
+            Known(AgentFrame::Frame {
+                seq: 42,
+                ts: 1_700_000_000_042,
+                author: None,
+                msg: json!({
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "The login test passes now."}],
+                    },
+                }),
+            }),
+        ),
+        (
+            "agent_frame.accepted.json",
+            Known(AgentFrame::Accepted {
+                reference: "p-0001".into(),
+            }),
+        ),
+        (
+            "agent_frame.error.json",
+            Known(AgentFrame::Error {
+                code: error_code::NOT_RUNNING.into(),
+                reference: Some("p-0001".into()),
+                message: "The session is stopped.".into(),
+            }),
+        ),
+        (
+            "agent_frame.error.no_ref.json",
+            Known(AgentFrame::Error {
+                code: error_code::PROTO_MISMATCH.into(),
+                reference: None,
+                message: "This daemon speaks version 1.".into(),
+            }),
+        ),
+        (
+            "agent_frame.unknown.json",
+            unknown(json!({"type": "from_the_future", "detail": "example"})),
+        ),
+    ]
+}
+
+/// What is in `msg` of the frame in each file.
+fn pilot_messages() -> Samples<Incoming<PilotMessage>> {
+    vec![
+        (
+            "pilot_message.prompt.json",
+            Known(PilotMessage::Prompt {
+                id: "p-0001".into(),
+                text: "Fix the login test.".into(),
+            }),
+        ),
+        (
+            "pilot_message.turn_lost.json",
+            Known(PilotMessage::TurnLost),
+        ),
+        (
+            "pilot_message.session_started.json",
+            Known(PilotMessage::SessionStarted { resumed: true }),
+        ),
+        (
+            "pilot_message.session_stopped.json",
+            Known(PilotMessage::SessionStopped { requested: true }),
+        ),
+        (
+            "pilot_message.unknown.json",
+            unknown(json!({"type": "pilot_from_the_future", "detail": "example"})),
+        ),
+    ]
+}
+
+fn check_pilot_message(file: &str, expected: &Incoming<PilotMessage>) {
+    let msg = match expected {
+        Known(message) => message.to_msg(),
+        Unknown(raw) => Value::Object(raw.clone()),
+    };
+    let author =
+        matches!(expected, Known(PilotMessage::Prompt { .. })).then(|| "My Android".to_string());
+    let read_back = PilotMessage::from_msg(&msg).expect("a pilot message");
+    assert_eq!(&read_back.unwrap(), expected, "{file}");
+    check(
+        file,
+        &AgentFrame::Frame {
+            seq: 43,
+            ts: 1_700_000_000_043,
+            author,
+            msg,
+        },
+    );
+}
+
+/// The code is a URI and not JSON, so the file holds it next to what it contains.
+fn check_pairing_code(file: &str) {
+    let code = PairingCode {
+        fingerprint: Fingerprint([1; 32]),
+        secret: [2; 16],
+        addrs: vec![
+            "192.0.2.10".parse().unwrap(),
+            "2001:db8::10".parse().unwrap(),
+        ],
+        port: 47600,
+        pair_port: 47601,
+        name: "My Mac".into(),
+    };
+    let json: Value = serde_json::from_str(&read(file)).unwrap();
+    assert_eq!(
+        json!({
+            "uri": code.to_uri(),
+            "fingerprint": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+            "secret": "AgICAgICAgICAgICAgICAg",
+            "addrs": ["192.0.2.10", "2001:db8::10"],
+            "port": 47600,
+            "pair_port": 47601,
+            "name": "My Mac",
+        }),
+        json,
+        "{file}"
+    );
+    let parsed = PairingCode::parse(json["uri"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed, code, "{file}");
+}
+
+#[test]
+fn every_file_matches_its_value() {
+    let mut checked = Checked::default();
+    checked.all(pair_requests());
+    checked.all(pair_replies());
+    checked.all(control_hellos());
+    checked.all(control_requests());
+    checked.all(control_messages());
+    checked.all(client_frames());
+    checked.all(agent_frames());
+    for (file, expected) in &pilot_messages() {
+        check_pilot_message(file, expected);
+        checked.add(file);
+    }
+    check_pairing_code("pairing_code.json");
+    checked.add("pairing_code.json");
+
+    let mut present: BTreeSet<String> = std::fs::read_dir(dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    present.remove("README.md");
+    assert_eq!(
+        present, checked.0,
+        "files on the left, files this test reads on the right"
+    );
+}
+
+/// Writes a `match` without a wildcard and the list of its names from one source. A new variant does
+/// not compile until it is here, and once it is here it needs a fixture.
+macro_rules! variants {
+    ($enum:ident, $name_of:ident, $names:ident, { $($pattern:pat => $name:literal,)+ }) => {
+        const $names: &[&str] = &[$($name),+];
+        fn $name_of(value: &$enum) -> &'static str {
+            match value {
+                $($pattern => $name,)+
+            }
+        }
+    };
+}
+
+variants!(PairReply, pair_reply, PAIR_REPLIES, {
+    PairReply::Confirming => "confirming",
+    PairReply::Paired { .. } => "paired",
+    PairReply::Refused { .. } => "refused",
+});
+variants!(ControlHello, control_hello, CONTROL_HELLOS, {
+    ControlHello::Hello { .. } => "hello",
+});
+variants!(ControlOp, control_op, CONTROL_OPS, {
+    ControlOp::ListProjects => "list_projects",
+    ControlOp::ListSessions => "list_sessions",
+    ControlOp::StartSession { .. } => "start_session",
+    ControlOp::RenameSession { .. } => "rename_session",
+    ControlOp::StopSession { .. } => "stop_session",
+    ControlOp::ResumeSession { .. } => "resume_session",
+});
+variants!(ControlLink, control_link, CONTROL_LINKS, {
+    ControlLink::Ready { .. } => "ready",
+    ControlLink::Error { .. } => "error",
+});
+variants!(ControlResult, control_result, CONTROL_RESULTS, {
+    ControlResult::Projects { .. } => "projects",
+    ControlResult::Sessions { .. } => "sessions",
+    ControlResult::Started { .. } => "started",
+    ControlResult::Resumed { .. } => "resumed",
+    ControlResult::Renamed { .. } => "renamed",
+    ControlResult::Stopped => "stopped",
+    ControlResult::Error { .. } => "error",
+});
+variants!(ControlEvent, control_event, CONTROL_EVENTS, {
+    ControlEvent::Addresses { .. } => "addresses",
+});
+variants!(ClientFrame, client_frame, CLIENT_FRAMES, {
+    ClientFrame::Hello { .. } => "hello",
+    ClientFrame::Say { .. } => "say",
+    ClientFrame::Interrupt { .. } => "interrupt",
+});
+variants!(AgentFrame, agent_frame, AGENT_FRAMES, {
+    AgentFrame::Ready { .. } => "ready",
+    AgentFrame::Frame { .. } => "frame",
+    AgentFrame::Accepted { .. } => "accepted",
+    AgentFrame::Error { .. } => "error",
+});
+variants!(PilotMessage, pilot_message, PILOT_MESSAGES, {
+    PilotMessage::Prompt { .. } => "pilot_prompt",
+    PilotMessage::TurnLost => "pilot_turn_lost",
+    PilotMessage::SessionStarted { .. } => "pilot_session_started",
+    PilotMessage::SessionStopped { .. } => "pilot_session_stopped",
+});
+
+/// The known samples of a family, which must also have an unknown one.
+fn known<T: Debug>(samples: Samples<Incoming<T>>) -> Vec<T> {
+    let total = samples.len();
+    let known: Vec<T> = samples
+        .into_iter()
+        .filter_map(|(_, sample)| match sample {
+            Known(message) => Some(message),
+            Unknown(_) => None,
+        })
+        .collect();
+    assert!(known.len() < total, "no unknown type next to {known:?}");
+    known
+}
+
+fn assert_all_sampled(variants: &[&str], sampled: impl IntoIterator<Item = &'static str>) {
+    let variants: BTreeSet<&str> = variants.iter().copied().collect();
+    let sampled: BTreeSet<&str> = sampled.into_iter().collect();
+    assert_eq!(variants, sampled, "variants, then those with a fixture");
+}
+
+/// The names a receiver knows are the names of the variants, no more and no fewer.
+fn assert_tags<T: Tagged>(expected: &[(&str, &[&str])]) {
+    let sorted = |tags: &[(&str, &[&str])]| -> Vec<(String, BTreeSet<String>)> {
+        tags.iter()
+            .map(|(key, names)| {
+                let names = names.iter().map(|name| name.to_string()).collect();
+                (key.to_string(), names)
+            })
+            .collect()
+    };
+    assert_eq!(sorted(T::TAGS), sorted(expected));
+}
+
+#[test]
+fn every_variant_has_a_fixture() {
+    assert_all_sampled(PAIR_REPLIES, known(pair_replies()).iter().map(pair_reply));
+    assert_all_sampled(
+        CONTROL_HELLOS,
+        control_hellos().iter().map(|(_, m)| control_hello(m)),
+    );
+    assert_all_sampled(
+        CONTROL_OPS,
+        known(control_requests()).iter().map(|r| control_op(&r.op)),
+    );
+
+    let (mut links, mut results, mut events) = (vec![], vec![], vec![]);
+    for message in known(control_messages()) {
+        match message {
+            ControlMessage::Link(link) => links.push(control_link(&link)),
+            ControlMessage::Reply(reply) => results.push(control_result(&reply.result)),
+            ControlMessage::Event(event) => events.push(control_event(&event)),
+        }
+    }
+    assert_all_sampled(CONTROL_LINKS, links);
+    assert_all_sampled(CONTROL_RESULTS, results);
+    assert_all_sampled(CONTROL_EVENTS, events);
+
+    assert_all_sampled(
+        CLIENT_FRAMES,
+        known(client_frames()).iter().map(client_frame),
+    );
+    assert_all_sampled(AGENT_FRAMES, known(agent_frames()).iter().map(agent_frame));
+    assert_all_sampled(
+        PILOT_MESSAGES,
+        known(pilot_messages()).iter().map(pilot_message),
+    );
+}
+
+#[test]
+fn receivers_know_every_variant() {
+    assert_tags::<PairReply>(&[("type", PAIR_REPLIES)]);
+    assert_tags::<ControlRequest>(&[("op", CONTROL_OPS)]);
+    assert_tags::<ControlMessage>(&[
+        ("type", CONTROL_LINKS),
+        ("result", CONTROL_RESULTS),
+        ("event", CONTROL_EVENTS),
+    ]);
+    assert_tags::<ClientFrame>(&[("type", CLIENT_FRAMES)]);
+    assert_tags::<AgentFrame>(&[("type", AGENT_FRAMES)]);
+    assert_tags::<PilotMessage>(&[("type", PILOT_MESSAGES)]);
+}
+
+#[test]
+fn only_requests_and_replies_have_a_request_id() {
+    fn ids<T: Tagged>(samples: Samples<Incoming<T>>) -> Vec<(&'static str, u64)> {
+        samples
+            .iter()
+            .filter_map(|(file, sample)| Some((*file, sample.unknown_id()?)))
+            .collect()
+    }
+    assert_eq!(
+        ids(control_requests()),
+        [("control_request.unknown.json", 8)]
+    );
+    assert_eq!(ids(control_messages()), [("control_reply.unknown.json", 9)]);
+}
+
+#[test]
+fn messages_from_jack_are_not_pilot_messages() {
+    let frame: AgentFrame = serde_json::from_str(&read("agent_frame.frame.json")).unwrap();
+    let AgentFrame::Frame { msg, .. } = frame else {
+        panic!("not a frame: {frame:?}");
+    };
+    assert!(PilotMessage::from_msg(&msg).is_none());
+}

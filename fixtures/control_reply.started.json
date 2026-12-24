@@ -1,0 +1,12 @@
+{
+  "id": 3,
+  "result": "started",
+  "session": {
+    "session": "s-0001",
+    "name": "login-fix",
+    "project": "shop-api",
+    "started_at": 1700000000000,
+    "running": true,
+    "seq": 42
+  }
+}
