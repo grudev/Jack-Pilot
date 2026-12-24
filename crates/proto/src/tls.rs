@@ -174,3 +174,266 @@ pub fn client_config(id: &Identity, daemon: Fingerprint) -> Result<Arc<ClientCon
     cfg.enable_sni = false;
     Ok(Arc::new(cfg))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rustls::client::Resumption;
+    use rustls::sign::{CertifiedKey, SingleCertAndKey};
+    use rustls::{
+        AlertDescription, ClientConnection, ConnectionCommon, HandshakeKind, PeerIncompatible,
+        ServerConnection,
+    };
+
+    use super::*;
+
+    const REQUEST: &[u8] = b"hello from the phone";
+    const REPLY: &[u8] = b"hello from the daemon";
+
+    /// What each side saw during one connection.
+    #[derive(Debug)]
+    struct Outcome {
+        server: Result<(), Error>,
+        server_got: Vec<u8>,
+        /// The client finished its side of the handshake before it heard the server's verdict.
+        client_felt_connected: bool,
+        client_first_read: Result<Vec<u8>, Error>,
+        kinds: [Option<HandshakeKind>; 2],
+        tickets: u32,
+    }
+
+    impl Outcome {
+        fn assert_connected(&self) {
+            assert_eq!(self.server, Ok(()));
+            assert_eq!(self.server_got, REQUEST);
+            assert_eq!(self.client_first_read.as_deref(), Ok(REPLY));
+        }
+
+        fn assert_refused(&self, by_server: Error, seen_by_client: Error) {
+            assert_eq!(self.server, Err(by_server));
+            assert_eq!(self.server_got, b"");
+            assert_eq!(self.client_first_read, Err(seen_by_client));
+        }
+    }
+
+    /// Moves everything `from` wants to send, and returns the first error `to` reports. It keeps
+    /// going after an error, so data sent behind a refused handshake still reaches the other side.
+    fn deliver<A, B>(
+        from: &mut ConnectionCommon<A>,
+        to: &mut ConnectionCommon<B>,
+    ) -> Result<(), Error> {
+        let mut wire = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut wire).unwrap();
+        }
+        let mut wire = wire.as_slice();
+        let mut result = Ok(());
+        while !wire.is_empty() {
+            to.read_tls(&mut wire).unwrap();
+            result = result.and(to.process_new_packets().map(drop));
+        }
+        result
+    }
+
+    fn received<T>(conn: &mut ConnectionCommon<T>) -> Vec<u8> {
+        let mut buf = [0; 64];
+        // An error here only means that there is nothing to read.
+        let n = conn.reader().read(&mut buf).unwrap_or(0);
+        buf[..n].to_vec()
+    }
+
+    /// A real handshake over an in-memory pipe. The client has its request ready from the start, so
+    /// it goes out as soon as the client believes it is connected.
+    fn connect(server: &Arc<ServerConfig>, client: &Arc<ClientConfig>) -> Outcome {
+        let name = ServerName::try_from("jack-pilot").unwrap();
+        let mut client = ClientConnection::new(client.clone(), name).unwrap();
+        let mut server = ServerConnection::new(server.clone()).unwrap();
+        client.writer().write_all(REQUEST).unwrap();
+
+        let hello = deliver(&mut client, &mut server);
+        let server_flight = deliver(&mut server, &mut client);
+        let client_felt_connected = !client.is_handshaking();
+        let client_flight = deliver(&mut client, &mut server);
+        let server_result = hello.and(client_flight);
+        let server_got = received(&mut server);
+
+        if server_result.is_ok() {
+            server.writer().write_all(REPLY).unwrap();
+        }
+        let client_result = server_flight.and(deliver(&mut server, &mut client));
+        Outcome {
+            server: server_result,
+            server_got,
+            client_felt_connected,
+            client_first_read: client_result.map(|()| received(&mut client)),
+            kinds: [client.handshake_kind(), server.handshake_kind()],
+            tickets: client.tls13_tickets_received(),
+        }
+    }
+
+    fn identity() -> Identity {
+        Identity::generate().unwrap()
+    }
+
+    fn server_for(daemon: &Identity, phone: &Identity) -> Arc<ServerConfig> {
+        let paired = phone.fingerprint;
+        server_config(daemon, move |f| *f == paired).unwrap()
+    }
+
+    /// `victim`'s certificate with a key that does not belong to it. The usual builders refuse such
+    /// a pair, but an attacker's software would not.
+    fn stolen_cert(victim: &Identity, thief: &Identity) -> Arc<SingleCertAndKey> {
+        let key = provider().key_provider.load_private_key(thief.key());
+        let pair = CertifiedKey::new(vec![victim.cert.clone()], key.unwrap());
+        Arc::new(SingleCertAndKey::from(pair))
+    }
+
+    fn unknown_key() -> Error {
+        Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+    }
+
+    fn bad_signature() -> Error {
+        Error::InvalidCertificate(CertificateError::BadSignature)
+    }
+
+    #[test]
+    fn paired_keys_connect_and_exchange_data() {
+        let (daemon, phone) = (identity(), identity());
+        let client = client_config(&phone, daemon.fingerprint).unwrap();
+        connect(&server_for(&daemon, &phone), &client).assert_connected();
+    }
+
+    #[test]
+    fn unknown_phone_key_is_refused() {
+        let (daemon, phone, stranger) = (identity(), identity(), identity());
+        let client = client_config(&stranger, daemon.fingerprint).unwrap();
+        let outcome = connect(&server_for(&daemon, &phone), &client);
+        // TLS 1.3 lets the client finish first, so only its first read shows the refusal.
+        assert!(outcome.client_felt_connected);
+        outcome.assert_refused(
+            unknown_key(),
+            Error::AlertReceived(AlertDescription::AccessDenied),
+        );
+    }
+
+    #[test]
+    fn client_without_a_certificate_is_refused() {
+        let (daemon, phone) = (identity(), identity());
+        let pinned = daemon.fingerprint;
+        let verifier = Arc::new(Pinned {
+            allow: Arc::new(move |f| *f == pinned),
+            provider: provider(),
+        });
+        let client = ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let outcome = connect(&server_for(&daemon, &phone), &Arc::new(client));
+        assert!(outcome.client_felt_connected);
+        outcome.assert_refused(
+            Error::NoCertificatesPresented,
+            Error::AlertReceived(AlertDescription::CertificateRequired),
+        );
+    }
+
+    #[test]
+    fn unknown_daemon_key_is_refused_by_the_phone() {
+        let (daemon, phone, impostor) = (identity(), identity(), identity());
+        let client = client_config(&phone, daemon.fingerprint).unwrap();
+        let outcome = connect(&server_for(&impostor, &phone), &client);
+        assert!(!outcome.client_felt_connected);
+        outcome.assert_refused(
+            Error::AlertReceived(AlertDescription::AccessDenied),
+            unknown_key(),
+        );
+    }
+
+    #[test]
+    fn tls12_only_client_is_refused() {
+        let (daemon, phone) = (identity(), identity());
+        // The right keys on both sides, so the version is the only thing left to refuse.
+        let pinned = daemon.fingerprint;
+        let verifier = Arc::new(Pinned {
+            allow: Arc::new(move |f| *f == pinned),
+            provider: provider(),
+        });
+        let client = ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![phone.cert.clone()], phone.key())
+            .unwrap();
+        connect(&server_for(&daemon, &phone), &Arc::new(client)).assert_refused(
+            Error::PeerIncompatible(PeerIncompatible::Tls12NotOfferedOrEnabled),
+            Error::AlertReceived(AlertDescription::ProtocolVersion),
+        );
+    }
+
+    #[test]
+    fn paired_phone_certificate_without_its_key_is_refused() {
+        let (daemon, phone, thief) = (identity(), identity(), identity());
+        let mut client = (*client_config(&thief, daemon.fingerprint).unwrap()).clone();
+        client.client_auth_cert_resolver = stolen_cert(&phone, &thief);
+        let outcome = connect(&server_for(&daemon, &phone), &Arc::new(client));
+        assert!(outcome.client_felt_connected);
+        outcome.assert_refused(
+            bad_signature(),
+            Error::AlertReceived(AlertDescription::DecryptError),
+        );
+    }
+
+    #[test]
+    fn daemon_certificate_without_its_key_is_refused_by_the_phone() {
+        let (daemon, phone, thief) = (identity(), identity(), identity());
+        let mut server = (*server_for(&thief, &phone)).clone();
+        server.cert_resolver = stolen_cert(&daemon, &thief);
+        let client = client_config(&phone, daemon.fingerprint).unwrap();
+        let outcome = connect(&Arc::new(server), &client);
+        assert!(!outcome.client_felt_connected);
+        outcome.assert_refused(
+            Error::AlertReceived(AlertDescription::DecryptError),
+            bad_signature(),
+        );
+    }
+
+    #[test]
+    fn reconnecting_always_does_a_full_handshake() {
+        let (daemon, phone) = (identity(), identity());
+        let server = server_for(&daemon, &phone);
+        let ours = client_config(&phone, daemon.fingerprint).unwrap();
+        // The server must not depend on the client's good manners.
+        let mut eager = (*ours).clone();
+        eager.resumption = Resumption::in_memory_sessions(8);
+        for client in [ours, Arc::new(eager)] {
+            for _ in 0..2 {
+                let outcome = connect(&server, &client);
+                outcome.assert_connected();
+                assert_eq!(outcome.kinds, [Some(HandshakeKind::Full); 2]);
+                assert_eq!(outcome.tickets, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn revoked_phone_is_refused_when_it_reconnects() {
+        let (daemon, phone) = (identity(), identity());
+        let paired = Arc::new(AtomicBool::new(true));
+        let allow = paired.clone();
+        let server = server_config(&daemon, move |_| allow.load(Ordering::SeqCst)).unwrap();
+        let mut client = (*client_config(&phone, daemon.fingerprint).unwrap()).clone();
+        client.resumption = Resumption::in_memory_sessions(8);
+        let client = Arc::new(client);
+
+        connect(&server, &client).assert_connected();
+        paired.store(false, Ordering::SeqCst);
+        connect(&server, &client).assert_refused(
+            unknown_key(),
+            Error::AlertReceived(AlertDescription::AccessDenied),
+        );
+    }
+}

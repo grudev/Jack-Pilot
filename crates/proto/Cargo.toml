@@ -19,6 +19,8 @@ sha2.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 qrcode.workspace = true
+# Only the tests can speak TLS 1.2, to prove that the server refuses it.
+rustls = { workspace = true, features = ["tls12"] }
 tempfile.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
