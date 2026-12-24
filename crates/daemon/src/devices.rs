@@ -1,0 +1,465 @@
+//! The paired devices. A device is trusted by its key and nothing else, so this list decides who gets
+//! through the TLS handshake.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, ensure, Context, Result};
+use jack_pilot_proto::Fingerprint;
+use serde::{Deserialize, Serialize};
+
+use crate::state::{Folder, VERSION};
+
+pub(crate) const FILE: &str = "devices.json";
+
+/// No `Debug`: names of devices and people stay out of logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    pub fingerprint: Fingerprint,
+    pub name: String,
+    /// Milliseconds since the Unix epoch, like every time here.
+    pub paired_at: u64,
+    /// Who approved the pairing.
+    pub paired_by: String,
+    /// `None` until it connects for the first time.
+    pub last_seen: Option<u64>,
+}
+
+impl Device {
+    /// A device that is paired now.
+    pub fn new(fingerprint: Fingerprint, name: String, paired_by: String) -> Self {
+        Self {
+            fingerprint,
+            name,
+            paired_at: now(),
+            paired_by,
+            last_seen: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    version: u32,
+    devices: Vec<Device>,
+}
+
+type Known = HashMap<Fingerprint, Device>;
+
+/// A cheap handle to the one list of this daemon. A change through any clone counts for all of them
+/// at once.
+///
+/// Adding and removing a device is on disk when the call returns. The time a device was last seen is
+/// not: [`Devices::seen`] only notes it in memory, and it reaches the disk with the next change or
+/// [`Devices::flush`]. A crash loses the times noted since then, and nothing else.
+#[derive(Clone)]
+pub struct Devices(Arc<Shared>);
+
+struct Shared {
+    folder: Arc<Folder>,
+    list: RwLock<List>,
+    /// Held during a whole change, disk included. `list` never is, so that a handshake does not wait
+    /// for the disk.
+    changing: Mutex<()>,
+}
+
+struct List {
+    known: Known,
+    /// The file is behind the memory.
+    unsaved: bool,
+}
+
+impl List {
+    /// A copy to write to disk. The mark goes before the write and not after it, so that a change
+    /// during the write sets it again.
+    fn take_unsaved(&mut self) -> Known {
+        self.unsaved = false;
+        self.known.clone()
+    }
+}
+
+impl Devices {
+    /// Read the list. `used` says that this folder has already been in use.
+    pub(crate) fn open(folder: Arc<Folder>, used: bool) -> Result<Self> {
+        let path = folder.path_of(FILE);
+        let mut known = Known::new();
+        match folder.load::<Stored>(FILE)? {
+            Some(stored) => {
+                for device in stored.devices {
+                    let new = known.insert(device.fingerprint, device).is_none();
+                    ensure!(new, "{} lists one device twice", path.display());
+                }
+            }
+            // Not the same as "no devices": something removed the list.
+            None if used => bail!(
+                "{} is missing, but this folder has an identity. Restore the file. Or, to start again \
+                 without any devices, remove identity.key and identity.crt too",
+                path.display()
+            ),
+            // Written at once, so that from now on a missing file means a lost one.
+            None => folder.save(FILE, &stored(&known))?,
+        }
+        Ok(Self(Arc::new(Shared {
+            folder,
+            list: RwLock::new(List {
+                known,
+                unsaved: false,
+            }),
+            changing: Mutex::new(()),
+        })))
+    }
+
+    /// Whether this key is paired. Made for the TLS handshake: it never waits for the disk.
+    pub fn allows(&self, device: &Fingerprint) -> bool {
+        // A poisoned lock means a bug, and then nobody gets in.
+        let list = self.0.list.read();
+        list.is_ok_and(|list| list.known.contains_key(device))
+    }
+
+    /// All devices, the oldest pairing first.
+    pub fn list(&self) -> Vec<Device> {
+        let list = self.0.list.read().unwrap_or_else(PoisonError::into_inner);
+        sorted(&list.known)
+    }
+
+    /// Note that a device is connected. Call it after the handshake and not from [`Self::allows`]:
+    /// during the handshake the peer has not proved yet that it holds the key.
+    pub fn seen(&self, device: &Fingerprint) {
+        let mut list = self.list_mut();
+        if let Some(device) = list.known.get_mut(device) {
+            device.last_seen = Some(now());
+            list.unsaved = true;
+        }
+    }
+
+    /// Trust a device. It is let in only after it is safely on disk, and not at all after an error.
+    pub fn add(&self, device: Device) -> Result<()> {
+        let _changing = self.changing();
+        let mut known = {
+            let mut list = self.list_mut();
+            let paired = list.known.contains_key(&device.fingerprint);
+            ensure!(!paired, "this device is already paired");
+            list.take_unsaved()
+        };
+        known.insert(device.fingerprint, device.clone());
+        if let Err(e) = self.save(&known) {
+            // The file may already have the device, if only the last sync failed. Without this, the
+            // next start would let it in.
+            known.remove(&device.fingerprint);
+            if self.save(&known).is_err() {
+                self.list_mut().unsaved = true;
+                return Err(e.context(
+                    "the device was not added, but the file may list it; check it before the next start",
+                ));
+            }
+            return Err(e.context("the device was not added"));
+        }
+        // Only this one entry: another device may have been seen or removed in the meantime.
+        self.list_mut().known.insert(device.fingerprint, device);
+        Ok(())
+    }
+
+    /// Stop trusting a device. It is refused from this moment, even if saving fails; after such an
+    /// error, call this again or [`Self::flush`], because the file still lists the device. Closing
+    /// its open connections is up to the caller. False if it was not paired.
+    pub fn remove(&self, device: &Fingerprint) -> Result<bool> {
+        let removed = {
+            let mut list = self.list_mut();
+            let removed = list.known.remove(device).is_some();
+            list.unsaved |= removed;
+            removed
+        };
+        self.flush().context(
+            "the device is refused now, but it is still in the file and would be let in after a restart",
+        )?;
+        Ok(removed)
+    }
+
+    /// Save what is only in memory. For the daemon to call every few minutes and before it stops. It
+    /// writes nothing if nothing changed.
+    pub fn flush(&self) -> Result<()> {
+        let _changing = self.changing();
+        let known = {
+            let mut list = self.list_mut();
+            if !list.unsaved {
+                return Ok(());
+            }
+            list.take_unsaved()
+        };
+        let saved = self.save(&known);
+        if saved.is_err() {
+            self.list_mut().unsaved = true;
+        }
+        saved
+    }
+
+    fn save(&self, known: &Known) -> Result<()> {
+        self.0.folder.save(FILE, &stored(known))
+    }
+
+    fn changing(&self) -> MutexGuard<'_, ()> {
+        // It guards no data, so there is nothing a panic could have left half-done.
+        let lock = self.0.changing.lock();
+        lock.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn list_mut(&self) -> RwLockWriteGuard<'_, List> {
+        // Removing a device must work even after a panic elsewhere. No change here can panic halfway.
+        let lock = self.0.list.write();
+        lock.unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn sorted(known: &Known) -> Vec<Device> {
+    let mut devices: Vec<_> = known.values().cloned().collect();
+    devices.sort_by_key(|d| (d.paired_at, d.fingerprint.0));
+    devices
+}
+
+fn stored(known: &Known) -> Stored {
+    Stored {
+        version: VERSION,
+        devices: sorted(known),
+    }
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use jack_pilot_proto::identity::write_private;
+    use jack_pilot_proto::tls::server_config;
+    use jack_pilot_proto::Identity;
+
+    use super::*;
+    use crate::state::encode;
+    use crate::state::tests::{child_dir, chmod, open, private_tempdir, refusal, Process};
+
+    fn device(n: u32) -> Device {
+        let mut key = [0; 32];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        Device {
+            fingerprint: Fingerprint(key),
+            name: format!("Phone {n}"),
+            paired_at: 1_700_000_000_000 + u64::from(n),
+            paired_by: "alex".into(),
+            last_seen: None,
+        }
+    }
+
+    fn file(devices: &[Device]) -> Vec<u8> {
+        let stored = Stored {
+            version: VERSION,
+            devices: devices.to_vec(),
+        };
+        encode(&stored).unwrap()
+    }
+
+    #[test]
+    fn round_trip() {
+        let tmp = private_tempdir();
+        let devices = open(tmp.path()).unwrap().devices();
+        assert!(devices.list().is_empty());
+        for n in [2, 1, 3] {
+            devices.add(device(n)).unwrap();
+        }
+        assert!(devices.remove(&device(3).fingerprint).unwrap());
+        assert!(!devices.remove(&device(3).fingerprint).unwrap());
+        assert!(devices.add(device(1)).is_err(), "it is already paired");
+        drop(devices);
+
+        let devices = open(tmp.path()).unwrap().devices();
+        assert!(devices.list() == [device(1), device(2)]);
+        assert!(devices.allows(&device(1).fingerprint));
+        assert!(!devices.allows(&device(3).fingerprint));
+    }
+
+    #[test]
+    fn a_damaged_list_is_refused_and_kept() {
+        let tmp = private_tempdir();
+        let path = tmp.path().join(FILE);
+        let good = String::from_utf8(file(&[device(1)])).unwrap();
+        for (list, reason) in [
+            (String::new(), "damaged"),
+            (good[..good.len() / 2].into(), "damaged"),
+            (good.replace("Phone 1", "SECRET\n"), "damaged"),
+            (good.replace("AAAA", "SECRET"), "damaged"),
+            (good.replace("paired_by", "SECRET"), "damaged"),
+            (
+                good.replace("\"version\": 1", "\"version\": 2"),
+                "format version",
+            ),
+            (
+                String::from_utf8(file(&[device(1), device(2), device(1)])).unwrap(),
+                "one device twice",
+            ),
+        ] {
+            write_private(&path, list.as_bytes()).unwrap();
+            let error = refusal(open(tmp.path()));
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert!(error.contains(reason), "{error}");
+            assert!(
+                !error.contains("SECRET") && !error.contains("Phone"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), list.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_list_open_to_others_is_refused() {
+        let tmp = private_tempdir();
+        open(tmp.path()).unwrap();
+        let path = tmp.path().join(FILE);
+        chmod(&path, 0o644);
+        let error = refusal(open(tmp.path()));
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("mode 644"), "{error}");
+    }
+
+    #[test]
+    fn a_lost_list_is_not_an_empty_one() {
+        let tmp = private_tempdir();
+        let state = open(tmp.path()).unwrap();
+        let path = tmp.path().join(FILE);
+        assert!(path.exists(), "even an empty list is written");
+        state.identity().unwrap();
+        drop(state);
+
+        std::fs::remove_file(&path).unwrap();
+        let error = refusal(open(tmp.path()));
+        assert!(
+            error.contains(&format!("{} is missing", path.display())),
+            "{error}"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn every_handle_sees_a_change_at_once() {
+        let tmp = private_tempdir();
+        let state = open(tmp.path()).unwrap();
+        let phone = device(1).fingerprint;
+        let handle = state.devices();
+        // The handle fits where the TLS code asks who may connect.
+        let for_tls = handle.clone();
+        server_config(&Identity::generate().unwrap(), move |f| for_tls.allows(f)).unwrap();
+
+        let ask = || std::thread::scope(|s| s.spawn(|| handle.allows(&phone)).join().unwrap());
+        assert!(!ask());
+        state.devices().add(device(1)).unwrap();
+        assert!(ask());
+        state.devices().remove(&phone).unwrap();
+        assert!(!ask());
+    }
+
+    #[test]
+    fn last_seen_is_written_only_on_request() {
+        let tmp = private_tempdir();
+        let devices = open(tmp.path()).unwrap().devices();
+        devices.add(device(1)).unwrap();
+        let path = tmp.path().join(FILE);
+        let before = std::fs::read(&path).unwrap();
+
+        devices.seen(&device(1).fingerprint);
+        devices.seen(&device(2).fingerprint);
+        let list = devices.list();
+        assert_eq!(list.len(), 1, "a stranger is not added");
+        assert!(list[0].last_seen.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        devices.flush().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), file(&list));
+        // With nothing new it does not write: it would fail in a read-only folder.
+        chmod(tmp.path(), 0o500);
+        let idle = devices.flush();
+        chmod(tmp.path(), 0o700);
+        idle.unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_never_leaves_a_device_trusted() {
+        let tmp = private_tempdir();
+        let devices = open(tmp.path()).unwrap().devices();
+        devices.add(device(1)).unwrap();
+        let path = tmp.path().join(FILE);
+
+        chmod(tmp.path(), 0o500);
+        let added = devices.add(device(2));
+        let removed = devices.remove(&device(1).fingerprint);
+        chmod(tmp.path(), 0o700);
+
+        assert!(refusal(added).contains(path.to_str().unwrap()));
+        assert!(!devices.allows(&device(2).fingerprint));
+        assert!(refusal(removed).contains("still in the file"));
+        assert!(!devices.allows(&device(1).fingerprint));
+        assert_eq!(std::fs::read(&path).unwrap(), file(&[device(1)]));
+
+        // Trying again also repairs the file, although the device is already gone from memory.
+        assert!(!devices.remove(&device(1).fingerprint).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), file(&[]));
+    }
+
+    /// Enough devices that writing takes a moment.
+    fn many() -> Vec<Device> {
+        (0..2000).map(device).collect()
+    }
+
+    #[test]
+    fn a_kill_between_write_and_rename_keeps_the_old_list() {
+        let old = many();
+        let mut new = old.clone();
+        new.push(device(2000));
+        let (old_file, new_file) = (file(&old), file(&new));
+
+        // The child syncs the finished temporary file before it renames it, and the kill has to land
+        // there. What is on disk afterwards shows whether it did; if not, try again.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            let tmp = private_tempdir();
+            let path = tmp.path().join(FILE);
+            write_private(&path, &old_file).unwrap();
+            let mut child = Process::start("devices::tests::child_adds_a_device", tmp.path());
+            let unfinished = tmp.path().join(format!("devices.tmp{}", child.id()));
+            let written = || std::fs::metadata(&unfinished).is_ok_and(|m| m.len() > 0);
+            while !written() && !child.has_ended() && Instant::now() < deadline {}
+            while std::fs::metadata(&unfinished).is_ok_and(|m| m.len() < new_file.len() as u64)
+                && Instant::now() < deadline
+            {}
+            child.kill();
+
+            let found = std::fs::read(&path).unwrap();
+            if !unfinished.exists() {
+                assert!(found == old_file || found == new_file, "a torn file");
+                continue;
+            }
+            assert!(
+                std::fs::read(&unfinished).unwrap() == new_file,
+                "all was written"
+            );
+            assert!(found == old_file, "the old file changed");
+
+            let devices = open(tmp.path()).unwrap().devices();
+            assert!(devices.list() == old);
+            assert!(!unfinished.exists(), "the leftover is cleaned up");
+            return;
+        }
+        panic!("no kill landed between the write and the rename");
+    }
+
+    #[test]
+    #[ignore = "runs in a second process, started by the test above"]
+    fn child_adds_a_device() {
+        let Some(dir) = child_dir() else { return };
+        let devices = open(&dir).unwrap().devices();
+        devices.add(device(2000)).unwrap();
+    }
+}

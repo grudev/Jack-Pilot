@@ -1,0 +1,884 @@
+//! The state folder: the daemon's settings, its paired devices and its identity.
+//!
+//! Only the owner may use the folder or anything in it. A file that is damaged, open to others or a
+//! symlink stops the start, with its path in the error. The contents never get into an error or a log,
+//! and that is also why [`Config`] and [`State`] have no `Debug`.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read};
+use std::net::IpAddr;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use anyhow::{bail, ensure, Context, Result};
+use jack_pilot_proto::identity::{check_private, create_private_dir, write_private};
+use jack_pilot_proto::Identity;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::devices::{self, Devices};
+
+/// The state folder, inside the home folder.
+pub const STATE_DIR: &str = ".jack-pilot";
+
+const CONFIG: &str = "config.json";
+const IDENTITY: [&str; 2] = ["identity.key", "identity.crt"];
+const TMUTIL: &str = "/usr/bin/tmutil";
+
+/// Format of the JSON files. Any other version is refused.
+pub(crate) const VERSION: u32 = 1;
+
+/// `config.json`. Settings missing from the file keep their defaults.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    version: u32,
+    pub listen: Listen,
+    /// For paired devices.
+    pub port: u16,
+    /// For devices that are not paired yet.
+    pub pair_port: u16,
+    /// Folders in which sessions may run. None by default.
+    pub projects: Vec<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Listen {
+    /// The daemon picks from the private addresses of this machine.
+    Auto,
+    Addresses(Vec<IpAddr>),
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            listen: Listen::Auto,
+            port: 47600,
+            pair_port: 47601,
+            projects: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    fn check(&self) -> Result<()> {
+        if let Listen::Addresses(addrs) = &self.listen {
+            ensure!(!addrs.is_empty(), "the list of listen addresses is empty");
+            ensure!(
+                addrs.iter().all(may_listen_on),
+                "a listen address is public or stands for all interfaces; only loopback, private, \
+                 link-local and 100.64.0.0/10 addresses are allowed"
+            );
+        }
+        ensure!(self.port != 0 && self.pair_port != 0, "a port is 0");
+        ensure!(
+            self.port != self.pair_port,
+            "port and pair_port are the same"
+        );
+        ensure!(
+            self.projects.iter().all(|p| p.is_absolute()),
+            "a project folder is not an absolute path"
+        );
+        Ok(())
+    }
+}
+
+/// Whether the daemon may listen on this address: loopback, private, link-local, or the shared range
+/// 100.64.0.0/10 that some VPNs use. Everything else is refused, so an unusual kind of address is too.
+/// Ask this before each bind, also for an address that the daemon found by itself.
+pub fn may_listen_on(addr: &IpAddr) -> bool {
+    // Canonical, because ::ffff:0.0.0.0 and ::ffff:8.8.8.8 are IPv4 addresses in disguise.
+    match addr.to_canonical() {
+        IpAddr::V4(a) => {
+            let [first, second, ..] = a.octets();
+            let shared = first == 100 && (64..128).contains(&second);
+            a.is_loopback() || a.is_private() || a.is_link_local() || shared
+        }
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+    }
+}
+
+/// The open state folder. No other daemon can open it while this, or a [`Devices`] from it, exists.
+pub struct State {
+    folder: Arc<Folder>,
+    config: Config,
+    devices: Devices,
+}
+
+impl State {
+    /// `~/.jack-pilot`.
+    pub fn default_dir() -> Result<PathBuf> {
+        let home = std::env::home_dir().filter(|h| h.is_absolute());
+        Ok(home.context("cannot find the home folder")?.join(STATE_DIR))
+    }
+
+    /// Open the state in `dir`, creating it on first use.
+    pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with(dir, Path::new(TMUTIL))
+    }
+
+    /// `open` with another program in place of `tmutil`, so that tests leave Time Machine alone.
+    pub(crate) fn open_with(dir: &Path, tmutil: &Path) -> Result<Self> {
+        let folder = Arc::new(Folder::open(dir)?);
+        folder.remove_leftovers()?;
+        // Backups are only a matter of hygiene, so the daemon also runs without this.
+        if let Err(e) = exclude_from_backups(tmutil, &folder.path) {
+            eprintln!("warning: {e:#}");
+        }
+
+        let mut has_identity = false;
+        for name in IDENTITY {
+            has_identity |= folder.open_file(name)?.is_some();
+        }
+        let config: Config = folder.load(CONFIG)?.unwrap_or_default();
+        config
+            .check()
+            .with_context(|| format!("{} is not valid", folder.path_of(CONFIG).display()))?;
+        let devices = Devices::open(folder.clone(), has_identity)?;
+        Ok(Self {
+            folder,
+            config,
+            devices,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.folder.path
+    }
+
+    /// The daemon's identity, created on first use. That is only possible here, after the device list
+    /// was written, so an identity without a list means that the list got lost.
+    pub fn identity(&self) -> Result<Identity> {
+        let id = Identity::load_or_create(&self.folder.path)?;
+        self.folder.sync()?;
+        Ok(id)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: Config) -> Result<()> {
+        config.check()?;
+        self.folder.save(CONFIG, &config)?;
+        self.config = config;
+        Ok(())
+    }
+
+    /// A shared handle: every clone sees each change at once.
+    pub fn devices(&self) -> Devices {
+        self.devices.clone()
+    }
+}
+
+/// The folder on disk, locked for this process.
+pub(crate) struct Folder {
+    path: PathBuf,
+    /// Also holds the lock. It is on the folder and not on a file in it, which somebody could take for
+    /// a stale one and delete. The system releases it when the process ends, however it ends.
+    handle: File,
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a child process that is just being started has a copy of it
+        // for a moment, and that would keep the lock.
+        let _ = self.handle.unlock();
+    }
+}
+
+impl Folder {
+    fn open(dir: &Path) -> Result<Self> {
+        // Without a trailing slash: with one, the system would follow a symlink.
+        let path: PathBuf = std::path::absolute(dir)?.components().collect();
+        let mut options = OpenOptions::new();
+        options.read(true);
+        let handle = match open_checked(&path, &mut options, libc::O_DIRECTORY)? {
+            Some(handle) => handle,
+            None => {
+                create_private_dir(&path)?;
+                open_checked(&path, &mut options, libc::O_DIRECTORY)?
+                    .with_context(|| format!("{} disappeared", path.display()))?
+            }
+        };
+
+        match handle.try_lock() {
+            Ok(()) => Ok(Self { path, handle }),
+            Err(TryLockError::WouldBlock) => {
+                bail!("another daemon already uses {}", path.display())
+            }
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("cannot lock {}", path.display()))
+            }
+        }
+    }
+
+    pub(crate) fn path_of(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    /// `None` if there is no such file.
+    fn open_file(&self, name: &str) -> Result<Option<File>> {
+        let path = self.path_of(name);
+        let file = open_checked(&path, OpenOptions::new().read(true), 0)?;
+        if let Some(file) = &file {
+            let regular = file.metadata()?.is_file();
+            ensure!(regular, "{} is not a regular file", path.display());
+        }
+        Ok(file)
+    }
+
+    /// Read a JSON file. `None` if there is no such file.
+    pub(crate) fn load<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+        }
+
+        let Some(mut file) = self.open_file(name)? else {
+            return Ok(None);
+        };
+        let path = self.path_of(name);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        // serde_json's own message can quote the file, so only the position goes on.
+        let damaged = |e: serde_json::Error| {
+            anyhow::anyhow!(
+                "{} is damaged (line {}, column {})",
+                path.display(),
+                e.line(),
+                e.column()
+            )
+        };
+        // The version first: another version may well have fields that this one does not know.
+        let header: Header = serde_json::from_slice(&bytes).map_err(damaged)?;
+        ensure!(
+            header.version == VERSION,
+            "{} has a format version that this daemon does not know",
+            path.display()
+        );
+        serde_json::from_slice(&bytes).map_err(damaged).map(Some)
+    }
+
+    /// Replace a JSON file in one step. After an error the new contents may still be in place, if only
+    /// the last sync failed.
+    pub(crate) fn save(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        let path = self.path_of(name);
+        write_private(&path, &encode(value)?)
+            .with_context(|| format!("cannot save {}", path.display()))?;
+        self.sync()
+    }
+
+    /// Makes a rename last through a power cut.
+    fn sync(&self) -> Result<()> {
+        self.handle
+            .sync_all()
+            .with_context(|| format!("cannot sync {}", self.path.display()))
+    }
+
+    /// Remove what a killed daemon left half-written. The lock is held, so nobody is writing now.
+    fn remove_leftovers(&self) -> Result<()> {
+        let read = || format!("cannot list {}", self.path.display());
+        for entry in std::fs::read_dir(&self.path).with_context(read)? {
+            let entry = entry.with_context(read)?;
+            let ours = entry.file_name().to_str().is_some_and(is_leftover);
+            if ours && entry.file_type()?.is_file() {
+                std::fs::remove_file(entry.path())
+                    .with_context(|| format!("cannot remove {}", entry.path().display()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// The names `write_private` uses for its temporary files: `devices.tmp4242` for `devices.json`.
+fn is_leftover(name: &str) -> bool {
+    let Some((stem, pid)) = name.split_once(".tmp") else {
+        return false;
+    };
+    [CONFIG, devices::FILE, IDENTITY[0]]
+        .iter()
+        .any(|file| file.split_once('.').is_some_and(|(s, _)| s == stem))
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Open a file or folder of ours, without following a symlink. `None` if it does not exist. The
+/// checks look at what was opened, so it cannot be swapped between the check and its use.
+fn open_checked(path: &Path, options: &mut OpenOptions, flags: i32) -> Result<Option<File>> {
+    // Non-blocking, because opening a named pipe would wait for its other end.
+    options.custom_flags(flags | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            // The system's error for this differs between files and folders.
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+                bail!("{} is a symlink, which is not allowed here", path.display());
+            }
+            return Err(e).with_context(|| format!("cannot open {}", path.display()));
+        }
+    };
+    // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
+    check_owner(&file, path, unsafe { libc::geteuid() })?;
+    check_private(&file, path)?;
+    Ok(Some(file))
+}
+
+fn check_owner(file: &File, path: &Path, user: u32) -> Result<()> {
+    let owner = file.metadata()?.uid();
+    ensure!(
+        owner == user,
+        "{} belongs to another user (id {owner})",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Copies in backups would outlive a revoked device, and a restored old list would trust it again.
+fn exclude_from_backups(tmutil: &Path, dir: &Path) -> Result<()> {
+    let failed = || {
+        format!(
+            "{} may end up in Time Machine backups: {} failed",
+            dir.display(),
+            tmutil.display()
+        )
+    };
+    let out = Command::new(tmutil)
+        .arg("addexclusion")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(failed)?;
+    if !out.status.success() {
+        bail!("{} ({})", failed(), out.status);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::fs::Permissions;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Child;
+
+    use super::*;
+
+    /// Opens a state folder without touching Time Machine.
+    pub(crate) fn open(dir: &Path) -> Result<State> {
+        State::open_with(dir, Path::new("/usr/bin/true"))
+    }
+
+    /// The usual temporary folder is open to others, and so refused as a state folder.
+    pub(crate) fn private_tempdir() -> tempfile::TempDir {
+        let private = Permissions::from_mode(0o700);
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(private).tempdir().unwrap()
+    }
+
+    pub(crate) fn refusal<T>(result: Result<T>) -> String {
+        match result {
+            Ok(_) => panic!("this must be refused"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    pub(crate) fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    const CHILD_DIR: &str = "JACK_PILOT_TEST_DIR";
+
+    /// A second copy of this test program that runs only `test`, on the state folder `dir`.
+    pub(crate) struct Process(Child);
+
+    impl Process {
+        pub(crate) fn start(test: &str, dir: &Path) -> Self {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--ignored", "--nocapture"])
+                .env(CHILD_DIR, dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+
+        pub(crate) fn id(&self) -> u32 {
+            self.0.id()
+        }
+
+        /// Fails the test if the child ended with an error.
+        pub(crate) fn has_ended(&mut self) -> bool {
+            let status = self.0.try_wait().unwrap();
+            assert!(status.is_none_or(|s| s.success()), "the child failed");
+            status.is_some()
+        }
+
+        /// Waits until the child prints `word`, and returns what follows it on that line.
+        fn wait_for(&mut self, word: &str) -> String {
+            let out = BufReader::new(self.0.stdout.as_mut().unwrap());
+            out.lines()
+                .find_map(|line| Some(line.unwrap().split_once(word)?.1.trim().to_string()))
+                .expect("the child ended early")
+        }
+
+        /// SIGKILL, which gives the child no chance to clean up.
+        pub(crate) fn kill(&mut self) {
+            // `wait` would close it, and wake a child that reads it before the signal has landed.
+            let _stdin = self.0.stdin.take();
+            self.0.kill().unwrap();
+            self.0.wait().unwrap();
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The folder a child has to work on. `None` when the test was not started by [`Process`].
+    pub(crate) fn child_dir() -> Option<PathBuf> {
+        std::env::var_os(CHILD_DIR).map(PathBuf::from)
+    }
+
+    #[test]
+    fn config_round_trip_and_modes() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("pilot");
+        let mut state = open(&dir).unwrap();
+        assert!(*state.config() == Config::default());
+        assert!(state.config().projects.is_empty());
+        assert_eq!(
+            (state.config().port, state.config().pair_port),
+            (47600, 47601)
+        );
+
+        let mut config = state.config().clone();
+        config.listen = Listen::Addresses(vec![
+            "10.0.0.10".parse().unwrap(),
+            "fd00::1".parse().unwrap(),
+        ]);
+        config.port = 50000;
+        config.projects = vec!["/work/shop-api".into()];
+        state.set_config(config.clone()).unwrap();
+        let id = state.identity().unwrap().fingerprint;
+        assert!(*state.config() == config);
+        drop(state);
+
+        let state = open(&dir).unwrap();
+        assert!(*state.config() == config);
+        assert_eq!(state.identity().unwrap().fingerprint, id);
+
+        assert_eq!(mode(&dir), 0o700);
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            assert_eq!(mode(&entry.path()), 0o600, "{:?}", entry.path());
+            names.push(entry.file_name().into_string().unwrap());
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "config.json",
+                "devices.json",
+                "identity.crt",
+                "identity.key"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_config_keeps_the_other_defaults() {
+        let tmp = private_tempdir();
+        let config = r#"{"version": 1, "listen": "auto", "projects": ["/work/shop-api"]}"#;
+        write_private(&tmp.path().join(CONFIG), config.as_bytes()).unwrap();
+        let state = open(tmp.path()).unwrap();
+        assert_eq!(state.config().port, 47600);
+        assert_eq!(state.config().projects, [Path::new("/work/shop-api")]);
+    }
+
+    #[test]
+    fn bad_config_is_refused_without_quoting_it() {
+        let tmp = private_tempdir();
+        let path = tmp.path().join(CONFIG);
+        for (config, reason) in [
+            ("", "damaged"),
+            ("{", "damaged"),
+            ("{}", "damaged"),
+            (r#"{"version": 1} SECRET"#, "damaged (line 1, column 16)"),
+            (r#"{"version": 1, "port": "SECRET"}"#, "damaged"),
+            (r#"{"version": 1, "SECRET": 1}"#, "damaged"),
+            (
+                r#"{"version": 1, "listen": {"addresses": ["SECRET"]}}"#,
+                "damaged",
+            ),
+            (r#"{"version": 2, "SECRET": 1}"#, "format version"),
+            (r#"{"version": 1, "listen": {"addresses": []}}"#, "empty"),
+            (
+                r#"{"version": 1, "listen": {"addresses": ["0.0.0.0"]}}"#,
+                "all interfaces",
+            ),
+            (
+                r#"{"version": 1, "listen": {"addresses": ["10.0.0.10", "::"]}}"#,
+                "all interfaces",
+            ),
+            (
+                r#"{"version": 1, "listen": {"addresses": ["203.0.113.9"]}}"#,
+                "is public",
+            ),
+            (
+                r#"{"version": 1, "listen": {"addresses": ["10.0.0.10", "::ffff:8.8.8.8"]}}"#,
+                "is public",
+            ),
+            (
+                r#"{"version": 1, "listen": {"addresses": ["::ffff:0.0.0.0"]}}"#,
+                "all interfaces",
+            ),
+            (r#"{"version": 1, "port": 0}"#, "port is 0"),
+            (r#"{"version": 1, "pair_port": 0}"#, "port is 0"),
+            (r#"{"version": 1, "port": 47601}"#, "the same"),
+            (
+                r#"{"version": 1, "projects": ["SECRET/shop-api"]}"#,
+                "absolute",
+            ),
+        ] {
+            write_private(&path, config.as_bytes()).unwrap();
+            let error = refusal(open(tmp.path()));
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert!(error.contains(reason), "{config}: {error}");
+            assert!(!error.contains("SECRET"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_bad_new_config_is_not_saved() {
+        let tmp = private_tempdir();
+        let mut state = open(tmp.path()).unwrap();
+        let mut config = state.config().clone();
+        config.pair_port = config.port;
+        assert!(state.set_config(config).is_err());
+        for addr in ["203.0.113.9", "::ffff:8.8.8.8", "::"] {
+            let mut config = state.config().clone();
+            config.listen = Listen::Addresses(vec![addr.parse().unwrap()]);
+            assert!(state.set_config(config).is_err(), "{addr}");
+        }
+        assert!(*state.config() == Config::default());
+        assert!(!tmp.path().join(CONFIG).exists());
+    }
+
+    #[test]
+    fn only_private_addresses_may_be_listened_on() {
+        for addr in [
+            "127.0.0.1",
+            "10.0.0.10",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.0.10",
+            "169.254.0.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::ffff:10.0.0.10",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(may_listen_on(&addr.parse().unwrap()), "{addr}");
+        }
+        for addr in [
+            "0.0.0.0",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.2.10",
+            "203.0.113.9",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::ffff:0.0.0.0",
+            "::ffff:8.8.8.8",
+            "::ffff:203.0.113.9",
+            "::10.0.0.10",
+            "64:ff9b::a00:a",
+            "2001:db8::1",
+            "2606:4700::1",
+            "ff02::1",
+        ] {
+            assert!(!may_listen_on(&addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn chmod_list(change: &[&str], path: &Path) {
+        let done = Command::new("/bin/chmod").args(change).arg(path).status();
+        assert!(done.unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn access_lists_that_allow_anything_are_refused() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("pilot");
+        let mut state = open(&dir).unwrap();
+        state.set_config(Config::default()).unwrap();
+        state.identity().unwrap();
+        drop(state);
+
+        let files = [CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]];
+        let mut paths = vec![dir.clone()];
+        paths.extend(files.map(|name| dir.join(name)));
+        for path in paths {
+            let private = mode(&path);
+            chmod_list(&["+a", "everyone deny writeextattr"], &path);
+            open(&dir).unwrap();
+            // The entry that denies stays in front, so the check has to look past it.
+            for entry in ["everyone allow read", "nobody allow write"] {
+                chmod_list(&["+a", entry], &path);
+                assert_eq!(mode(&path), private, "the mode does not show it");
+                let error = refusal(open(&dir));
+                let fix = format!("run: chmod -N {}", path.display());
+                assert!(error.contains(&fix), "{error}");
+                chmod_list(&["-a", entry], &path);
+                open(&dir).unwrap();
+            }
+            chmod_list(&["-N"], &path);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_folder_that_inherits_an_access_list_stays_empty() {
+        let tmp = private_tempdir();
+        let inherited = "everyone allow read,file_inherit,directory_inherit";
+        chmod_list(&["+a", inherited], tmp.path());
+        let dir = tmp.path().join("pilot");
+        // The second time the folder is no longer new.
+        for _ in 0..2 {
+            let error = refusal(open(&dir));
+            let fix = format!("run: chmod -N {}", dir.display());
+            assert!(error.contains(&fix), "{error}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        // The command in the message is enough, also for the files that come later.
+        chmod_list(&["-N"], &dir);
+        open(&dir).unwrap().identity().unwrap();
+        open(&dir).unwrap();
+    }
+
+    #[test]
+    fn anything_open_to_others_is_refused() {
+        let tmp = private_tempdir();
+        let dir = tmp.path();
+        let mut state = open(dir).unwrap();
+        state.set_config(Config::default()).unwrap();
+        state.identity().unwrap();
+        drop(state);
+        for name in ["", CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]] {
+            // `join("")` would add a slash.
+            let path = if name.is_empty() {
+                dir.into()
+            } else {
+                dir.join(name)
+            };
+            let private = mode(&path);
+            for bits in [0o044, 0o040, 0o020, 0o001] {
+                chmod(&path, private | bits);
+                let error = refusal(open(dir));
+                assert!(
+                    error.contains(&format!("{} is open to others", path.display())),
+                    "{error}"
+                );
+                assert_eq!(
+                    mode(&path),
+                    private | bits,
+                    "a refusal must not repair the mode"
+                );
+            }
+            chmod(&path, private);
+        }
+        open(dir).unwrap();
+    }
+
+    #[test]
+    fn symlinks_are_refused() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("pilot");
+        let mut state = open(&dir).unwrap();
+        state.set_config(Config::default()).unwrap();
+        state.identity().unwrap();
+        drop(state);
+
+        let link = tmp.path().join("link");
+        symlink(&dir, &link).unwrap();
+        for path in [link.clone(), link.join(""), link.join(".")] {
+            let error = refusal(open(&path));
+            assert!(
+                error.contains(&format!("{} is a symlink", link.display())),
+                "{error}"
+            );
+        }
+
+        for name in [CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]] {
+            let (path, moved) = (dir.join(name), tmp.path().join(name));
+            std::fs::rename(&path, &moved).unwrap();
+            for target in [moved.as_path(), Path::new("nowhere")] {
+                symlink(target, &path).unwrap();
+                let error = refusal(open(&dir));
+                assert!(
+                    error.contains(&format!("{} is a symlink", path.display())),
+                    "{error}"
+                );
+                std::fs::remove_file(&path).unwrap();
+            }
+            std::fs::rename(&moved, &path).unwrap();
+        }
+        open(&dir).unwrap();
+    }
+
+    #[test]
+    fn another_users_file_is_refused() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let owner = tmp.as_file().metadata().unwrap().uid();
+        check_owner(tmp.as_file(), tmp.path(), owner).unwrap();
+        let error = refusal(check_owner(tmp.as_file(), tmp.path(), owner + 1));
+        assert!(error.contains(tmp.path().to_str().unwrap()), "{error}");
+    }
+
+    #[test]
+    fn a_named_pipe_is_refused_and_does_not_hang() {
+        let tmp = private_tempdir();
+        let path = tmp.path().join(CONFIG);
+        let made = Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .status();
+        assert!(made.unwrap().success());
+        let error = refusal(open(tmp.path()));
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn only_our_own_leftovers_are_removed() {
+        let tmp = private_tempdir();
+        let ours = ["config.tmp1", "devices.tmp4242", "identity.tmp77"];
+        let others = [
+            "notes.tmp1",
+            "devices.tmp",
+            "devices.tmp1x",
+            "devices.json.tmp1",
+            "x",
+        ];
+        for name in ours.iter().chain(&others) {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+        }
+        std::fs::create_dir(tmp.path().join("devices.tmp5")).unwrap();
+        open(tmp.path()).unwrap();
+        for name in ours {
+            assert!(!tmp.path().join(name).exists(), "{name}");
+        }
+        for name in others.iter().chain(&["devices.tmp5"]) {
+            assert!(tmp.path().join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_second_daemon_is_refused_until_the_first_one_dies() {
+        let tmp = private_tempdir();
+        let mut first = Process::start("state::tests::child_holds_the_folder", tmp.path());
+        let session = first.wait_for("holding, with session");
+        let signal = |signal: &str| {
+            let done = Command::new("/bin/kill").args([signal, &session]).status();
+            done.unwrap().success()
+        };
+        let error = refusal(open(tmp.path()));
+        assert!(error.contains("another daemon"), "{error}");
+        assert!(error.contains(tmp.path().to_str().unwrap()), "{error}");
+        // The first one is still there, so it was the lock that refused.
+        assert!(!first.has_ended());
+
+        // A session it started lives on, and must not keep the lock.
+        first.kill();
+        let reopened = open(tmp.path());
+        assert!(
+            signal("-KILL"),
+            "the session ended too early to prove anything"
+        );
+        reopened.unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs in a second process, started by the test above"]
+    fn child_holds_the_folder() {
+        let Some(dir) = child_dir() else { return };
+        let _state = open(&dir).unwrap();
+        let mut session = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        println!("holding, with session {}", session.id());
+        // Ends when the parent does, even if the parent crashes.
+        let _ = std::io::stdin().read(&mut [0]);
+        let _ = session.kill();
+        let _ = session.wait();
+    }
+
+    #[test]
+    fn the_lock_lasts_as_long_as_any_handle() {
+        let tmp = private_tempdir();
+        let devices = open(tmp.path()).unwrap().devices();
+        assert!(open(tmp.path()).is_err());
+        drop(devices);
+        open(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn the_folder_is_excluded_from_backups() {
+        let tmp = private_tempdir();
+        let (tool, dir) = (tmp.path().join("tmutil"), tmp.path().join("pilot"));
+        std::fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+        chmod(&tool, 0o700);
+        State::open_with(&dir, &tool).unwrap();
+        let args = std::fs::read_to_string(tmp.path().join("tmutil.args")).unwrap();
+        assert_eq!(args, format!("addexclusion\n{}\n", dir.display()));
+        assert_eq!(TMUTIL, "/usr/bin/tmutil");
+    }
+
+    #[test]
+    fn a_failed_backup_exclusion_is_only_a_warning() {
+        let tmp = private_tempdir();
+        for tool in ["/usr/bin/false", "/nonexistent/tmutil"] {
+            let tool = Path::new(tool);
+            let error = refusal(exclude_from_backups(tool, tmp.path()));
+            assert!(error.contains(tmp.path().to_str().unwrap()), "{error}");
+            State::open_with(tmp.path(), tool).unwrap();
+        }
+    }
+}
