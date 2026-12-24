@@ -20,3 +20,8 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.test.junit)
 }
+
+tasks.test {
+    // Samples that the daemon's tests read too. Without this, a change there would not rerun these.
+    inputs.dir(rootDir.resolve("../fixtures"))
+}
