@@ -1,14 +1,15 @@
 //! Every file in `fixtures/` against the value it stands for. The values are written out here, because
 //! a file that lost an optional field would still survive a plain round trip.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::path::PathBuf;
 
 use jack_pilot_proto::wire::{
-    error_code, AgentFrame, ClientFrame, ControlEvent, ControlHello, ControlLink, ControlMessage,
-    ControlOp, ControlReply, ControlRequest, ControlResult, Incoming, PairReply, PairRequest,
-    PilotMessage, SessionInfo, Tagged,
+    error_code, resolved_by, AgentFrame, ClientFrame, ControlEvent, ControlHello, ControlLink,
+    ControlMessage, ControlOp, ControlReply, ControlRequest, ControlResult, Decision, Incoming,
+    PairReply, PairRequest, PendingRequest, PermissionRequest, PilotMessage, Question,
+    QuestionOption, QuestionRequest, SessionInfo, Tagged,
 };
 use jack_pilot_proto::{Fingerprint, PairingCode, PROTO};
 use serde::de::DeserializeOwned;
@@ -274,7 +275,65 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
     ]
 }
 
+fn permission_request() -> PermissionRequest {
+    PermissionRequest {
+        request_id: "r-0001".into(),
+        tool: "Bash".into(),
+        input: json!({"command": "cargo test --workspace", "description": "Run all tests"}),
+        reason: "Bash commands need approval.".into(),
+        timeout_ms: 120_000,
+        seq: 41,
+        ts: 1_700_000_000_041,
+    }
+}
+
+fn question_request() -> QuestionRequest {
+    let option = |label: &str, description: &str, preview: Option<&str>| QuestionOption {
+        label: label.into(),
+        description: description.into(),
+        preview: preview.map(Into::into),
+    };
+    QuestionRequest {
+        request_id: "r-0002".into(),
+        timeout_ms: 120_000,
+        seq: 42,
+        questions: vec![
+            Question {
+                id: "q0".into(),
+                header: "Database".into(),
+                question: "Which database should the tests use?".into(),
+                multi_select: false,
+                options: vec![
+                    option(
+                        "SQLite",
+                        "No server needed",
+                        Some("DATABASE_URL=sqlite::memory:"),
+                    ),
+                    option("Postgres", "The same as in production", None),
+                ],
+            },
+            Question {
+                id: "q1".into(),
+                header: "Checks".into(),
+                question: "Which checks should run first?".into(),
+                multi_select: true,
+                options: vec![
+                    option("Format", "cargo fmt", None),
+                    option("Lint", "cargo clippy", None),
+                ],
+            },
+        ],
+    }
+}
+
 fn client_frames() -> Samples<Incoming<ClientFrame>> {
+    let permission_reply = |decision| {
+        Known(ClientFrame::PermissionReply {
+            request_id: "r-0001".into(),
+            decision,
+            id: "a-0001".into(),
+        })
+    };
     vec![
         (
             "client_frame.hello.json",
@@ -306,6 +365,35 @@ fn client_frames() -> Samples<Incoming<ClientFrame>> {
             }),
         ),
         (
+            "client_frame.permission_reply.json",
+            permission_reply(Decision::Allow),
+        ),
+        (
+            "client_frame.permission_reply.deny.json",
+            permission_reply(Decision::Deny),
+        ),
+        (
+            "client_frame.question_reply.json",
+            Known(ClientFrame::QuestionReply {
+                request_id: "r-0002".into(),
+                declined: false,
+                answers: BTreeMap::from([
+                    ("q0".into(), vec!["SQLite".into()]),
+                    ("q1".into(), vec!["Format".into(), "Lint".into()]),
+                ]),
+                id: "a-0002".into(),
+            }),
+        ),
+        (
+            "client_frame.question_reply.declined.json",
+            Known(ClientFrame::QuestionReply {
+                request_id: "r-0002".into(),
+                declined: true,
+                answers: BTreeMap::new(),
+                id: "a-0002".into(),
+            }),
+        ),
+        (
             "client_frame.unknown.json",
             unknown(json!({"type": "from_the_future", "detail": "example"})),
         ),
@@ -313,16 +401,74 @@ fn client_frames() -> Samples<Incoming<ClientFrame>> {
 }
 
 fn agent_frames() -> Samples<Incoming<AgentFrame>> {
+    let ready = |pending| {
+        Known(AgentFrame::Ready {
+            proto: PROTO,
+            session: "s-0001".into(),
+            seq: 42,
+            oldest_seq: 1,
+            running: true,
+            pending,
+        })
+    };
+    let permission_resolved = |decision, by: &str| {
+        Known(AgentFrame::PermissionResolved {
+            request_id: "r-0001".into(),
+            decision,
+            by: by.into(),
+            seq: 43,
+        })
+    };
+    let question_resolved = |by: &str, declined| {
+        Known(AgentFrame::QuestionResolved {
+            request_id: "r-0002".into(),
+            by: by.into(),
+            declined,
+            seq: 44,
+        })
+    };
     vec![
+        ("agent_frame.ready.json", ready(vec![])),
         (
-            "agent_frame.ready.json",
-            Known(AgentFrame::Ready {
-                proto: PROTO,
-                session: "s-0001".into(),
-                seq: 42,
-                oldest_seq: 1,
-                running: true,
-            }),
+            "agent_frame.ready.pending.json",
+            ready(vec![
+                Known(PendingRequest::PermissionRequest(permission_request())),
+                Known(PendingRequest::QuestionRequest(question_request())),
+            ]),
+        ),
+        (
+            "agent_frame.ready.unknown_pending.json",
+            ready(vec![unknown(
+                json!({"type": "from_the_future", "detail": "example"}),
+            )]),
+        ),
+        (
+            "agent_frame.permission_request.json",
+            Known(AgentFrame::PermissionRequest(permission_request())),
+        ),
+        (
+            "agent_frame.permission_resolved.json",
+            permission_resolved(Decision::Allow, "My Android"),
+        ),
+        (
+            "agent_frame.permission_resolved.by_mac.json",
+            permission_resolved(Decision::Allow, resolved_by::MAC),
+        ),
+        (
+            "agent_frame.permission_resolved.by_daemon.json",
+            permission_resolved(Decision::Deny, resolved_by::DAEMON),
+        ),
+        (
+            "agent_frame.question_request.json",
+            Known(AgentFrame::QuestionRequest(question_request())),
+        ),
+        (
+            "agent_frame.question_resolved.json",
+            question_resolved("My Android", false),
+        ),
+        (
+            "agent_frame.question_resolved.by_daemon.json",
+            question_resolved(resolved_by::DAEMON, true),
         ),
         (
             "agent_frame.frame.json",
@@ -351,6 +497,14 @@ fn agent_frames() -> Samples<Incoming<AgentFrame>> {
                 code: error_code::NOT_RUNNING.into(),
                 reference: Some("p-0001".into()),
                 message: "The session is stopped.".into(),
+            }),
+        ),
+        (
+            "agent_frame.error.not_pending.json",
+            Known(AgentFrame::Error {
+                code: error_code::NOT_PENDING.into(),
+                reference: Some("a-0001".into()),
+                message: "This request was already answered.".into(),
             }),
         ),
         (
@@ -525,12 +679,22 @@ variants!(ClientFrame, client_frame, CLIENT_FRAMES, {
     ClientFrame::Hello { .. } => "hello",
     ClientFrame::Say { .. } => "say",
     ClientFrame::Interrupt { .. } => "interrupt",
+    ClientFrame::PermissionReply { .. } => "permission_reply",
+    ClientFrame::QuestionReply { .. } => "question_reply",
 });
 variants!(AgentFrame, agent_frame, AGENT_FRAMES, {
     AgentFrame::Ready { .. } => "ready",
     AgentFrame::Frame { .. } => "frame",
+    AgentFrame::PermissionRequest(_) => "permission_request",
+    AgentFrame::PermissionResolved { .. } => "permission_resolved",
+    AgentFrame::QuestionRequest(_) => "question_request",
+    AgentFrame::QuestionResolved { .. } => "question_resolved",
     AgentFrame::Accepted { .. } => "accepted",
     AgentFrame::Error { .. } => "error",
+});
+variants!(PendingRequest, pending_request, PENDING_REQUESTS, {
+    PendingRequest::PermissionRequest(_) => "permission_request",
+    PendingRequest::QuestionRequest(_) => "question_request",
 });
 variants!(PilotMessage, pilot_message, PILOT_MESSAGES, {
     PilotMessage::Prompt { .. } => "pilot_prompt",
@@ -601,6 +765,14 @@ fn every_variant_has_a_fixture() {
         known(client_frames()).iter().map(client_frame),
     );
     assert_all_sampled(AGENT_FRAMES, known(agent_frames()).iter().map(agent_frame));
+
+    let mut pending = vec![];
+    for frame in known(agent_frames()) {
+        if let AgentFrame::Ready { pending: open, .. } = frame {
+            pending.extend(open.into_iter().map(|request| ("in ready", request)));
+        }
+    }
+    assert_all_sampled(PENDING_REQUESTS, known(pending).iter().map(pending_request));
     assert_all_sampled(
         PILOT_MESSAGES,
         known(pilot_messages()).iter().map(pilot_message),
@@ -618,6 +790,7 @@ fn receivers_know_every_variant() {
     ]);
     assert_tags::<ClientFrame>(&[("type", CLIENT_FRAMES)]);
     assert_tags::<AgentFrame>(&[("type", AGENT_FRAMES)]);
+    assert_tags::<PendingRequest>(&[("type", PENDING_REQUESTS)]);
     assert_tags::<PilotMessage>(&[("type", PILOT_MESSAGES)]);
 }
 

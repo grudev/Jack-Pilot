@@ -46,6 +46,18 @@ On a session connection the path names the session. No message does. If there is
 
 In the last two cases, an `oldest_seq` above 1 in `ready` means that older history is gone.
 
+### Permission requests and questions
+
+Jack waits until somebody answers a `permission_request` or a `question_request`. The phone answers with `permission_reply` or `question_reply`.
+
+- **Which requests are open:** those in `pending` of `ready`, and those with a `seq` above the one in `ready`, until the `permission_resolved` or `question_resolved` with the same `request_id` comes. A replayed request that is not in `pending` is already closed. If `pending` is absent, there are none.
+- **`decision`:** exactly `allow` or `deny`. Any other value is a wrong field, code `bad_frame`. It never counts as an answer.
+- **`timeout_ms`:** advice for a countdown. When it is over, the request is still open. The phone must not take that as an answer.
+- **`answers`:** from the `id` of a question to a list of strings, also for a single choice.
+- **`by`:** the name of the device that answered, `@mac` for the person at the Mac, or `@daemon` when nobody could answer. `@daemon` always comes with `deny` or `declined`. The daemon fills `by` in from the key of the connection. A reply has no field for it, and no device name starts with `@`.
+
+The daemon answers every `say`, `interrupt`, `permission_reply` and `question_reply` with one `accepted` or one `error`. Its `ref` is the `id` of that message. An `interrupt` when no turn runs is `accepted`. A reply to a request that is no longer open gets the code `not_pending`: show it as "already answered", not as a failure.
+
 ### After an error
 
 These errors close the connection:
@@ -55,7 +67,7 @@ These errors close the connection:
 - `no_such_session` on a session connection
 - `bad_frame` for the first message
 
-After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `not_running` and `busy`.
+After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `not_running`, `busy` and `not_pending`.
 
 On the control connection, an error that belongs to a request is a reply with the `id` of that request. This includes `no_such_session`, which does not close a control connection. If the daemon could not read an `id`, it sends the connection's own error (`control_link.error.json`).
 
@@ -63,7 +75,7 @@ The pairing connection has no error message. The daemon sends `refused` and clos
 
 ## Rules for all messages
 
-- **Numbers:** a number in `id`, `seq` or `ts` is always below 2^53, so every JSON reader can hold it exactly.
+- **Numbers:** a number in `id`, `seq`, `ts` or `timeout_ms` is always below 2^53, so every JSON reader can hold it exactly.
 - **Optional fields:** an absent field is left out. It is never sent as `null`.
 - **Repeated keys:** a sender never puts the same key twice in one object. A receiver takes the last one or refuses the message.
 - **Size:** the limit applies to the raw message, before it is decoded. It is 1 MiB from phone to daemon and 16 MiB from daemon to phone.
@@ -78,6 +90,7 @@ A newer app or daemon can send a type that the other side does not know. This mu
 - **Unknown `result` in a control reply:** the phone reads the `id` and treats that request as failed.
 - **An `id` anywhere else:** only an unknown `op` or `result` has the `id` of a request. An unknown `event` or `type` can have an `id` that means something else. Ignore the whole message, and do not touch the request with that number. The sample is `control_event.unknown.with_id.json`.
 - **Unknown `msg.type` that starts with `pilot_`:** ignore `msg`, but count the frame's `seq` as received. Other `msg` types come from Jack.
+- **Unknown `type` inside `pending`:** ignore that entry, and use the rest of `ready`. The sample is `agent_frame.ready.unknown_pending.json`.
 - **Unknown field in a known type:** ignore the field.
 - **Known type with a missing or wrong field:** this is an error, code `bad_frame`. It is not an unknown type.
 - **No type field at all:** also `bad_frame`. `pair_request.json` is the only message without one.
@@ -95,6 +108,7 @@ A newer app or daemon can send a type that the other side does not know. This mu
 | `no_such_session` | There is no session with this id. A session connection closes. |
 | `not_running` | The session exists, but Jack does not run in it. |
 | `busy` | The session cannot do this now. Try again later. |
+| `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. |
 
 More codes can come later. Treat an unknown code as a plain failure and show `message`.
 

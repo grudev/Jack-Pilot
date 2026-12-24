@@ -1,0 +1,15 @@
+{
+  "type": "question_reply",
+  "request_id": "r-0002",
+  "declined": false,
+  "answers": {
+    "q0": [
+      "SQLite"
+    ],
+    "q1": [
+      "Format",
+      "Lint"
+    ]
+  },
+  "id": "a-0002"
+}
