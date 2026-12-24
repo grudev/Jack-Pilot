@@ -1,4 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Jack Pilot</string>
+    <string name="app_name" translatable="false">Jack Pilot</string>
+
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting</string>
+    <string name="status_offline">Offline</string>
+    <string name="sender_you">You</string>
+    <string name="sender_jack">Jack</string>
+    <string name="tool_safe">Done</string>
+    <string name="tool_refused">Refused</string>
+    <string name="row_selected">Selected</string>
+    <string name="key_matches">Matches</string>
+    <string name="key_differs">Doesn’t match</string>
+    <string name="action_back">Back</string>
+    <string name="action_send">Send</string>
 </resources>

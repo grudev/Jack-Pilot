@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#1F2933</color>
+    <!-- Same as JackColors.Screen: the window shows it before Compose draws. -->
+    <color name="app_screen">#151A4A</color>
 </resources>
