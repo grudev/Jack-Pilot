@@ -36,7 +36,9 @@ impl Pinned {
         if (self.allow)(&Fingerprint::of_cert(cert)?) {
             return Ok(());
         }
-        Err(Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))
+        Err(Error::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        ))
     }
 
     fn signature(
@@ -45,11 +47,18 @@ impl Pinned {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(msg, cert, dss, &self.provider.signature_verification_algorithms)
+        verify_tls13_signature(
+            msg,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -122,13 +131,23 @@ impl ClientCertVerifier for Pinned {
     }
 }
 
+// rustls deprecates its ring provider only because it lacks post-quantum key exchange. The
+// replacement would add a second cryptography library, aws-lc-rs.
+#[allow(deprecated)]
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
 /// Server side: only clients whose key passes `allow` complete the handshake.
 pub fn server_config(
     id: &Identity,
     allow: impl Fn(&Fingerprint) -> bool + Send + Sync + 'static,
 ) -> Result<Arc<ServerConfig>> {
-    let provider = Arc::new(ring::default_provider());
-    let verifier = Arc::new(Pinned { allow: Arc::new(allow), provider: provider.clone() });
+    let provider = provider();
+    let verifier = Arc::new(Pinned {
+        allow: Arc::new(allow),
+        provider: provider.clone(),
+    });
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
@@ -141,9 +160,11 @@ pub fn server_config(
 
 /// Client side: talks only to the daemon with this exact key.
 pub fn client_config(id: &Identity, daemon: Fingerprint) -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(ring::default_provider());
-    let verifier =
-        Arc::new(Pinned { allow: Arc::new(move |f| *f == daemon), provider: provider.clone() });
+    let provider = provider();
+    let verifier = Arc::new(Pinned {
+        allow: Arc::new(move |f| *f == daemon),
+        provider: provider.clone(),
+    });
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()

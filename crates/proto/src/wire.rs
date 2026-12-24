@@ -17,8 +17,12 @@ pub struct PairRequest {
 pub enum PairReply {
     /// The code was right; a person now has to confirm on the machine.
     Confirming,
-    Paired { daemon_name: String },
-    Refused { reason: String },
+    Paired {
+        daemon_name: String,
+    },
+    Refused {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,8 +43,13 @@ pub enum ControlOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    RenameSession { session: String, name: String },
-    StopSession { session: String },
+    RenameSession {
+        session: String,
+        name: String,
+    },
+    StopSession {
+        session: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

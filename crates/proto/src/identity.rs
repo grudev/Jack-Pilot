@@ -18,7 +18,9 @@ pub struct Fingerprint(pub [u8; 32]);
 impl Fingerprint {
     pub fn of_cert(cert: &CertificateDer<'_>) -> Result<Self, rustls::Error> {
         let parsed = rustls::server::ParsedCertificate::try_from(cert)?;
-        Ok(Self(Sha256::digest(parsed.subject_public_key_info()).into()))
+        Ok(Self(
+            Sha256::digest(parsed.subject_public_key_info()).into(),
+        ))
     }
 
     /// The form people compare by eye: the first 8 bytes, in groups.
@@ -46,7 +48,9 @@ impl fmt::Debug for Fingerprint {
 impl FromStr for Fingerprint {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
-        let bytes = URL_SAFE_NO_PAD.decode(s).context("fingerprint is not base64url")?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(s)
+            .context("fingerprint is not base64url")?;
         match <[u8; 32]>::try_from(bytes) {
             Ok(b) => Ok(Self(b)),
             Err(_) => bail!("fingerprint has the wrong length"),
@@ -62,7 +66,9 @@ impl serde::Serialize for Fingerprint {
 
 impl<'de> serde::Deserialize<'de> for Fingerprint {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -75,14 +81,19 @@ pub struct Identity {
 impl Identity {
     pub fn generate() -> Result<Self> {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-        let cert = rcgen::CertificateParams::new(vec!["jack-pilot".to_string()])?.self_signed(&key)?;
+        let cert =
+            rcgen::CertificateParams::new(vec!["jack-pilot".to_string()])?.self_signed(&key)?;
         Self::from_der(cert.der().to_vec(), key.serialize_der())
     }
 
     fn from_der(cert: Vec<u8>, key: Vec<u8>) -> Result<Self> {
         let cert = CertificateDer::from(cert);
         let fingerprint = Fingerprint::of_cert(&cert).context("stored certificate is damaged")?;
-        Ok(Self { cert, key: key.into(), fingerprint })
+        Ok(Self {
+            cert,
+            key: key.into(),
+            fingerprint,
+        })
     }
 
     pub fn key(&self) -> PrivateKeyDer<'static> {
@@ -105,7 +116,10 @@ impl Identity {
                 Ok(id)
             }
             // Half an identity must not be replaced silently: every paired device would break.
-            _ => bail!("identity in {} is incomplete; restore it or remove both files", dir.display()),
+            _ => bail!(
+                "identity in {} is incomplete; restore it or remove both files",
+                dir.display()
+            ),
         }
     }
 }
@@ -126,7 +140,11 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
@@ -136,7 +154,10 @@ fn check_private(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
-        bail!("{} is readable by others (mode {mode:o}); run: chmod 600 {0}", path.display());
+        bail!(
+            "{} is readable by others (mode {mode:o}); run: chmod 600 {0}",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -155,9 +176,15 @@ mod tests {
 
         use std::os::unix::fs::PermissionsExt;
         let key = home.join("identity.key");
-        assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Identity::load_or_create(&home).is_err(), "a readable key must be refused");
+        assert!(
+            Identity::load_or_create(&home).is_err(),
+            "a readable key must be refused"
+        );
     }
 
     #[test]
