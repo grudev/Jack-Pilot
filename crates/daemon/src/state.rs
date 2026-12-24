@@ -1,12 +1,14 @@
-//! The state folder: the daemon's settings, its paired devices and its identity.
+//! The state folder: the daemon's settings, its paired devices, its identity and its audit log.
 //!
 //! Only the owner may use the folder or anything in it. A file that is damaged, open to others or a
 //! symlink stops the start, with its path in the error. The contents never get into an error or a log,
 //! and that is also why [`Config`] and [`State`] have no `Debug`.
 
+use std::ffi::CString;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::net::IpAddr;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +20,7 @@ use jack_pilot_proto::Identity;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::Audit;
 use crate::devices::{self, Devices};
 
 /// The state folder, inside the home folder.
@@ -102,11 +105,13 @@ pub fn may_listen_on(addr: &IpAddr) -> bool {
     }
 }
 
-/// The open state folder. No other daemon can open it while this, or a [`Devices`] from it, exists.
+/// The open state folder. No other daemon can open it while this, or a [`Devices`] or
+/// [`Audit`] from it, exists.
 pub struct State {
     folder: Arc<Folder>,
     config: Config,
     devices: Devices,
+    audit: Audit,
 }
 
 impl State {
@@ -139,10 +144,12 @@ impl State {
             .check()
             .with_context(|| format!("{} is not valid", folder.path_of(CONFIG).display()))?;
         let devices = Devices::open(folder.clone(), has_identity)?;
+        let audit = Audit::open(folder.clone())?;
         Ok(Self {
             folder,
             config,
             devices,
+            audit,
         })
     }
 
@@ -172,6 +179,11 @@ impl State {
     /// A shared handle: every clone sees each change at once.
     pub fn devices(&self) -> Devices {
         self.devices.clone()
+    }
+
+    /// A shared handle, like the one to the devices.
+    pub fn audit(&self) -> Audit {
+        self.audit.clone()
     }
 }
 
@@ -230,6 +242,44 @@ impl Folder {
             ensure!(regular, "{} is not a regular file", path.display());
         }
         Ok(file)
+    }
+
+    /// Open a file to read it and to add to its end, creating it on first use.
+    pub(crate) fn open_to_append(&self, name: &str) -> Result<File> {
+        let path = self.path_of(name);
+        let file = match checked(self.open_here(name, 0), &path)? {
+            Some(file) => file,
+            None => {
+                let new = self.open_here(name, libc::O_CREAT | libc::O_EXCL);
+                let file = checked(new, &path)?
+                    .with_context(|| format!("cannot create {}", path.display()))?;
+                self.sync()?;
+                file
+            }
+        };
+        let regular = file.metadata()?.is_file();
+        ensure!(regular, "{} is not a regular file", path.display());
+        Ok(file)
+    }
+
+    /// Looks in the folder that is locked, even if another one has taken its path since. The checks
+    /// compare with the path, so then they refuse.
+    fn open_here(&self, name: &str, flags: i32) -> io::Result<File> {
+        let name = CString::new(name)?;
+        let flags = flags
+            | libc::O_RDWR
+            | libc::O_APPEND
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
+        let mode: libc::c_uint = 0o600;
+        // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
+        let fd = unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor was just opened, and nothing else owns it.
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 
     /// Read a JSON file. `None` if there is no such file.
@@ -314,12 +364,17 @@ fn is_leftover(name: &str) -> bool {
         && pid.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Open a file or folder of ours, without following a symlink. `None` if it does not exist. The
-/// checks look at what was opened, so it cannot be swapped between the check and its use.
+/// Open a file or folder of ours, without following a symlink. `None` if it does not exist.
 fn open_checked(path: &Path, options: &mut OpenOptions, flags: i32) -> Result<Option<File>> {
     // Non-blocking, because opening a named pipe would wait for its other end.
     options.custom_flags(flags | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = match options.open(path) {
+    checked(options.open(path), path)
+}
+
+/// Refuse what was opened if anyone but this user can use it. `None` if it does not exist. The checks
+/// look at the open file, so it cannot be swapped between the check and its use.
+fn checked(opened: io::Result<File>, path: &Path) -> Result<Option<File>> {
+    let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -375,6 +430,7 @@ pub(crate) mod tests {
     use std::process::Child;
 
     use super::*;
+    use crate::audit;
 
     /// Opens a state folder without touching Time Machine.
     pub(crate) fn open(dir: &Path) -> Result<State> {
@@ -503,6 +559,7 @@ pub(crate) mod tests {
         assert_eq!(
             names,
             [
+                "audit.log",
                 "config.json",
                 "devices.json",
                 "identity.crt",
@@ -649,7 +706,7 @@ pub(crate) mod tests {
         state.identity().unwrap();
         drop(state);
 
-        let files = [CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]];
+        let files = [CONFIG, devices::FILE, audit::FILE, IDENTITY[0], IDENTITY[1]];
         let mut paths = vec![dir.clone()];
         paths.extend(files.map(|name| dir.join(name)));
         for path in paths {
@@ -698,7 +755,14 @@ pub(crate) mod tests {
         state.set_config(Config::default()).unwrap();
         state.identity().unwrap();
         drop(state);
-        for name in ["", CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]] {
+        for name in [
+            "",
+            CONFIG,
+            devices::FILE,
+            audit::FILE,
+            IDENTITY[0],
+            IDENTITY[1],
+        ] {
             // `join("")` would add a slash.
             let path = if name.is_empty() {
                 dir.into()
@@ -743,7 +807,7 @@ pub(crate) mod tests {
             );
         }
 
-        for name in [CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]] {
+        for name in [CONFIG, devices::FILE, audit::FILE, IDENTITY[0], IDENTITY[1]] {
             let (path, moved) = (dir.join(name), tmp.path().join(name));
             std::fs::rename(&path, &moved).unwrap();
             for target in [moved.as_path(), Path::new("nowhere")] {
