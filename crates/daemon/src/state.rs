@@ -47,19 +47,57 @@ pub struct Config {
     pub projects: Vec<PathBuf>,
 }
 
+/// Where to listen. The two lists work together, and either may name what is not there yet.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Listen {
-    /// The daemon picks from the private addresses of this machine.
-    Auto,
-    Addresses(Vec<IpAddr>),
+#[serde(deny_unknown_fields, default)]
+pub struct Listen {
+    /// Names of network interfaces. The daemon follows their addresses, because a router can hand out
+    /// a new one at any time. [`OWN_INTERFACES`] is the only pattern; every other entry is one name.
+    pub interfaces: Vec<String>,
+    /// Fixed addresses, for example the one of a VPN.
+    pub addresses: Vec<IpAddr>,
+}
+
+/// The network ports of the Mac itself: `en0`, `en1` and so on. Tunnels, bridges and containers have
+/// other names. They have to be named, because behind them can be strangers.
+pub const OWN_INTERFACES: &str = "en*";
+
+impl Default for Listen {
+    fn default() -> Self {
+        Self {
+            interfaces: vec![OWN_INTERFACES.into()],
+            addresses: Vec::new(),
+        }
+    }
+}
+
+impl Listen {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.interfaces.is_empty() || !self.addresses.is_empty(),
+            "both lists of what to listen on are empty"
+        );
+        let name = |n: &String| {
+            n == OWN_INTERFACES || !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric())
+        };
+        ensure!(
+            self.interfaces.iter().all(name),
+            "a listen interface is neither {OWN_INTERFACES} nor the name of one interface"
+        );
+        ensure!(
+            self.addresses.iter().all(may_listen_on),
+            "a listen address is public or stands for all interfaces; only loopback, private, \
+             link-local and 100.64.0.0/10 addresses are allowed"
+        );
+        Ok(())
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             version: VERSION,
-            listen: Listen::Auto,
+            listen: Listen::default(),
             port: 47600,
             pair_port: 47601,
             projects: Vec::new(),
@@ -69,14 +107,7 @@ impl Default for Config {
 
 impl Config {
     fn check(&self) -> Result<()> {
-        if let Listen::Addresses(addrs) = &self.listen {
-            ensure!(!addrs.is_empty(), "the list of listen addresses is empty");
-            ensure!(
-                addrs.iter().all(may_listen_on),
-                "a listen address is public or stands for all interfaces; only loopback, private, \
-                 link-local and 100.64.0.0/10 addresses are allowed"
-            );
-        }
+        self.listen.check()?;
         ensure!(self.port != 0 && self.pair_port != 0, "a port is 0");
         ensure!(
             self.port != self.pair_port,
@@ -533,10 +564,10 @@ pub(crate) mod tests {
         );
 
         let mut config = state.config().clone();
-        config.listen = Listen::Addresses(vec![
-            "10.0.0.10".parse().unwrap(),
-            "fd00::1".parse().unwrap(),
-        ]);
+        config.listen = Listen {
+            interfaces: vec!["en0".into()],
+            addresses: vec!["10.0.0.10".parse().unwrap(), "fd00::1".parse().unwrap()],
+        };
         config.port = 50000;
         config.projects = vec!["/work/shop-api".into()];
         state.set_config(config.clone()).unwrap();
@@ -571,10 +602,12 @@ pub(crate) mod tests {
     #[test]
     fn a_short_config_keeps_the_other_defaults() {
         let tmp = private_tempdir();
-        let config = r#"{"version": 1, "listen": "auto", "projects": ["/work/shop-api"]}"#;
+        let config = r#"{"version": 1, "listen": {"addresses": ["10.0.0.10"]},
+            "projects": ["/work/shop-api"]}"#;
         write_private(&tmp.path().join(CONFIG), config.as_bytes()).unwrap();
         let state = open(tmp.path()).unwrap();
         assert_eq!(state.config().port, 47600);
+        assert_eq!(state.config().listen.interfaces, [OWN_INTERFACES]);
         assert_eq!(state.config().projects, [Path::new("/work/shop-api")]);
     }
 
@@ -594,7 +627,24 @@ pub(crate) mod tests {
                 "damaged",
             ),
             (r#"{"version": 2, "SECRET": 1}"#, "format version"),
-            (r#"{"version": 1, "listen": {"addresses": []}}"#, "empty"),
+            (r#"{"version": 1, "listen": "SECRET"}"#, "damaged"),
+            (r#"{"version": 1, "listen": {"SECRET": []}}"#, "damaged"),
+            (
+                r#"{"version": 1, "listen": {"interfaces": [], "addresses": []}}"#,
+                "empty",
+            ),
+            (
+                r#"{"version": 1, "listen": {"interfaces": ["*"]}}"#,
+                "the name of one interface",
+            ),
+            (
+                r#"{"version": 1, "listen": {"interfaces": ["en0", "SECRET*"]}}"#,
+                "the name of one interface",
+            ),
+            (
+                r#"{"version": 1, "listen": {"interfaces": [""]}}"#,
+                "the name of one interface",
+            ),
             (
                 r#"{"version": 1, "listen": {"addresses": ["0.0.0.0"]}}"#,
                 "all interfaces",
@@ -640,7 +690,7 @@ pub(crate) mod tests {
         assert!(state.set_config(config).is_err());
         for addr in ["203.0.113.9", "::ffff:8.8.8.8", "::"] {
             let mut config = state.config().clone();
-            config.listen = Listen::Addresses(vec![addr.parse().unwrap()]);
+            config.listen.addresses = vec![addr.parse().unwrap()];
             assert!(state.set_config(config).is_err(), "{addr}");
         }
         assert!(*state.config() == Config::default());
