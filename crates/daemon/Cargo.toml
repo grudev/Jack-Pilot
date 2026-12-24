@@ -1,0 +1,4 @@
+[package]
+name = "jack-pilot"
+version.workspace = true
+edition.workspace = true
