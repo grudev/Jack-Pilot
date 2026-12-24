@@ -1,0 +1,5 @@
+{
+  "type": "error",
+  "code": "proto_mismatch",
+  "message": "This daemon speaks version 1."
+}

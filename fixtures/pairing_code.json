@@ -1,0 +1,12 @@
+{
+  "uri": "jackpilot://pair?v=1&f=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&s=AgICAgICAgICAgICAgICAg&a=192.0.2.10,2001:db8::10&p=47600&q=47601&n=TXkgTWFj",
+  "fingerprint": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+  "secret": "AgICAgICAgICAgICAgICAg",
+  "addrs": [
+    "192.0.2.10",
+    "2001:db8::10"
+  ],
+  "port": 47600,
+  "pair_port": 47601,
+  "name": "My Mac"
+}

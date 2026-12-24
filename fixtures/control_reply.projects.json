@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "result": "projects",
+  "projects": [
+    "shop-api",
+    "shop-web"
+  ]
+}

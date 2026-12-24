@@ -1,0 +1,11 @@
+{
+  "type": "frame",
+  "seq": 43,
+  "ts": 1700000000043,
+  "author": "My Android",
+  "msg": {
+    "type": "pilot_prompt",
+    "id": "p-0001",
+    "text": "Fix the login test."
+  }
+}

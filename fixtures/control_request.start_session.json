@@ -1,0 +1,6 @@
+{
+  "id": 3,
+  "op": "start_session",
+  "project": "shop-api",
+  "name": "login-fix"
+}

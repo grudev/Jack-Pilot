@@ -1,0 +1,6 @@
+{
+  "type": "error",
+  "code": "not_running",
+  "ref": "p-0001",
+  "message": "The session is stopped."
+}
