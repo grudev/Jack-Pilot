@@ -1,3 +1,19 @@
 /target
 .DS_Store
 docs/private/
+
+# Android and Gradle
+/apps/**/build/
+/apps/.gradle/
+/apps/.kotlin/
+/apps/.idea/
+/apps/**/*.iml
+/apps/**/.cxx/
+/apps/captures/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+!/apps/gradle/wrapper/gradle-wrapper.jar
