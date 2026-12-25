@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -49,6 +50,9 @@ const PIECE: usize = 64 << 10;
 const WRITE_BUFFER: usize = 256 << 10;
 /// What a message counts in the queue at least, so that many tiny ones fill it too.
 const MIN_COST: usize = 512;
+/// How long a revoked device may take to say goodbye. Until then it could still read what was already
+/// on its way to it.
+const REVOKED_LINGER: Duration = Duration::from_millis(500);
 
 /// Which kind of connection the client asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -513,7 +517,11 @@ impl Server {
             let mut rest = [0; 4096];
             while matches!(tls.read(&mut rest).await, Ok(n) if n > 0) {}
         };
-        let _ = timeout(self.limits.linger, close).await;
+        let linger = match why {
+            End::Revoked => self.limits.linger.min(REVOKED_LINGER),
+            _ => self.limits.linger,
+        };
+        let _ = timeout(linger, close).await;
     }
 }
 

@@ -645,6 +645,20 @@ async fn revoking_closes_all_connections_of_a_device() {
 }
 
 #[tokio::test]
+async fn a_revoked_device_that_does_not_answer_is_cut_off_too() {
+    let setup = Setup::echo(|_| {}).await;
+    // It never reads again, so it never sees that it should close its side.
+    let _ws = setup.control().await;
+    until("it is connected", || setup.log().contains(" connected")).await;
+    let phone = setup.phone.fingerprint;
+    setup.state.devices().remove(&phone).unwrap();
+    let begin = Instant::now();
+    assert_eq!(setup.entrance.live().close(&phone), 1);
+    until("it is gone", || setup.log().contains("disconnected")).await;
+    assert!(begin.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn too_many_connections_of_one_device_close_the_oldest() {
     let setup = Setup::echo(|o| o.limits.per_device = 2).await;
     let mut first = setup.control().await;

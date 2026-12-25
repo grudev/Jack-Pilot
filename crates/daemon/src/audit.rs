@@ -248,7 +248,7 @@ fn ends_a_line(file: &File) -> Result<bool> {
 /// obeys some of the others too, and what is invisible or turns the direction of the text around can
 /// make an entry look like another one. In JSON text all of these can only be inside a string, where
 /// an escape means the same.
-fn escape_unseen(json: &str, out: &mut String) {
+pub(crate) fn escape_unseen(json: &str, out: &mut String) {
     for c in json.chars() {
         if c.is_control() || is_unseen(c) {
             // Two escapes for a character above U+FFFF, as JSON wants it.
