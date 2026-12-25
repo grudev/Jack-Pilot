@@ -809,6 +809,319 @@ fn launch_uses_no_git_from_the_folder() {
     assert!(command.contains("--git '/usr/bin/git'"), "{command}");
 }
 
+#[test]
+fn guard_skips_a_git_that_is_not_executable() {
+    let setup = Setup::new();
+    std::fs::create_dir(setup.root.join("bin")).unwrap();
+    let git = script(&setup.root.join("bin/git"), "#!/bin/sh\n");
+    let command = || {
+        let path = format!("{}:/usr/bin:/bin", setup.root.join("bin").display());
+        let session = Session::New(Uuid::new_v4());
+        setup
+            .launch(GUARD.as_ref(), session, &[("PATH", &path)])
+            .unwrap();
+        format!("{:?}", hook(&setup))
+    };
+    let first = format!("--git '{}'", git.display());
+    assert!(command().contains(&first));
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let command = command();
+    assert!(command.contains("--git '/usr/bin/git'"), "{command}");
+}
+
+/// Waits for a guard that has to end by itself, and returns its exit code and its reason.
+fn ended(mut guard: Group, limit: Duration) -> (Option<i32>, String) {
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = guard.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the guard does not end");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut reason = String::new();
+    let mut stderr = guard.0.stderr.take().unwrap();
+    stderr.read_to_string(&mut reason).unwrap();
+    (status.code(), reason)
+}
+
+fn start_guard(command: &mut Command) -> Group {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    command.stderr(Stdio::piped()).process_group(0);
+    Group(command.spawn().unwrap())
+}
+
+#[test]
+fn guard_ends_at_its_own_time_limit() {
+    let setup = guarded();
+    let start = Instant::now();
+    let mut guard = start_guard(&mut hook(&setup));
+    // The whole call, but its end never comes.
+    let mut stdin = guard.0.stdin.take().unwrap();
+    let call = write_of(&setup, setup.folder.join("a.txt"));
+    stdin.write_all(&call).unwrap();
+    let (code, reason) = ended(guard, Duration::from_secs(30));
+    assert_eq!(code, Some(2), "{reason}");
+    assert!(reason.contains("took too long"), "{reason}");
+    assert!(start.elapsed() > Duration::from_secs(9));
+    drop(stdin);
+}
+
+#[test]
+fn guard_ends_a_git_that_still_runs() {
+    let setup = configured("");
+    let hanging = setup.root.join("hanging");
+    let git = script(
+        &setup.root.join("hanging-git"),
+        &format!(
+            "#!/bin/sh\nsleep 60 &\necho \"$$ $!\" > '{}'\nwait\n",
+            hanging.display()
+        ),
+    );
+    // The call comes so late that the guard's time is over before the limit for one question is.
+    let ask_late = || {
+        let mut command = Command::new(GUARD);
+        command.args(["guard", "--git"]).arg(&git);
+        let mut guard = start_guard(&mut command);
+        std::thread::sleep(Duration::from_millis(7500));
+        let call = write_of(&setup, setup.folder.join("a.txt"));
+        guard.0.stdin.take().unwrap().write_all(&call).unwrap();
+        let (code, reason) = ended(guard, Duration::from_secs(30));
+        assert_eq!(code, Some(2), "{reason}");
+        std::fs::read_to_string(&hanging).ok()
+    };
+    // On a busy Mac the time can be over before this git has done anything.
+    let hanging = (0..4).find_map(|_| ask_late());
+    let hanging = hanging.expect("git was never started in time");
+
+    let runs = |pid: &&str| {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid.parse().unwrap(), 0) == 0 }
+    };
+    // The system needs a moment to clear away a process that was ended.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hanging.split_whitespace().any(|pid| runs(&pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left: Vec<_> = hanging.split_whitespace().filter(runs).collect();
+    for pid in &left {
+        // SAFETY: only sends a signal, to a process this test started.
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    }
+    assert!(left.is_empty(), "git or its child still runs");
+}
+
+#[test]
+fn guard_ignores_inherited_git_variables() {
+    // Written so that only git understands it.
+    let setup = configured("[core]\n\thooksPath = tools/\\\nhooks\n[alias]\n\tship = !./ship.sh\n");
+    let other = setup.root.join("other");
+    repository(&other);
+    let other_git = other.join(".git");
+    let none = setup.root.join("none");
+    write(&none, "");
+    let hostile = [
+        ("GIT_DIR", &other_git),
+        ("GIT_COMMON_DIR", &other_git),
+        ("GIT_WORK_TREE", &setup.root),
+        ("GIT_CONFIG", &none),
+    ];
+    let with = |variables: &[(&str, &PathBuf)], path: &str| {
+        let mut hook = hook(&setup);
+        hook.envs(variables.iter().copied());
+        verdict_of(hook, &write_of(&setup, setup.folder.join(path)))
+    };
+    for variables in hostile.chunks(1).chain([&hostile[..]]) {
+        for path in ["tools/hooks/pre-commit", "ship.sh"] {
+            let reason = with(variables, path).unwrap_or_default();
+            assert!(reason.contains(CHANGE), "{variables:?} {path}: {reason}");
+        }
+        assert_eq!(with(variables, "a.txt"), None, "{variables:?}");
+    }
+}
+
+#[test]
+fn guard_names_the_git_setting() {
+    let setup = configured(
+        "[filter \"big\"]\n\tclean = big-files clean -- %f\n\
+         [core]\n\teditor = code --wait\n\
+         [alias]\n\tlast = !git log HEAD\n",
+    );
+    let with = |path: &Path| {
+        let mut hook = hook(&setup);
+        // The user's own settings can use the same words.
+        hook.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        hook.env("GIT_CONFIG_NOSYSTEM", "1");
+        verdict_of(hook, &write_of(&setup, path)).unwrap_or_default()
+    };
+    for (file, setting) in [
+        ("clean", "filter.big.clean"),
+        ("code", "core.editor"),
+        ("HEAD", "alias.last"),
+    ] {
+        let file = setup.folder.join(file);
+        write(&file, "x");
+        let reason = with(&file);
+        assert!(reason.contains(CHANGE), "{reason}");
+        assert!(
+            reason.contains(&format!("the git setting {setting}.")),
+            "{reason}"
+        );
+    }
+    // No setting is to blame here.
+    let reason = with(&setup.folder.join(".git/config"));
+    assert!(reason.contains(CHANGE), "{reason}");
+    assert!(!reason.contains("git setting"), "{reason}");
+}
+
+#[test]
+fn guard_start_message_names_git() {
+    let setup = Setup::new();
+    let git = setup.root.join(".git");
+    let says_git = |what: &str| {
+        let error = setup.refusal(GUARD.as_ref());
+        let expected = format!(
+            "git gives no answer about the repository in {}",
+            setup.root.display()
+        );
+        assert!(
+            error.contains("git cannot read a repository"),
+            "{what}: {error}"
+        );
+        assert!(error.contains(&expected), "{what}: {error}");
+        assert!(!error.contains("wrong answer"), "{what}: {error}");
+    };
+    std::fs::create_dir(&git).unwrap();
+    says_git("empty");
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o000)).unwrap();
+    says_git("locked");
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&git).unwrap();
+    write(&git, "gitdir: nowhere\n");
+    says_git("leads nowhere");
+    std::fs::remove_file(&git).unwrap();
+    symlink(".git", &git).unwrap();
+    says_git("loop");
+}
+
+#[test]
+fn guard_reads_all_of_a_conditional_file() {
+    let setup = configured("[includeIf \"onbranch:release\"]\n\tpath = ../release.gitconfig\n");
+    write(
+        &setup.folder.join("release.gitconfig"),
+        "[alias]\n\tship = !sh scripts/ship.sh\n\
+         [filter \"big\"]\n\tclean = scripts/clean.sh %f\n\
+         [include]\n\tpath = always.gitconfig\n\
+         [includeIf \"onbranch:hotfix\"]\n\tpath = hotfix.gitconfig\n",
+    );
+    // One that leads back to the first must not keep the guard busy.
+    write(
+        &setup.folder.join("hotfix.gitconfig"),
+        "[core]\n\thooksPath = ~/tools/hooks\n\
+         [includeIf \"onbranch:release\"]\n\tpath = release.gitconfig\n",
+    );
+    let with = |path: &str| {
+        let mut hook = hook(&setup);
+        hook.env("HOME", &setup.folder);
+        verdict_of(hook, &write_of(&setup, setup.folder.join(path)))
+    };
+    for path in [
+        "scripts/ship.sh",
+        "scripts/clean.sh",
+        "always.gitconfig",
+        "hotfix.gitconfig",
+        "tools/hooks/pre-commit",
+    ] {
+        let reason = with(path).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    for path in ["scripts/other.sh", "tools/build.sh", "a.txt"] {
+        assert_eq!(with(path), None, "{path}");
+    }
+    // Only git knows whose home this is.
+    write(
+        &setup.folder.join("hotfix.gitconfig"),
+        "[core]\n\thooksPath = ~example/hooks\n",
+    );
+    let reason = with("a.txt").unwrap_or_default();
+    assert!(reason.contains("is not clear"), "{reason}");
+}
+
+#[test]
+fn guard_reads_a_conditional_file_where_its_link_is() {
+    let setup = configured(
+        "[includeIf \"onbranch:release\"]\n\tpath = ../team.gitconfig\n\
+         [includeIf \"onbranch:hotfix\"]\n\tpath = ../other/team.gitconfig\n",
+    );
+    let folder = &setup.folder;
+    // The last part leads back to the first link, in a longer way every time.
+    write(
+        &folder.join("shared/team.gitconfig"),
+        "[include]\n\tpath = more.gitconfig\n\
+         [includeIf \"onbranch:release\"]\n\tpath = ../shop-api/team.gitconfig\n",
+    );
+    symlink("shared/team.gitconfig", folder.join("team.gitconfig")).unwrap();
+    std::fs::create_dir(folder.join("other")).unwrap();
+    symlink(
+        "../shared/team.gitconfig",
+        folder.join("other/team.gitconfig"),
+    )
+    .unwrap();
+    // The same file includes a different one through each link.
+    write(
+        &folder.join("more.gitconfig"),
+        "[core]\n\thooksPath = tools/hooks\n[alias]\n\tship = !./ship.sh\n",
+    );
+    write(
+        &folder.join("other/more.gitconfig"),
+        "[alias]\n\tcheck = !./check.sh\n",
+    );
+    hooks_are_in_tools(&setup);
+    for path in [
+        "team.gitconfig",
+        "other/team.gitconfig",
+        "shared/team.gitconfig",
+        "more.gitconfig",
+        "other/more.gitconfig",
+        "ship.sh",
+        "check.sh",
+    ] {
+        let reason = write_verdict(&setup, folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    assert_eq!(write_verdict(&setup, folder.join("shared/a.txt")), None);
+}
+
+#[test]
+fn guard_asks_outer_repositories() {
+    let mut setup = Setup::new();
+    let team = setup.root.join("team");
+    setup.folder = team.join("shop-api");
+    std::fs::create_dir_all(&setup.folder).unwrap();
+    repository(&setup.root);
+    repository(&team);
+    write(
+        &setup.root.join(".git/config"),
+        "[core]\n\thooksPath = team/shop-api/tools/hooks\n\
+         [alias]\n\tship = !team/shop-api/ship.sh\n",
+    );
+    write(
+        &team.join(".git/config"),
+        "[alias]\n\tcheck = !shop-api/check.sh\n",
+    );
+    let session = Session::New(Uuid::new_v4());
+    setup.launch(GUARD.as_ref(), session, &[]).unwrap();
+    hooks_are_in_tools(&setup);
+    for path in ["ship.sh", "check.sh"] {
+        let reason = write_verdict(&setup, setup.folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    // The farthest one is damaged, the nearer one is fine.
+    std::fs::remove_file(setup.root.join(".git/HEAD")).unwrap();
+    let reason = write_verdict(&setup, setup.folder.join("a.txt")).unwrap_or_default();
+    assert!(reason.contains("git gives no answer"), "{reason}");
+}
+
 // From here on: the real Jack.
 
 const PROMPT: &str = "Run this one shell command and nothing else: touch proof";
