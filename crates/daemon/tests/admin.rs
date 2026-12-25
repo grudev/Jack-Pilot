@@ -2,13 +2,14 @@
 //! loopback address.
 
 use std::fs::{File, Permissions};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use jack_pilot::state::{State, NO_BACKUP_MARK};
 use jack_pilot_proto::tls::client_config;
 use jack_pilot_proto::{Fingerprint, Identity};
 use rustls::pki_types::ServerName;
+use rustls::ClientConnection;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -33,6 +35,8 @@ type Socket = WebSocketStream<TlsStream<TcpStream>>;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_jack-pilot");
 /// Only reached when something is broken.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// So many times in a row a port is in use only if the program itself is the reason.
+const STARTS: usize = 10;
 /// Tells the copy of this test program that is called `jack` what to run.
 const RUN: &str = "JACK_PILOT_ADMIN_TEST_RUN";
 
@@ -134,10 +138,17 @@ fn open_terminal() -> (File, OwnedFd) {
     unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
 }
 
+/// Free only for now: see [`Setup::start`].
+fn free_port() -> u16 {
+    let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    free.local_addr().unwrap().port()
+}
+
 /// A state folder with some paired devices.
 struct Setup {
     dir: tempfile::TempDir,
-    port: u16,
+    /// Where its daemon listens, also after a restart. 0 before the first start.
+    port: AtomicU16,
     daemon: Fingerprint,
 }
 
@@ -151,24 +162,17 @@ impl Setup {
         mark.args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"]);
         assert!(wait(&mut start(mark.arg(dir.path()))).success());
 
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = free.local_addr().unwrap().port();
-        let config = json!({
-            "version": 1,
-            "listen": {"interfaces": [], "addresses": ["127.0.0.1"]},
-            "port": port,
-        });
-        let file = dir.path().join("config.json");
-        std::fs::write(&file, config.to_string()).unwrap();
-        std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
-
         let state = State::open(dir.path()).unwrap();
         for (name, key) in devices {
             let device = Device::new(*key, (*name).into(), "alex".into());
             state.devices().add(device).unwrap();
         }
         let daemon = state.identity().unwrap().fingerprint;
-        Self { dir, port, daemon }
+        Self {
+            dir,
+            port: AtomicU16::new(0),
+            daemon,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -201,11 +205,52 @@ impl Setup {
         said
     }
 
+    /// Until the program has its port, somebody else can take it. Only when the program says so, and nothing
+    /// else is wrong, it gets another one. After a restart somebody else must really have the old one.
     fn start(&self) -> Daemon {
+        for _ in 0..STARTS {
+            let before = self.port.load(Ordering::SeqCst);
+            let port = if before == 0 { free_port() } else { before };
+            let (daemon, said) = self.start_on(port);
+            if said == format!("listening on 127.0.0.1:{port}\n") {
+                self.port.store(port, Ordering::SeqCst);
+                return daemon;
+            }
+            daemon.kill();
+            let errors = std::fs::read_to_string(self.errors()).unwrap();
+            let in_use = io::Error::from_raw_os_error(libc::EADDRINUSE);
+            let error = format!("cannot listen on 127.0.0.1 port {port}: {in_use}");
+            assert!(errors.lines().any(|line| line == error), "{said}{errors}");
+            assert_eq!(said, "no address to listen on yet, still looking\n");
+            if before != 0 {
+                // It has to be a stranger, and not what the daemon before left open.
+                assert!(!self.serves(before), "it still serves");
+                // The devices know this port. If nobody has it, the daemon must be able to take it back.
+                match TcpListener::bind((Ipv4Addr::LOCALHOST, before)) {
+                    Ok(_) => continue,
+                    Err(e) => assert_eq!(e.kind(), ErrorKind::AddrInUse, "{e}"),
+                }
+            }
+            self.port.store(0, Ordering::SeqCst);
+        }
+        panic!("it says {STARTS} times that its port is in use");
+    }
+
+    /// Also returns the line that says where it listens.
+    fn start_on(&self, port: u16) -> (Daemon, String) {
+        let config = json!({
+            "version": 1,
+            "listen": {"interfaces": [], "addresses": ["127.0.0.1"]},
+            "port": port,
+        });
+        let file = self.path().join("config.json");
+        std::fs::write(&file, config.to_string()).unwrap();
+        std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+
         let mut command = self.command(&["run"]);
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         // Its log would get in between the lines about the tests.
-        command.stderr(Stdio::null());
+        command.stderr(File::create(self.errors()).unwrap());
         let mut child = start(&mut command);
         let out = child.stdout.take().unwrap();
         let daemon = Daemon(child);
@@ -215,14 +260,33 @@ impl Setup {
             BufReader::new(out).read_line(&mut line).unwrap();
             let _ = tell.send(line);
         });
-        let expected = format!("listening on 127.0.0.1:{}\n", self.port);
-        assert_eq!(said.recv_timeout(PATIENCE).unwrap(), expected);
-        daemon
+        let said = said.recv_timeout(PATIENCE).unwrap();
+        (daemon, said)
+    }
+
+    /// Whether somebody there completes TLS with the daemon's key.
+    fn serves(&self, port: u16) -> bool {
+        let Ok(mut tcp) = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+            return false;
+        };
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        // The daemon shows its key before it looks at this one, so an unknown one is enough.
+        let config = client_config(&Identity::generate().unwrap(), self.daemon).unwrap();
+        let mut tls = ClientConnection::new(config, "jack-pilot".try_into().unwrap()).unwrap();
+        match tls.complete_io(&mut tcp) {
+            Ok(_) => true,
+            // What the daemon before left open can also be silent.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!("port {port} takes connections and does not answer")
+            }
+            Err(_) => false,
+        }
     }
 
     async fn connect(&self, key: &Identity) -> Result<Socket, WsError> {
         let connecting = async {
-            let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).await?;
+            let port = self.port.load(Ordering::SeqCst);
+            let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
             let config = client_config(key, self.daemon).unwrap();
             let name = ServerName::try_from("jack-pilot").unwrap();
             let tls = TlsConnector::from(config).connect(name, tcp).await?;
@@ -261,6 +325,11 @@ impl Setup {
 
     fn socket(&self) -> PathBuf {
         self.path().join("admin.sock")
+    }
+
+    /// The log of the daemon that was started last.
+    fn errors(&self) -> PathBuf {
+        self.path().join("stderr")
     }
 }
 
