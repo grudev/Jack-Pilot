@@ -13,4 +13,10 @@
     <string name="key_differs">Не съвпада</string>
     <string name="action_back">Назад</string>
     <string name="action_send">Изпращане</string>
+    <string name="channel_connection">Връзка</string>
+    <string name="channel_events">Събития</string>
+    <string name="notification_connected">Jack е свързан</string>
+    <string name="notification_connecting">Свързване с Jack</string>
+    <string name="notification_stopped">Jack не може да се свърже</string>
+    <string name="notification_event">Нещо се случи в Jack</string>
 </resources>

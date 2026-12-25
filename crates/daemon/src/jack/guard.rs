@@ -7,6 +7,7 @@
 //! Jack lets the call run when a hook breaks. So only one exact answer means "allowed", and
 //! [`command`] turns everything else, a crash or a missing program included, into a refusal.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -484,9 +485,8 @@ fn settings(
         } else {
             let value = String::from_utf8_lossy(value.unwrap_or_default());
             if starts_a_program(&key, &value) {
-                // `!` only tells git that this is a shell command.
-                let command = value.trim_start_matches('!');
-                scripts(dir, &Value::String(command.into()), Some(&key), found);
+                let command = shell_command(&key, &value);
+                scripts(dir, &Value::String(command), Some(&key), found);
             }
         }
     }
@@ -546,18 +546,37 @@ fn expand(value: &[u8]) -> std::io::Result<PathBuf> {
     Ok(OsStr::from_bytes(value).into())
 }
 
+/// How the address of another repository starts when it is a command to run.
+const ADDRESS_COMMAND: &str = "ext::";
+
+fn is_address_command(value: &str) -> bool {
+    value.starts_with(ADDRESS_COMMAND)
+}
+
 /// Whether git runs `value` as a command. Git prints the last part of a key in lower case.
 fn starts_a_program(key: &str, value: &str) -> bool {
+    let section = key.split('.').next().unwrap_or_default();
     let name = key.rsplit('.').next().unwrap_or_default();
-    match key.split('.').next() {
-        Some("alias") => value.starts_with('!'),
-        Some("pager") => true,
+    match (section, name) {
+        ("alias", _) | ("submodule", "update") => value.starts_with('!'),
+        ("pager", _)
+        | ("browser" | "difftool" | "man" | "mergetool", "path")
+        | ("core", "gitproxy")
+        | ("imap", "tunnel")
+        | ("instaweb", "httpd")
+        | ("interactive", "difffilter")
+        | ("remote", "receivepack" | "uploadpack") => true,
+        // Anything else is the name of a host.
+        ("sendemail", "smtpserver") => value.starts_with('/'),
+        ("remotes", _) if value.split_whitespace().any(is_address_command) => true,
+        (_, "partialclone" | "pushdefault" | "pushremote" | "pushurl" | "remote" | "url") => {
+            is_address_command(value)
+        }
         _ => {
-            name.ends_with("command")
+            ["command", "cmd", "hook"].iter().any(|e| name.ends_with(e))
                 || [
                     "askpass",
                     "clean",
-                    "cmd",
                     "driver",
                     "editor",
                     "external",
@@ -574,6 +593,28 @@ fn starts_a_program(key: &str, value: &str) -> bool {
     }
 }
 
+/// The value of a setting that starts a program, as a shell would spell the command.
+fn shell_command(key: &str, value: &str) -> String {
+    // `!` only tells git that this is a shell command.
+    let value = value.trim_start_matches('!');
+    if key.starts_with("remotes.") {
+        // A group of remotes and addresses. White space always ends an address here.
+        let words = value.split_whitespace();
+        let words = words.map(|word| word.strip_prefix(ADDRESS_COMMAND).unwrap_or(word));
+        return format!("{value} {}", words.collect::<Vec<_>>().join(" "));
+    }
+    match (
+        value.split_once(" for "),
+        value.strip_prefix(ADDRESS_COMMAND),
+    ) {
+        // `proxy.sh for example.com`
+        (Some((command, _)), _) if key == "core.gitproxy" => command.into(),
+        // `% ` is a space inside a word there.
+        (_, Some(command)) => format!("{value} {}", command.replace("% ", "\\ ")),
+        _ => value.into(),
+    }
+}
+
 /// Collects the files in `folder` that the commands in `config` name. `setting` is git's name for it.
 fn scripts(folder: &Path, config: &Value, setting: Option<&str>, found: &mut Vec<Place>) {
     match config {
@@ -584,25 +625,84 @@ fn scripts(folder: &Path, config: &Value, setting: Option<&str>, found: &mut Vec
             .values()
             .for_each(|v| scripts(folder, v, setting, found)),
         Value::String(text) => {
-            for word in text.split(|c: char| c.is_whitespace() || "'\"`;&|()<>=".contains(c)) {
-                // `$PROJECT/scripts/check.sh`
-                let word = match word.split_once('/') {
-                    Some((start, rest)) if start.starts_with('$') => rest,
-                    _ => word,
-                };
-                let path = folder.join(word);
-                // A script that is missing now would run as soon as somebody writes it.
-                if !path.is_dir() && (word.contains('/') || path.exists()) {
-                    // A word that cannot be a path is no script either.
-                    found.extend(resolve(&path, 0).map(|path| Place {
-                        path,
-                        setting: setting.map(Into::into),
-                    }));
+            for word in &possible_paths(text) {
+                // `$PROJECT/scripts/check.sh`, or a folder whose name starts like that.
+                let below = word.split_once('/').filter(|(s, _)| s.starts_with('$'));
+                for word in [Some(word.as_str()), below.map(|(_, rest)| rest)] {
+                    let Some(word) = word else { continue };
+                    let path = folder.join(word);
+                    // A script that is missing now would run as soon as somebody writes it.
+                    if !path.is_dir() && (word.contains('/') || path.exists()) {
+                        // A word that cannot be a path is no script either.
+                        found.extend(resolve(&path, 0).map(|path| Place {
+                            path,
+                            setting: setting.map(Into::into),
+                        }));
+                    }
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Everything in a command that could be the path of a script. Which reading is the right one
+/// depends on the program that gets the words, so all of them count.
+fn possible_paths(command: &str) -> BTreeSet<String> {
+    // Without regard to quotes, because they can mean something else than in a shell.
+    let mut found: BTreeSet<String> = command
+        .split(|c: char| c.is_whitespace() || "'\"`;&|()<>=".contains(c))
+        .map(Into::into)
+        .collect();
+    let mut unread = vec![command.to_string()];
+    while let Some(text) = unread.pop() {
+        for word in shell_words(&text) {
+            // `--tool='my tools/check.sh'`
+            found.extend(word.split('=').map(Into::into));
+            found.extend(word.split_once('=').map(|(_, value)| value.into()));
+            // `sh -c "'my tools/check.sh' --all"`: a word can be a command again. It is shorter
+            // than the text it comes from, so this ends.
+            if word != text {
+                unread.push(word);
+            }
+        }
+        // As a whole too: some programs are started without a shell.
+        found.insert(text);
+    }
+    found
+}
+
+/// The words a shell makes of `text`, without the quotes. Nothing in them is expanded.
+fn shell_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some('"'), '\\') => match chars.next() {
+                Some('\n') => {}
+                Some(next) if "$`\"\\".contains(next) => word.push(next),
+                next => {
+                    word.push(c);
+                    word.extend(next);
+                }
+            },
+            (Some(_), _) => word.push(c),
+            (None, '\\') => word.extend(chars.next().filter(|next| *next != '\n')),
+            (None, '\'' | '"') => quote = Some(c),
+            // `$'...'` and `$"..."` are quotes as well.
+            (None, '$') if matches!(chars.peek(), Some('\'' | '"')) => {}
+            // A quote in a comment opens nothing.
+            (None, '#') if word.is_empty() => while chars.next_if(|c| *c != '\n').is_some() {},
+            (None, _) if " \t\n`;&|()<>".contains(c) => words.push(std::mem::take(&mut word)),
+            (None, _) => word.push(c),
+        }
+    }
+    words.push(word);
+    words.retain(|word| !word.is_empty());
+    words
 }
 
 fn read(path: &Path) -> std::io::Result<Option<String>> {

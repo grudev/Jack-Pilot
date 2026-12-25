@@ -66,7 +66,8 @@ fn open(real: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(flags).open(real)
 }
 
-/// Accepts `folder` if it is in one of the `projects` and Jack trusts it.
+/// Accepts `folder` if it is in one of the `projects` and Jack trusts it. The projects are real paths, from
+/// when the daemon started: see `project.rs`.
 pub(super) fn check(
     folder: &Path,
     projects: &[PathBuf],
@@ -97,12 +98,12 @@ pub(super) fn check(
             return Err(not_allowed("the home folder, or above it"));
         }
     }
-    let allowed = projects
-        .iter()
-        .filter(|project| project.is_absolute())
-        .filter_map(|project| project.canonicalize().ok())
-        .any(|project| real.starts_with(project));
-    if !allowed {
+    // A project was a real path once. If it leads to another place now, it must not stand for that one,
+    // not even if that is a project too.
+    if projects.iter().any(|project| project == folder) && real != folder {
+        return Err(not_allowed("a link has taken its place"));
+    }
+    if !projects.iter().any(|project| real.starts_with(project)) {
         return Err(not_allowed("not in one of the projects"));
     }
     check_trust(&real, jack_config)?;
@@ -178,7 +179,9 @@ mod tests {
         }
 
         fn check(&self, folder: &Path, projects: &[&Path]) -> Result<PathBuf, ErrorKind> {
-            let projects: Vec<PathBuf> = projects.iter().map(|p| p.into()).collect();
+            // As at the start of the daemon.
+            let projects = projects.iter().map(|p| p.canonicalize().unwrap());
+            let projects: Vec<PathBuf> = projects.collect();
             let config = self.home.join(".jack");
             let checked = check(folder, &projects, &self.home, &config);
             checked.map(|f| f.path).map_err(|e| e.kind)
@@ -244,6 +247,31 @@ mod tests {
         assert_eq!(place.check(shop, &[&way_in]), Ok(shop.clone()));
         place.trust(&[&way_in]);
         assert_eq!(place.check(shop, &[shop]), Ok(shop.clone()));
+    }
+
+    #[test]
+    fn control_a_link_in_place_of_a_project_is_refused() {
+        let place = Place::new();
+        let (shop, web) = (place.shop.clone(), place.home.join("shop-web"));
+        let outside = place.root.join("outside");
+        for folder in [&web, &outside] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        // Jack would trust each of them, under any name.
+        place.trust(&[&shop, &web, &outside]);
+        let projects = [shop.clone(), web.clone()];
+        let config = place.home.join(".jack");
+        let start = || check(&shop, &projects, &place.home, &config);
+        assert_eq!(start().unwrap().path, shop);
+        std::fs::rename(&shop, place.home.join("moved")).unwrap();
+        for target in [&outside, &web] {
+            symlink(target, &shop).unwrap();
+            assert_eq!(start().unwrap_err().kind, ErrorKind::FolderNotAllowed);
+            std::fs::remove_file(&shop).unwrap();
+        }
+        // A folder that is there again under the same path is the same project.
+        std::fs::create_dir(&shop).unwrap();
+        assert_eq!(start().unwrap().path, shop);
     }
 
     #[test]

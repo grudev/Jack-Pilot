@@ -7,6 +7,7 @@ mod conn;
 mod greeting;
 mod listen;
 mod live;
+mod pairing;
 mod progress;
 mod strangers;
 #[cfg(test)]
@@ -26,9 +27,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 pub use conn::{Connection, Handler, Incoming, Outgoing, Path, SendError};
-pub use greeting::greet;
+pub(crate) use greeting::{check_hello, Refusal, NO_HELLO};
 pub use listen::{this_machine, Present, Source};
 pub use live::Live;
+pub(crate) use pairing::{refused, Candidate, PairPort, PortOptions};
 
 use crate::devices::Devices;
 use crate::state::{may_listen_on, Config, Listen, State};
@@ -62,10 +64,14 @@ impl Options {
             source: this_machine(),
             handler: Arc::new(move |connection| Box::pin(handler(connection))),
             limits: Limits::default(),
-            // Not `eprintln`, which panics when nobody reads it any more.
-            log: Arc::new(|line| drop(writeln!(std::io::stderr(), "{line}"))),
+            log: to_stderr(),
         }
     }
+}
+
+pub(crate) fn to_stderr() -> Log {
+    // Not `eprintln`, which panics when nobody reads it any more.
+    Arc::new(|line| drop(writeln!(std::io::stderr(), "{line}")))
 }
 
 #[derive(Clone)]
@@ -202,7 +208,7 @@ impl Entrance {
 
 async fn run(
     server: Arc<Server>,
-    mut listeners: Listeners,
+    mut listeners: Listeners<Server>,
     clerk: JoinHandle<()>,
     mut stopped: oneshot::Receiver<()>,
 ) {

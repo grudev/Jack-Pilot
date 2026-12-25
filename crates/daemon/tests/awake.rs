@@ -5,11 +5,12 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jack_pilot::audit::{self, Action, Who};
-use jack_pilot::session::{Manager, NewSession, Session, Settings, Times};
+use jack_pilot::session::{Manager, Prompt, Session, Settings, Times};
 use jack_pilot::state::State;
 use serde_json::{json, Value};
 
@@ -69,14 +70,17 @@ impl Daemon {
     }
 
     fn open(root: &Path) -> Self {
-        let state = State::open(&root.join("state")).unwrap();
-        let manager = Manager::new(Settings {
+        let mut state = State::open(&root.join("state")).unwrap();
+        let shop = root.join("shop-api");
+        let mut config = state.config().clone();
+        config.projects = vec![shop.clone()];
+        state.set_config(config).unwrap();
+        let settings = Settings {
             jack: root.join("jack"),
             guard: env!("CARGO_BIN_EXE_jack-pilot").into(),
-            state_dir: state.dir().into(),
             times: Times::default(),
-        });
-        let shop = root.join("shop-api");
+        };
+        let manager = Manager::open(settings, &state).unwrap();
         Self {
             state,
             manager,
@@ -85,26 +89,32 @@ impl Daemon {
     }
 
     async fn start(&self) -> Arc<Session> {
-        let new = NewSession::new("login-fix", &self.shop);
+        let new = self.manager.new_session(None, &self.shop);
+        let new = new.unwrap_or_else(|e| panic!("{e}"));
         let id = new.id().to_string();
         let action = Action::Started {
             session: named(&id),
         };
         let recorded = self.state.audit().record(Who::ThisMachine, action).unwrap();
-        let projects = [self.shop.clone()];
-        let started = self.manager.start(recorded, new, &projects);
+        let started = self.manager.start(recorded, new);
         let started = tokio::time::timeout(LIMIT, started).await.unwrap();
         started.unwrap_or_else(|e| panic!("{e}: {}", e.detail()))
     }
 
-    fn prompt(&self, session: &Session) {
-        let (id, text) = (session.id().to_string(), "Run the tests again");
-        let action = Action::Prompt {
-            session: named(&id),
-            text,
+    async fn prompt(&self, session: &Arc<Session>) {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let text = "Run the tests again";
+        let prompt = Prompt {
+            id: format!("p-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            text: text.into(),
+            author: None,
         };
-        let recorded = self.state.audit().record(Who::ThisMachine, action).unwrap();
-        session.prompt(recorded, text).unwrap();
+        let (id, audit) = (session.id().to_string(), self.state.audit());
+        let record = move || {
+            let session = named(&id);
+            audit.record(Who::ThisMachine, Action::Prompt { session, text })
+        };
+        session.prompt(prompt, record).await.unwrap();
     }
 }
 
@@ -121,6 +131,23 @@ async fn turn_is_over(session: &Session) {
     let mut in_turn = session.in_turn();
     let over = in_turn.wait_for(|running| !running);
     tokio::time::timeout(LIMIT, over).await.unwrap().unwrap();
+}
+
+/// Waits until the stand-in has said `text`.
+async fn has_said(session: &Session, text: &str) {
+    let (_, mut follower) = session.follow(0).unwrap();
+    let said = async {
+        loop {
+            assert!(follower.wait().await, "the session ended early");
+            for frame in follower.read().unwrap() {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                if frame["msg"]["message"]["content"][0]["text"] == text {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(LIMIT, said).await.unwrap();
 }
 
 /// The daemon part of `test`, in a new folder with all it needs.
@@ -174,7 +201,7 @@ async fn awake_only_during_a_turn() {
     let session = daemon.start().await;
     for _ in 0..2 {
         assert_eq!(assertions(me), 0);
-        daemon.prompt(&session);
+        daemon.prompt(&session).await;
         wait_for(me, 1);
         assert!(in_turn(&session), "the assertion came too late");
         turn_is_over(&session).await;
@@ -185,6 +212,8 @@ async fn awake_only_during_a_turn() {
 
 /// What the daemon part prints before the number of its Jack.
 const JACK: &str = "jack runs as ";
+/// What the stand-in says before it waits in its turn.
+const WAITING: &str = "waiting";
 
 /// Ends a process with everything the test left of it, also when the test fails.
 struct Ends(Child, Option<i32>);
@@ -206,12 +235,17 @@ async fn awake_ends_with_the_process() {
     if std::env::var_os(DAEMON_DIR).is_some() {
         let daemon = Daemon::here(test, &json!([])).unwrap();
         let session = daemon.start().await;
-        daemon.prompt(&session);
-        println!("{JACK}{}", session.pid());
+        daemon.prompt(&session).await;
+        // The turn counts from the prompt on, but the stand-in may still be starting. If the daemon
+        // ended now, the stand-in would end too, at its first message into a closed pipe.
+        has_said(&session, WAITING).await;
+        println!("{JACK}{}", session.pid().unwrap());
         return std::future::pending().await;
     }
     let dir = tempfile::tempdir().unwrap();
-    let mut daemon = command(test, dir.path(), &json!([[{ "wait": 120 }]]));
+    // After this message the stand-in writes nothing until the wait is over.
+    let script = json!([[{ "say": WAITING }, { "wait": 120 }]]);
+    let mut daemon = command(test, dir.path(), &script);
     let mut daemon = Ends(daemon.stdout(Stdio::piped()).spawn().unwrap(), None);
     let mut lines = BufReader::new(daemon.0.stdout.take().unwrap()).lines();
     let jack = lines.find_map(|l| l.unwrap().split_once(JACK)?.1.parse().ok());
@@ -236,10 +270,10 @@ async fn awake_until_the_last_turn_ends() {
     };
     let me = std::process::id();
     let (short, long) = (daemon.start().await, daemon.start().await);
-    daemon.prompt(&short);
+    daemon.prompt(&short).await;
     // The second prompt waits for the first turn. Between the two the Mac stays awake too.
-    daemon.prompt(&long);
-    daemon.prompt(&long);
+    daemon.prompt(&long).await;
+    daemon.prompt(&long).await;
     wait_for(me, 1);
 
     let mut alone = 0;

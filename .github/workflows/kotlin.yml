@@ -1,0 +1,37 @@
+name: Kotlin
+
+on:
+  pull_request:
+    paths:
+      - "apps/**"
+      - "fixtures/**"
+      - ".github/workflows/kotlin.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "fixtures/**"
+      - ".github/workflows/kotlin.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kotlin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # This image has the Android SDK and several JDKs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use JDK 21
+        run: echo "JAVA_HOME=${JAVA_HOME_21_X64:?}" >> "$GITHUB_ENV"
+      - run: ./gradlew :core:test :android:testDebugUnitTest :android:assembleDebug

@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -26,6 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Bytes, Error as WsError, Message, Utf8Bytes};
 use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 
+use super::listen::Door;
 use super::live::{end, End, Live, Over, Slot, Slots};
 use super::progress::Metered;
 use super::strangers::Strangers;
@@ -33,7 +35,7 @@ use super::{Limits, Log};
 use crate::audit::{Action, Audit, Who};
 use crate::devices::Devices;
 
-type Socket = WebSocketStream<TlsStream<Metered>>;
+pub(super) type Socket = WebSocketStream<TlsStream<Metered>>;
 
 /// Far longer than any real session id.
 const MAX_SESSION_ID: usize = 64;
@@ -49,6 +51,9 @@ const PIECE: usize = 64 << 10;
 const WRITE_BUFFER: usize = 256 << 10;
 /// What a message counts in the queue at least, so that many tiny ones fill it too.
 const MIN_COST: usize = 512;
+/// How long a revoked device may take to say goodbye. Until then it could still read what was already
+/// on its way to it.
+const REVOKED_LINGER: Duration = Duration::from_millis(500);
 
 /// Which kind of connection the client asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,7 +208,7 @@ impl Drop for Running<'_> {
 }
 
 /// Why there is no connection.
-enum Refused {
+pub(super) enum Refused {
     /// Already reported where the key was checked.
     Key,
     /// Whoever it was did not prove to be a paired device.
@@ -211,8 +216,20 @@ enum Refused {
     Device(Fingerprint, &'static str),
 }
 
-impl Server {
-    pub async fn client(self: Arc<Self>, tcp: TcpStream, slot: Slot) {
+impl Door for Server {
+    fn slots(&self) -> &Arc<Slots> {
+        &self.slots
+    }
+
+    fn strangers(&self) -> &Strangers {
+        &self.strangers
+    }
+
+    fn log(&self) -> &Log {
+        &self.log
+    }
+
+    async fn client(self: Arc<Self>, tcp: TcpStream, slot: Slot) {
         // Small messages should leave at once. Without it they are only slower.
         let _ = tcp.set_nodelay(true);
         let opened = timeout(self.limits.handshake, self.handshake(tcp)).await;
@@ -226,40 +243,11 @@ impl Server {
             }
         }
     }
+}
 
+impl Server {
     async fn handshake(&self, tcp: TcpStream) -> Result<(Socket, Fingerprint, Path), Refused> {
-        let tls = self.tls.accept(Metered::new(tcp)).await.map_err(|e| {
-            let e = e.get_ref().and_then(|e| e.downcast_ref());
-            let unknown = CertificateError::ApplicationVerificationFailure;
-            if e == Some(&rustls::Error::InvalidCertificate(unknown)) {
-                Refused::Key
-            } else {
-                Refused::Stranger("the TLS handshake failed")
-            }
-        })?;
-        let certs = tls.get_ref().1.peer_certificates();
-        let key = certs.and_then(|certs| certs.first());
-        let Some(Ok(device)) = key.map(Fingerprint::of_cert) else {
-            return Err(Refused::Stranger("it has no key"));
-        };
-
-        // The size in a frame's header is checked against this before any of its data is read.
-        let limits = WebSocketConfig::default()
-            .max_message_size(Some(MAX_CLIENT_FRAME))
-            .max_frame_size(Some(MAX_CLIENT_FRAME))
-            .max_write_buffer_size(WRITE_BUFFER);
-        let mut path = None;
-        #[allow(clippy::result_large_err)] // The library wants it like this.
-        let choose = |request: &Request, response: Response| {
-            path = Some(requested_path(request).map_err(refusal)?);
-            Ok(response)
-        };
-        let upgraded = accept_hdr_async_with_config(tls, choose, Some(limits)).await;
-        match (upgraded, path) {
-            (Ok(ws), Some(path)) => Ok((ws, device, path)),
-            (Err(WsError::Http(_)), _) => Err(Refused::Device(device, "wrong path, or a browser")),
-            _ => Err(Refused::Device(device, "the WebSocket handshake failed")),
-        }
+        handshake(&self.tls, tcp, MAX_CLIENT_FRAME, requested_path).await
     }
 
     async fn serve(&self, ws: Socket, device: Fingerprint, path: Path) {
@@ -499,22 +487,71 @@ impl Server {
                 code,
                 reason: reason.into(),
             };
-            let _ = match why {
-                // The library has the reply to the client's own close frame ready.
-                End::Left => ws.flush().await,
-                _ => ws.close(Some(frame)).await,
-            };
-
-            // If data from the client is still unread when the socket closes, the system resets the
-            // connection, and the client may never see the close frame. So read until the client has
-            // closed its side too.
-            let tls = ws.get_mut();
-            let _ = tls.shutdown().await;
-            let mut rest = [0; 4096];
-            while matches!(tls.read(&mut rest).await, Ok(n) if n > 0) {}
+            // The library has the reply to the client's own close frame ready.
+            hang_up(&mut ws, (why != End::Left).then_some(frame)).await;
         };
-        let _ = timeout(self.limits.linger, close).await;
+        let linger = match why {
+            End::Revoked => self.limits.linger.min(REVOKED_LINGER),
+            _ => self.limits.linger,
+        };
+        let _ = timeout(linger, close).await;
     }
+}
+
+/// TLS and the WebSocket upgrade. `choose` picks what the client gets from what it asked for.
+pub(super) async fn handshake<P>(
+    tls: &TlsAcceptor,
+    tcp: TcpStream,
+    max_message: usize,
+    choose: impl Fn(&Request) -> Result<P, StatusCode> + Unpin,
+) -> Result<(Socket, Fingerprint, P), Refused> {
+    let tls = tls.accept(Metered::new(tcp)).await.map_err(|e| {
+        let e = e.get_ref().and_then(|e| e.downcast_ref());
+        let unknown = CertificateError::ApplicationVerificationFailure;
+        if e == Some(&rustls::Error::InvalidCertificate(unknown)) {
+            Refused::Key
+        } else {
+            Refused::Stranger("the TLS handshake failed")
+        }
+    })?;
+    let certs = tls.get_ref().1.peer_certificates();
+    let key = certs.and_then(|certs| certs.first());
+    let Some(Ok(device)) = key.map(Fingerprint::of_cert) else {
+        return Err(Refused::Stranger("it has no key"));
+    };
+
+    // The size in a frame's header is checked against this before any of its data is read.
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(max_message))
+        .max_frame_size(Some(max_message))
+        .max_write_buffer_size(WRITE_BUFFER);
+    let mut chosen = None;
+    #[allow(clippy::result_large_err)] // The library wants it like this.
+    let choose = |request: &Request, response: Response| {
+        chosen = Some(choose(request).map_err(refusal)?);
+        Ok(response)
+    };
+    let upgraded = accept_hdr_async_with_config(tls, choose, Some(limits)).await;
+    match (upgraded, chosen) {
+        (Ok(ws), Some(chosen)) => Ok((ws, device, chosen)),
+        (Err(WsError::Http(_)), _) => Err(Refused::Device(device, "wrong path, or a browser")),
+        _ => Err(Refused::Device(device, "the WebSocket handshake failed")),
+    }
+}
+
+/// Without a frame, only what the library has ready is sent. The caller sets a time limit.
+pub(super) async fn hang_up(ws: &mut Socket, frame: Option<CloseFrame>) {
+    let _ = match frame {
+        Some(frame) => ws.close(Some(frame)).await,
+        None => ws.flush().await,
+    };
+    // If data from the client is still unread when the socket closes, the system resets the
+    // connection, and the client may never see the close frame. So read until the client has closed its
+    // side too.
+    let tls = ws.get_mut();
+    let _ = tls.shutdown().await;
+    let mut rest = [0; 4096];
+    while matches!(tls.read(&mut rest).await, Ok(n) if n > 0) {}
 }
 
 /// The client went away without a goodbye. The library counts that as an error in the protocol.
@@ -523,13 +560,17 @@ fn is_broken_off(e: &tokio_tungstenite::tungstenite::error::ProtocolError) -> bo
     matches!(e, ProtocolError::ResetWithoutClosingHandshake)
 }
 
-fn requested_path(request: &Request) -> Result<Path, StatusCode> {
+/// The whole target, so that a query or a host in it is refused too.
+pub(super) fn target(request: &Request) -> Result<String, StatusCode> {
     // Only browsers send it, and a web page has no business here.
     if request.headers().contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
-    // The whole target, so that a query or a host in it is refused too.
-    let target = request.uri().to_string();
+    Ok(request.uri().to_string())
+}
+
+fn requested_path(request: &Request) -> Result<Path, StatusCode> {
+    let target = target(request)?;
     if target == path::CONTROL {
         return Ok(Path::Control);
     }

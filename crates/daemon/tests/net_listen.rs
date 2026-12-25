@@ -1,19 +1,24 @@
 //! The program itself: `jack-pilot run` with a state folder of its own.
 
 use std::fs::Permissions;
-use std::io::{BufRead, BufReader, Read};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use jack_pilot::state::NO_BACKUP_MARK;
+use jack_pilot::state::{State, NO_BACKUP_MARK};
+use jack_pilot_proto::tls::client_config;
+use jack_pilot_proto::{Fingerprint, Identity};
+use rustls::ClientConnection;
 use serde_json::json;
 
 /// Only reached when something is broken.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// So many ports in a row are in use only if the program itself is the reason.
+const PORTS: usize = 10;
 
 struct Daemon {
     child: Child,
@@ -48,6 +53,29 @@ impl Daemon {
             let _ = tell.send(line);
         });
         Self { child, said }
+    }
+
+    /// Starts it on a free port, and returns that one too. Until the program has the port, somebody else can
+    /// take it. Only when the program says so, and nothing else is wrong, it gets another one.
+    fn listening(dir: &Path, addresses: &[&str]) -> (Self, u16) {
+        for _ in 0..PORTS {
+            let port = free_port();
+            let mut daemon = Self::start(dir, addresses, port);
+            let said = daemon.said();
+            if said == listening_on(addresses, port) {
+                return (daemon, port);
+            }
+            daemon.child.kill().unwrap();
+            let (_, errors) = daemon.end();
+            let in_use = io::Error::from_raw_os_error(libc::EADDRINUSE);
+            let (taken, others): (Vec<_>, Vec<_>) = addresses.iter().partition(|addr| {
+                let error = format!("cannot listen on {addr} port {port}: {in_use}");
+                errors.lines().any(|line| line == error)
+            });
+            assert!(!taken.is_empty(), "{said}{errors}");
+            assert_eq!(said, listening_on(&others, port), "{errors}");
+        }
+        panic!("it says of {PORTS} ports that they are in use");
     }
 
     /// The line that says where it listens. Empty if it ended without one.
@@ -95,6 +123,19 @@ fn private_tempdir() -> tempfile::TempDir {
     dir
 }
 
+/// What the program says when it has all of these.
+fn listening_on(addresses: &[&str], port: u16) -> String {
+    if addresses.is_empty() {
+        return "no address to listen on yet, still looking\n".into();
+    }
+    let addrs = addresses.iter().map(|addr| {
+        let addr: IpAddr = addr.parse().unwrap();
+        SocketAddr::new(addr, port).to_string()
+    });
+    format!("listening on {}\n", addrs.collect::<Vec<_>>().join(", "))
+}
+
+/// Free only for now: see [`Daemon::listening`].
 fn free_port() -> u16 {
     let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     free.local_addr().unwrap().port()
@@ -102,10 +143,8 @@ fn free_port() -> u16 {
 
 #[test]
 fn net_listens_only_on_named_addresses() {
-    let (dir, port) = (private_tempdir(), free_port());
-    let daemon = Daemon::start(dir.path(), &["127.0.0.1", "::1"], port);
-    let expected = format!("listening on 127.0.0.1:{port}, [::1]:{port}\n");
-    assert_eq!(daemon.said(), expected);
+    let dir = private_tempdir();
+    let (daemon, port) = Daemon::listening(dir.path(), &["127.0.0.1", "::1"]);
 
     let pid = daemon.child.id().to_string();
     let out = Command::new("/usr/sbin/lsof")
@@ -127,15 +166,35 @@ fn net_listens_only_on_named_addresses() {
     assert!(!out.contains("*:"), "{out}");
 }
 
+/// Whether somebody there completes TLS with this key of a daemon. That a connection fails would be too much
+/// to ask of a closed address: somebody else can have the port by now. But nobody else has the key.
+fn serves(port: u16, daemon: Fingerprint) -> bool {
+    let Ok(mut tcp) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+        return false;
+    };
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    // The daemon shows its key before it looks at this one, so an unknown one is enough.
+    let config = client_config(&Identity::generate().unwrap(), daemon).unwrap();
+    let mut tls = ClientConnection::new(config, "jack-pilot".try_into().unwrap()).unwrap();
+    match tls.complete_io(&mut tcp) {
+        Ok(_) => true,
+        // A listener that stays open and is silent is not closed.
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            panic!("port {port} takes connections and does not answer")
+        }
+        Err(_) => false,
+    }
+}
+
 fn stops_cleanly_on(signal: i32) {
-    let (dir, port) = (private_tempdir(), free_port());
-    let daemon = Daemon::start(dir.path(), &["127.0.0.1"], port);
-    assert_eq!(daemon.said(), format!("listening on 127.0.0.1:{port}\n"));
-    drop(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap());
+    let dir = private_tempdir();
+    let key = State::open(dir.path()).unwrap().identity().unwrap();
+    let (daemon, port) = Daemon::listening(dir.path(), &["127.0.0.1"]);
+    assert!(serves(port, key.fingerprint));
     daemon.signal(signal);
     let (good, errors) = daemon.end();
     assert!(good, "{errors}");
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    assert!(!serves(port, key.fingerprint), "it still serves {port}");
 }
 
 #[test]

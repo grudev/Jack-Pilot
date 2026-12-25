@@ -789,6 +789,243 @@ fn guard_protects_programs_that_are_overridden_now() {
     }
 }
 
+/// Sets `key` in the repository in the session's folder, so that git does the escaping.
+fn set(setup: &Setup, key: &str, value: &str) {
+    let mut git = Command::new("git");
+    git.args(["config", "--replace-all", key, value])
+        .current_dir(&setup.folder);
+    assert!(git.status().unwrap().success(), "{key}");
+}
+
+#[test]
+fn guard_protects_a_quoted_program_path_with_spaces() {
+    let setup = configured("[core]\n\tfsmonitor = 'h 4/e.sh'\n");
+    let folder = &setup.folder;
+    std::fs::create_dir(folder.join("h 4")).unwrap();
+    let program = script(&folder.join("h 4/e.sh"), "#!/bin/sh\necho ran\n");
+    let refused = |path: &Path, what: &str| {
+        let reason = write_verdict(&setup, path).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{what}: {reason}");
+    };
+    refused(&program, "as written in the file");
+    // What the splitting without quotes finds stays protected.
+    refused(&folder.join("4/e.sh"), "without quotes");
+    for command in [
+        "'h 4/e.sh'",
+        "\"h 4/e.sh\"",
+        "h\\ 4/e.sh",
+        "./h' '\"4\"/e.sh",
+        "true;'h 4/e.sh' -v",
+        "sh -c \"'h 4/e.sh' -v\"",
+        "sh -c 'sh -c \"h\\ 4/e.sh\"'",
+        "sh -c h\\\\\\ 4/e.sh",
+        "TOOL='h 4/e.sh'; \"$TOOL\"",
+        "\"$PWD/h 4/e.sh\"",
+        "true # it's\n'h 4/e.sh'",
+    ] {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", command]).current_dir(folder);
+        let answer = shell.output().unwrap().stdout;
+        assert_eq!(answer, b"ran\n", "the shell does not run it: {command}");
+        set(&setup, "core.fsmonitor", command);
+        refused(&program, command);
+        for path in ["h 4/other.sh", "h 4/src/main.rs", "src/main.rs"] {
+            let verdict = write_verdict(&setup, folder.join(path));
+            assert_eq!(verdict, None, "{command}: {path}");
+        }
+    }
+    // A script that is missing now would run as soon as somebody writes it.
+    std::fs::remove_file(&program).unwrap();
+    refused(&program, "missing");
+    // Only some shells know this one.
+    set(&setup, "core.fsmonitor", "$'h 4/e.sh'");
+    refused(&program, "$''");
+    // Not a variable, but a folder with such a name.
+    set(&setup, "core.fsmonitor", "'$h 4/e.sh'");
+    refused(&folder.join("$h 4/e.sh"), "a dollar sign in quotes");
+    // A shell stops at the `#`, but not everything that starts a program is one.
+    set(&setup, "core.fsmonitor", "run --note #1 tools/p.sh");
+    refused(&folder.join("tools/p.sh"), "after a #");
+    set(&setup, "core.fsmonitor", "false");
+    assert_eq!(write_verdict(&setup, &program), None);
+
+    // Git starts this one without a shell, so the space needs no quotes.
+    set(&setup, "gpg.program", "h 4/e.sh");
+    refused(&program, "gpg.program");
+    set(&setup, "gpg.program", "gpg");
+    assert_eq!(write_verdict(&setup, &program), None);
+
+    // The same words in Jack's own files.
+    let settings = json!({ "hooks": { "Stop": [{ "hooks": [
+        { "type": "command", "command": "\"$PROJECT/h 4/e.sh\" --quiet" }
+    ] }] } });
+    write(&folder.join(".jack/settings.json"), &settings.to_string());
+    refused(&program, "a hook of Jack");
+    write(&folder.join(".jack/settings.json"), "{}");
+    let servers = json!({ "mcpServers": { "files": { "command": "h 4/e.sh" } } });
+    write(&folder.join(".mcp.json"), &servers.to_string());
+    refused(&program, "an MCP server");
+}
+
+#[test]
+fn guard_knows_every_setting_that_names_a_program() {
+    let setup = configured("");
+    let folder = &setup.folder;
+    let absolute = folder.join("tools/smtp.sh");
+    let programs = [
+        ("alias.ship", "!tools/alias.sh", "alias.sh"),
+        ("alias.go.command", "!tools/alias2.sh", "alias2.sh"),
+        ("branch.main.pushRemote", "ext::tools/push.sh", "push.sh"),
+        ("branch.main.remote", "ext::tools/fetch.sh", "fetch.sh"),
+        ("browser.team.cmd", "tools/browser.sh", "browser.sh"),
+        ("browser.team.path", "tools/browser2.sh", "browser2.sh"),
+        ("core.alternateRefsCommand", "tools/refs.sh", "refs.sh"),
+        ("core.askPass", "tools/ask.sh", "ask.sh"),
+        ("core.editor", "tools/edit.sh", "edit.sh"),
+        ("core.fsmonitor", "tools/watch.sh", "watch.sh"),
+        (
+            "core.gitProxy",
+            "tools/my proxy.sh for example.com",
+            "my proxy.sh",
+        ),
+        ("core.pager", "tools/page.sh", "page.sh"),
+        ("core.sshCommand", "tools/ssh.sh", "ssh.sh"),
+        ("credential.helper", "!tools/login.sh", "login.sh"),
+        ("diff.external", "tools/diff.sh", "diff.sh"),
+        ("diff.team.command", "tools/diff2.sh", "diff2.sh"),
+        ("diff.team.textconv", "tools/text.sh", "text.sh"),
+        ("difftool.team.cmd", "tools/dt.sh", "dt.sh"),
+        ("difftool.team.path", "tools/dt2.sh", "dt2.sh"),
+        ("extensions.partialClone", "ext::tools/part.sh", "part.sh"),
+        ("filter.big.clean", "tools/clean.sh", "clean.sh"),
+        ("filter.big.process", "tools/process.sh", "process.sh"),
+        ("filter.big.smudge", "tools/smudge.sh", "smudge.sh"),
+        ("gc.recentObjectsHook", "tools/recent.sh", "recent.sh"),
+        ("gpg.program", "tools/gpg.sh", "gpg.sh"),
+        ("gpg.ssh.defaultKeyCommand", "tools/key.sh", "key.sh"),
+        ("gpg.x509.program", "tools/x509.sh", "x509.sh"),
+        ("guitool.team.cmd", "tools/gui.sh", "gui.sh"),
+        ("hook.team.command", "tools/hook.sh", "hook.sh"),
+        ("imap.tunnel", "tools/tunnel.sh", "tunnel.sh"),
+        ("instaweb.httpd", "tools/httpd.sh -f", "httpd.sh"),
+        ("interactive.diffFilter", "tools/filter.sh", "filter.sh"),
+        ("man.team.cmd", "tools/man.sh", "man.sh"),
+        ("man.team.path", "tools/man2.sh", "man2.sh"),
+        ("merge.team.driver", "tools/merge.sh %A", "merge.sh"),
+        ("mergetool.team.cmd", "tools/mt.sh", "mt.sh"),
+        ("mergetool.team.path", "tools/mt2.sh", "mt2.sh"),
+        ("pager.log", "tools/page2.sh", "page2.sh"),
+        ("remote.a.b.receivepack", "tools/receive.sh", "receive.sh"),
+        ("remote.a.b.uploadpack", "tools/upload.sh", "upload.sh"),
+        ("remote.a.b.url", "ext::tools/my% ext.sh %S", "my ext.sh"),
+        ("remote.a.b.pushurl", "ext::tools/push2.sh", "push2.sh"),
+        ("remote.pushDefault", "ext::tools/push3.sh", "push3.sh"),
+        ("remotes.team", "origin\text::tools/group.sh", "group.sh"),
+        ("sendemail.ccCmd", "tools/cc.sh", "cc.sh"),
+        ("sendemail.headerCmd", "tools/header.sh", "header.sh"),
+        ("sendemail.sendmailCmd", "tools/send.sh", "send.sh"),
+        (
+            "sendemail.smtpServer",
+            absolute.to_str().unwrap(),
+            "smtp.sh",
+        ),
+        ("sendemail.team.toCmd", "tools/to.sh", "to.sh"),
+        ("sendemail.toCmd", "tools/to2.sh", "to2.sh"),
+        ("sequence.editor", "tools/todo.sh", "todo.sh"),
+        ("submodule.lib.update", "!tools/update.sh", "update.sh"),
+        ("tar.txz.command", "tools/tar.sh", "tar.sh"),
+        ("trailer.sign.cmd", "tools/trail.sh", "trail.sh"),
+        ("trailer.sign.command", "tools/trail2.sh", "trail2.sh"),
+        ("uploadpack.packObjectsHook", "tools/pack.sh", "pack.sh"),
+    ];
+    for (key, value, _) in programs {
+        set(&setup, key, value);
+    }
+    // These look alike and start nothing.
+    set(&setup, "alias.last", "log -- src/last.rs");
+    set(&setup, "submodule.other.update", "src/update.rs");
+    set(&setup, "sendemail.team.smtpServer", "smtp.example.com");
+    set(&setup, "remote.other.url", "src/other.git");
+    set(&setup, "branch.main.description", "ext::src/text.rs");
+    set(&setup, "remotes.others", "origin src/fork");
+    write(&folder.join("smtp.example.com"), "x");
+    // A few at a time: other tests measure how long the guard takes.
+    std::thread::scope(|scope| {
+        for programs in programs.chunks(programs.len().div_ceil(4)) {
+            let setup = &setup;
+            scope.spawn(move || {
+                for (key, _, file) in programs {
+                    let path = setup.folder.join("tools").join(file);
+                    let reason = write_verdict(setup, path).unwrap_or_default();
+                    let setting = format!("the git setting {}.", key.to_lowercase());
+                    assert!(reason.contains(CHANGE), "{key}: {reason}");
+                    assert!(reason.contains(&setting), "{key}: {reason}");
+                }
+            });
+        }
+    });
+    for path in [
+        "tools/build.sh",
+        "src/last.rs",
+        "src/update.rs",
+        "src/other.git",
+        "src/text.rs",
+        "src/fork",
+        "smtp.example.com",
+        "example.com",
+    ] {
+        assert_eq!(write_verdict(&setup, folder.join(path)), None, "{path}");
+    }
+}
+
+/// The hook's environment sets `core.hooksPath` to `first/hooks` and then to `second/hooks`, which
+/// is the one in force.
+fn hooks_path_twice(setup: &Setup, path: &str) -> Option<String> {
+    let mut hook = hook(setup);
+    hook.env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "first/hooks")
+        .env("GIT_CONFIG_KEY_1", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_1", "second/hooks");
+    verdict_of(hook, &write_of(setup, setup.folder.join(path)))
+}
+
+#[test]
+fn guard_protects_hooks_path_given_twice_by_the_environment() {
+    let setup = configured("");
+    for path in ["first/hooks/pre-commit", "second/hooks/pre-commit"] {
+        let reason = hooks_path_twice(&setup, path).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+        // Only the environment names them.
+        assert_eq!(write_verdict(&setup, setup.folder.join(path)), None);
+    }
+    for path in ["first/build.sh", "second/build.sh", "a.txt"] {
+        assert_eq!(hooks_path_twice(&setup, path), None, "{path}");
+    }
+}
+
+#[test]
+fn guard_follows_links_in_an_overridden_hooks_folder() {
+    let setup = configured("");
+    let folder = &setup.folder;
+    for dir in ["first/hooks", "second/hooks", "scripts"] {
+        std::fs::create_dir_all(folder.join(dir)).unwrap();
+    }
+    write(&folder.join("scripts/check.sh"), "x");
+    symlink(
+        "../../scripts/check.sh",
+        folder.join("first/hooks/pre-commit"),
+    )
+    .unwrap();
+    // Leads nowhere yet.
+    symlink("../../scripts/push.sh", folder.join("first/hooks/pre-push")).unwrap();
+    for path in ["scripts/check.sh", "scripts/push.sh"] {
+        let reason = hooks_path_twice(&setup, path).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    assert_eq!(hooks_path_twice(&setup, "scripts/build.sh"), None);
+}
+
 /// Git ignores this one. Refusing it is more than needed, and stays that way on purpose.
 #[test]
 fn guard_protects_a_hooks_path_in_any_section() {

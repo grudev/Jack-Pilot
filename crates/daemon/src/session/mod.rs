@@ -1,23 +1,40 @@
 //! Jack's sessions. The daemon owns their processes, so a session does not notice whether a phone is
 //! connected. If the daemon itself ends, however it ends, the system closes Jack's standard input,
 //! and Jack ends after the turns it already has.
+//!
+//! What happens in a session is numbered and on disk before anyone sees it, see `log.rs`. [`serve()`] shows
+//! it to a client and takes its messages.
 
 mod children;
 mod folder;
+mod log;
 mod manager;
+mod name;
 mod process;
+mod project;
+#[cfg(test)]
+mod replay_tests;
+mod serve;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 
+use jack_pilot_proto::wire::error_code;
+
 pub use children::Leftover;
-pub use manager::{Manager, NewSession, Session, Settings};
-pub use process::{Dropped, End, Line, Page, State, Times};
+pub(crate) use log::note;
+pub use log::{Follower, Position};
+pub(crate) use manager::{blocking, session_id};
+pub use manager::{Manager, NewName, NewSession, Prompt, Session, Settings};
+pub use process::{End, State, Times};
+pub use serve::serve;
 
 /// Why something was refused, for code that answers a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
+    /// No project has this name.
+    NoSuchProject,
     /// Not a folder, not in one of the projects, or one that never holds a session.
     FolderNotAllowed,
     /// Allowed, but Jack does not trust it, or its list cannot be read.
@@ -25,6 +42,12 @@ pub enum ErrorKind {
     /// Another folder took its place while the session was starting. Jack did not run.
     FolderReplaced,
     CannotStart,
+    /// Not usable as the name of a session, for this reason.
+    BadName(&'static str),
+    /// Another open session has this name, or is just getting it.
+    NameTaken,
+    /// As many sessions are open as may be.
+    TooMany,
     NoSuchSession,
     /// The session has ended.
     NotRunning,
@@ -32,6 +55,35 @@ pub enum ErrorKind {
     Busy,
     /// Jack skips a prompt without text and never answers it.
     EmptyPrompt,
+    /// The id of a prompt is empty, too long or has control characters. Or another prompt has it, which
+    /// Jack did not get.
+    BadPromptId,
+    /// The session's log or the audit log cannot be written. Jack did not get the prompt.
+    NotRecorded,
+    /// The session's log cannot be read.
+    Unreadable,
+}
+
+impl ErrorKind {
+    /// For the `code` of an error that a device gets.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NoSuchProject | Self::FolderNotAllowed | Self::FolderNotTrusted => {
+                error_code::NO_SUCH_PROJECT
+            }
+            Self::NoSuchSession => error_code::NO_SUCH_SESSION,
+            Self::NotRunning => error_code::NOT_RUNNING,
+            Self::EmptyPrompt | Self::BadPromptId | Self::BadName(_) => error_code::BAD_FRAME,
+            // There is no code of their own for these. All of them can be over at the next try.
+            Self::FolderReplaced
+            | Self::CannotStart
+            | Self::NameTaken
+            | Self::TooMany
+            | Self::Busy
+            | Self::NotRecorded
+            | Self::Unreadable => error_code::BUSY,
+        }
+    }
 }
 
 /// `Display` has only the kind. The details can hold paths and names.
@@ -42,7 +94,7 @@ pub struct Error {
 }
 
 impl Error {
-    fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
         let detail = detail.into();
         Self { kind, detail }
     }
@@ -56,14 +108,21 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.kind {
+            ErrorKind::NoSuchProject => "there is no such project",
             ErrorKind::FolderNotAllowed => "sessions are not allowed in this folder",
             ErrorKind::FolderNotTrusted => "Jack does not trust this folder",
             ErrorKind::FolderReplaced => "the folder was replaced during the start",
             ErrorKind::CannotStart => "Jack could not be started",
+            ErrorKind::BadName(why) => why,
+            ErrorKind::NameTaken => "another open session has this name",
+            ErrorKind::TooMany => "too many sessions are open; stop one first",
             ErrorKind::NoSuchSession => "there is no such session",
             ErrorKind::NotRunning => "the session has ended",
             ErrorKind::Busy => "the session cannot take this now",
             ErrorKind::EmptyPrompt => "the prompt is empty",
+            ErrorKind::BadPromptId => "the prompt cannot have this id",
+            ErrorKind::NotRecorded => "the Mac cannot record this now, so it was not done",
+            ErrorKind::Unreadable => "the history of this session cannot be read",
         })
     }
 }

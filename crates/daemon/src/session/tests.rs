@@ -6,7 +6,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -22,32 +22,44 @@ grep -Eq '[.]git/|[.]jack/|[.]mcp' && exit 2
 echo 'jack-pilot-guard: allowed'
 ";
 /// Names the folder for a test that runs as a process of its own.
-const CHILD_DIR: &str = "JACK_PILOT_SESSION_TEST_DIR";
+pub(super) const CHILD_DIR: &str = "JACK_PILOT_SESSION_TEST_DIR";
 
-const TIMES: Times = Times {
+pub(super) const TIMES: Times = Times {
     close: Duration::from_secs(10),
     term: Duration::from_secs(5),
     settle: Duration::from_millis(300),
     look: Duration::from_millis(50),
 };
 
-/// Jack's settings folder for all tests of this process. The daemon finds it like Jack does, in the
-/// environment, and that is one for all threads.
-fn jack_config() -> PathBuf {
-    static ENVIRONMENT: Once = Once::new();
-    let own = std::env::var_os(CHILD_DIR).map(PathBuf::from);
-    // Beside this program, because nothing removes it at the end.
-    let program = std::env::current_exe().unwrap();
-    let parent = own.unwrap_or_else(|| program.parent().unwrap().into());
-    let config = parent.join("session-jack-config");
-    ENVIRONMENT.call_once(|| {
-        std::fs::create_dir_all(&config).unwrap();
+/// Jack's settings folder for all tests of this process, and for no other process: a second run at the
+/// same time would write the same list. The daemon finds it like Jack does, in the environment, and
+/// that is one for all threads.
+fn jack_config() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    /// Nothing drops what is in a `static`.
+    extern "C" fn remove() {
+        if let Some(config) = CONFIG.get() {
+            let _ = std::fs::remove_dir_all(config);
+        }
+    }
+    CONFIG.get_or_init(|| {
+        let config = if let Some(own) = std::env::var_os(CHILD_DIR) {
+            let config = Path::new(&own).join("session-jack-config");
+            std::fs::create_dir_all(&config).unwrap();
+            config
+        } else {
+            let config = tempfile::TempDir::with_prefix("session-jack-config-");
+            let config = config.unwrap().keep();
+            // SAFETY: the function takes nothing, does not unwind and lives as long as the program.
+            assert_eq!(unsafe { libc::atexit(remove) }, 0);
+            config
+        };
         std::fs::write(config.join("trusted-workspaces.json"), "[]").unwrap();
         std::env::set_var("JACK_CONFIG_DIR", &config);
         std::env::set_var("JACK_BASE_URL", "http://192.0.2.10");
         std::env::set_var("JACK_MODEL", "example");
-    });
-    config
+        config
+    })
 }
 
 fn trust(folder: &Path) {
@@ -55,51 +67,58 @@ fn trust(folder: &Path) {
     let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let file = jack_config().join("trusted-workspaces.json");
     let mut list: Vec<PathBuf> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    // The folders of earlier tests are gone.
-    list.retain(|entry| entry.exists());
+    // Entries of folders that do not exist stay: another test may have moved its own away for a moment.
     list.push(folder.into());
     let new = file.with_extension("new");
     std::fs::write(&new, serde_json::to_vec(&list).unwrap()).unwrap();
     std::fs::rename(&new, &file).unwrap();
 }
 
-struct Setup {
-    root: PathBuf,
-    shop: PathBuf,
-    state: state::State,
-    manager: Manager,
-    _dir: Option<tempfile::TempDir>,
+pub(super) struct Setup {
+    pub root: PathBuf,
+    pub shop: PathBuf,
+    pub state: state::State,
+    pub manager: Manager,
+    pub _dir: Option<tempfile::TempDir>,
 }
 
 impl Setup {
     /// `script` is what the stand-in plays; see there.
-    fn new(script: Value, times: Times) -> Self {
+    pub fn new(script: Value, times: Times) -> Self {
         let dir = private_tempdir();
         let mut setup = Self::in_folder(dir.path(), script, times);
         setup._dir = Some(dir);
         setup
     }
 
-    fn in_folder(dir: &Path, script: Value, times: Times) -> Self {
-        jack_config();
+    pub fn in_folder(dir: &Path, script: Value, times: Times) -> Self {
         let root = dir.canonicalize().unwrap();
         let shop = root.join("shop-api");
         std::fs::create_dir(&shop).unwrap();
-        trust(&shop);
         for (name, text) in [("jack", FAKE_JACK), ("guard", GUARD)] {
             let private = std::fs::Permissions::from_mode(0o700);
             std::fs::write(root.join(name), text).unwrap();
             std::fs::set_permissions(root.join(name), private).unwrap();
         }
         std::fs::write(root.join("script.json"), script.to_string()).unwrap();
-        let state_dir = root.join("state");
-        let state = state::tests::open(&state_dir).unwrap();
-        let manager = Manager::new(Settings {
+        Self::again(&root, times)
+    }
+
+    /// As a daemon that starts again finds it.
+    pub fn again(root: &Path, times: Times) -> Self {
+        let (root, shop) = (root.to_path_buf(), root.join("shop-api"));
+        // A process of its own has its own list.
+        trust(&shop);
+        let mut state = state::tests::open(&root.join("state")).unwrap();
+        let mut config = state.config().clone();
+        config.projects = vec![shop.clone()];
+        state.set_config(config).unwrap();
+        let settings = Settings {
             jack: root.join("jack"),
             guard: root.join("guard"),
-            state_dir,
             times,
-        });
+        };
+        let manager = Manager::open(settings, &state).unwrap();
         Self {
             root,
             shop,
@@ -109,34 +128,39 @@ impl Setup {
         }
     }
 
-    fn record(&self, action: Action<'_>) -> Recorded {
+    pub fn record(&self, action: Action<'_>) -> Recorded {
         self.state.audit().record(Who::ThisMachine, action).unwrap()
     }
 
     async fn start_in(&self, folder: &Path) -> Result<Arc<Session>, Error> {
-        let new = NewSession::new("login-fix", folder);
+        let new = self.manager.new_session(None, folder)?;
         let id = new.id().to_string();
         let session = named(&id);
         let recorded = self.record(Action::Started { session });
-        let projects = [self.shop.clone()];
-        within(self.manager.start(recorded, new, &projects)).await
+        within(self.manager.start(recorded, new)).await
     }
 
-    async fn start(&self) -> Arc<Session> {
+    pub async fn start(&self) -> Arc<Session> {
         let started = self.start_in(&self.shop).await;
         started.unwrap_or_else(|e| panic!("{e}: {}", e.detail()))
     }
 
-    fn prompt(&self, session: &Session, text: &str) -> Result<(), Error> {
-        let id = session.id().to_string();
-        let recorded = self.record(Action::Prompt {
-            session: named(&id),
-            text,
-        });
-        session.prompt(recorded, text)
+    async fn prompt(&self, session: &Arc<Session>, text: &str) -> Result<(), Error> {
+        let prompt = Prompt {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: text.into(),
+            author: None,
+        };
+        let (id, audit) = (session.id().to_string(), self.state.audit());
+        let text = text.to_string();
+        let record = move || {
+            let (session, text) = (named(&id), text.as_str());
+            audit.record(Who::ThisMachine, Action::Prompt { session, text })
+        };
+        within(session.prompt(prompt, record)).await
     }
 
-    async fn stop(&self, session: &Session) -> Result<Arc<End>, Error> {
+    pub async fn stop(&self, session: &Session) -> Result<Arc<End>, Error> {
         let id = session.id().to_string();
         let recorded = self.record(Action::Stopped {
             session: named(&id),
@@ -145,32 +169,49 @@ impl Setup {
     }
 }
 
-fn named(id: &str) -> audit::Session<'_> {
+pub(super) fn named(id: &str) -> audit::Session<'_> {
     let name = "login-fix";
     audit::Session { id, name }
 }
 
-async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
+pub(super) async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
     let limit = Duration::from_secs(60);
     let done = tokio::time::timeout(limit, what).await;
     done.expect("this took too long")
 }
 
-async fn turn_is_over(session: &Session) {
+pub(super) async fn turn_is_over(session: &Session) {
     within(session.in_turn().wait_for(|running| !running))
         .await
         .unwrap();
 }
 
-/// All messages so far.
+/// All frames that are held, and the number of the oldest.
+pub(super) fn frames(session: &Session) -> (u64, Vec<Value>) {
+    let (position, mut follower) = session.follow(0).unwrap();
+    let mut all = Vec::new();
+    loop {
+        let page = follower.read().unwrap();
+        if page.is_empty() {
+            return (position.oldest, all);
+        }
+        all.extend(
+            page.iter()
+                .map(|f| serde_json::from_str::<Value>(f).unwrap()),
+        );
+    }
+}
+
+/// All messages from Jack so far.
 fn messages(session: &Session) -> Vec<Value> {
-    let page = session.log(0);
-    assert_eq!(page.missed, 0);
-    let text = |line: &Line| match line {
-        Line::Message(text) => Some(serde_json::from_str(text).unwrap()),
-        Line::Dropped { .. } => None,
+    let (oldest, frames) = frames(session);
+    assert_eq!(oldest, 1);
+    let own = |msg: &Value| {
+        let kind = msg["type"].as_str().unwrap_or_default();
+        !kind.starts_with("pilot_")
     };
-    page.lines.iter().filter_map(text).collect()
+    let all = frames.into_iter().map(|mut frame| frame["msg"].take());
+    all.filter(own).collect()
 }
 
 fn of_type<'a>(messages: &'a [Value], kind: &str) -> Vec<&'a Value> {
@@ -185,10 +226,19 @@ fn said(session: &Session) -> Vec<String> {
 }
 
 /// Waits until `count` messages of this type have come.
-async fn wait_for(session: &Session, kind: &str, count: usize) {
-    let mut logged = session.logged();
-    let enough = |_: &u64| of_type(&messages(session), kind).len() >= count;
-    within(logged.wait_for(enough)).await.unwrap();
+pub(super) async fn wait_for(session: &Session, kind: &str, count: usize) {
+    let (_, mut follower) = session.follow(0).unwrap();
+    let mut found = 0;
+    within(async {
+        while found < count {
+            assert!(follower.wait().await);
+            for frame in follower.read().unwrap() {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                found += usize::from(frame["msg"]["type"] == kind);
+            }
+        }
+    })
+    .await;
 }
 
 fn runs(pid: u32) -> bool {
@@ -221,7 +271,7 @@ async fn session_starts_answers_and_stops() {
     assert_eq!(setup.manager.list().len(), 1);
 
     let text = "Say \"hi\"\nand 'bye' \u{2028} ü";
-    setup.prompt(&session, text).unwrap();
+    setup.prompt(&session, text).await.unwrap();
     assert!(*session.in_turn().borrow());
     turn_is_over(&session).await;
     assert_eq!(said(&session), [format!("You said: {text}")]);
@@ -231,7 +281,7 @@ async fn session_starts_answers_and_stops() {
     assert_eq!(init["cwd"], setup.shop.to_str().unwrap());
 
     for empty in ["", " \n"] {
-        let refused = setup.prompt(&session, empty).unwrap_err();
+        let refused = setup.prompt(&session, empty).await.unwrap_err();
         assert_eq!(refused.kind, ErrorKind::EmptyPrompt);
     }
 
@@ -239,17 +289,17 @@ async fn session_starts_answers_and_stops() {
     assert!(end.asked && !end.in_turn);
     assert!(end.status.unwrap().success());
     assert_eq!(end.leftovers, []);
-    assert!(!runs(session.pid()));
+    assert!(!runs(session.pid().unwrap()));
 
     // An ended session keeps its log and takes nothing more.
     let session = setup.manager.get(session.id()).unwrap();
     assert_eq!(session.state(), State::Stopped);
     assert_eq!(messages(&session), all);
-    let refused = setup.prompt(&session, "more").unwrap_err();
+    let refused = setup.prompt(&session, "more").await.unwrap_err();
     assert_eq!(refused.kind, ErrorKind::NotRunning);
     let refused = setup.stop(&session).await.unwrap_err();
     assert_eq!(refused.kind, ErrorKind::NotRunning);
-    let unknown = NewSession::new("other", &setup.shop).id();
+    let unknown = uuid::Uuid::new_v4();
     let refused = setup.manager.get(unknown).map(|_| ()).unwrap_err();
     assert_eq!(refused.kind, ErrorKind::NoSuchSession);
 }
@@ -336,7 +386,7 @@ async fn session_crash_in_a_turn_is_reported() {
     let crash = json!([[{ "say": "a" }, { "stderr": "out of luck\n" }, { "crash": 9 }]]);
     let setup = Setup::new(crash, TIMES);
     let (first, second) = tokio::join!(setup.start(), setup.start());
-    setup.prompt(&first, "go").unwrap();
+    setup.prompt(&first, "go").await.unwrap();
     let end = within(first.ended()).await.unwrap();
     assert!(!end.asked && end.in_turn);
     assert_eq!(end.status.unwrap().signal(), Some(libc::SIGKILL));
@@ -357,9 +407,9 @@ async fn session_crash_in_a_turn_is_reported() {
 async fn session_ends_by_itself_between_turns() {
     let setup = Setup::new(json!([]), TIMES);
     let session = setup.start().await;
-    setup.prompt(&session, "go").unwrap();
+    setup.prompt(&session, "go").await.unwrap();
     turn_is_over(&session).await;
-    kill(session.pid(), libc::SIGKILL);
+    kill(session.pid().unwrap(), libc::SIGKILL);
     let end = within(session.ended()).await.unwrap();
     assert!(!end.asked && !end.in_turn);
 }
@@ -372,8 +422,8 @@ async fn session_runs_a_second_prompt_after_the_first() {
     ]);
     let setup = Setup::new(script, TIMES);
     let session = setup.start().await;
-    setup.prompt(&session, "first").unwrap();
-    setup.prompt(&session, "second").unwrap();
+    setup.prompt(&session, "first").await.unwrap();
+    setup.prompt(&session, "second").await.unwrap();
     // The first turn's own result, then the one about the background. The second turn is still to come.
     wait_for(&session, "result", 2).await;
     assert!(*session.in_turn().borrow());
@@ -394,7 +444,7 @@ async fn session_survives_bad_and_long_lines_that_nobody_reads() {
             { "long": 17 * MIB },
             { "long": 5 * MIB },
         ],
-        [{ "long": 14 * MIB }, { "long": 14 * MIB }, { "say": "last" }],
+        vec![json!({ "long": 14 * MIB }); 8],
     ]);
     let setup = Setup::new(script, TIMES);
     // The stand-in writes this as the byte ff. serde_json cannot hold it.
@@ -403,37 +453,34 @@ async fn session_survives_bad_and_long_lines_that_nobody_reads() {
     std::fs::write(&file, script.replace("BAD", "\\udcff")).unwrap();
 
     let session = setup.start().await;
-    setup.prompt(&session, "go").unwrap();
+    setup.prompt(&session, "go").await.unwrap();
     turn_is_over(&session).await;
-    let page = session.log(0);
-    let dropped: Vec<_> = page
-        .lines
-        .iter()
-        .filter_map(|line| match line {
-            Line::Dropped { why, bytes } => Some((*why, *bytes)),
-            Line::Message(_) => None,
-        })
+    // A client learns that something is missing.
+    let (_, all) = frames(&session);
+    let of_daemon = all.iter().map(|frame| &frame["msg"]);
+    let dropped: Vec<_> = of_daemon
+        .filter(|msg| msg["type"] == "pilot_line_dropped")
+        .map(|msg| (msg["why"].as_str().unwrap(), msg["bytes"].as_u64().unwrap()))
         .collect();
-    assert_eq!(dropped[0], (Dropped::NotAMessage, 8));
-    assert_eq!(dropped[1], (Dropped::NotUtf8, 12));
-    assert_eq!(dropped[2].0, Dropped::TooLong);
+    assert_eq!(dropped[0], ("not_a_message", 8));
+    assert_eq!(dropped[1], ("not_utf8", 12));
+    assert_eq!(dropped[2].0, "too_long");
     assert!(dropped[2].1 > 17 * MIB as u64);
     assert_eq!(dropped.len(), 3);
     assert_eq!(said(&session)[0].len(), 5 * MIB);
 
     // The log has a limit, and says what is gone.
-    setup.prompt(&session, "go").unwrap();
+    setup.prompt(&session, "go").await.unwrap();
     turn_is_over(&session).await;
-    let page = session.log(0);
-    assert!(page.missed > 0);
-    let length = |line: &Line| match line {
-        Line::Message(text) => text.len(),
-        Line::Dropped { .. } => 0,
-    };
-    assert!(page.lines.iter().map(length).sum::<usize>() <= 32 * MIB);
-    assert_eq!(page.next, page.missed + page.lines.len() as u64);
-    assert!(session.log(page.next).lines.is_empty());
-    assert_eq!(session.log(page.next - 1).lines.len(), 1);
+    let (oldest, all) = frames(&session);
+    assert!(oldest > 1);
+    let size: usize = all.iter().map(|frame| frame.to_string().len()).sum();
+    assert!((64 * MIB..=(64 + 40) * MIB).contains(&size), "{size}");
+    let (position, _) = session.follow(0).unwrap();
+    assert_eq!(position.newest, oldest + all.len() as u64 - 1);
+    let after = |from| session.follow(from).unwrap().1.read().unwrap().len();
+    assert_eq!(after(position.newest), 0);
+    assert_eq!(after(position.newest - 1), 1);
     setup.stop(&session).await.unwrap();
 }
 
@@ -447,9 +494,15 @@ async fn session_does_not_hang_when_jack_stops_reading() {
     let setup = Setup::new(json!([]), times);
     let session = setup.start().await;
     wait_for(&session, "system", 1).await;
-    kill(session.pid(), libc::SIGSTOP);
+    kill(session.pid().unwrap(), libc::SIGSTOP);
     let text = "x".repeat(200_000);
-    let refused = (0..100).find_map(|_| setup.prompt(&session, &text).err());
+    let mut refused = None;
+    for _ in 0..100 {
+        refused = setup.prompt(&session, &text).await.err();
+        if refused.is_some() {
+            break;
+        }
+    }
     assert_eq!(refused.unwrap().kind, ErrorKind::Busy);
     // A stopped process gets no SIGTERM, only SIGKILL.
     let end = setup.stop(&session).await.unwrap();
@@ -480,9 +533,9 @@ async fn session_stop_waits_then_terminates_then_kills() {
         };
         let setup = Setup::new(json!([[{ "say": "begun" }], steps]), times);
         let session = setup.start().await;
-        setup.prompt(&session, "one").unwrap();
+        setup.prompt(&session, "one").await.unwrap();
         turn_is_over(&session).await;
-        setup.prompt(&session, "two").unwrap();
+        setup.prompt(&session, "two").await.unwrap();
         wait_for(&session, "system", 2).await;
         if signal.is_some() {
             wait_for(&session, "assistant", 2).await;
@@ -491,7 +544,7 @@ async fn session_stop_waits_then_terminates_then_kills() {
         let (one, two) = tokio::join!(setup.stop(&session), async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(session.state(), State::Stopping);
-            let refused = setup.prompt(&session, "more").unwrap_err();
+            let refused = setup.prompt(&session, "more").await.unwrap_err();
             assert_eq!(refused.kind, ErrorKind::Busy);
             setup.stop(&session).await
         });
@@ -524,7 +577,7 @@ async fn session_reports_the_commands_that_are_left() {
     ] {
         let setup = Setup::new(script, TIMES);
         let session = setup.start().await;
-        setup.prompt(&session, "go").unwrap();
+        setup.prompt(&session, "go").await.unwrap();
         wait_for(&session, "assistant", 1).await;
         let pid = said(&session)[0].split_once(' ').unwrap().1.parse();
         let left = Ends(pid.unwrap());
@@ -564,13 +617,13 @@ async fn session_gets_no_open_files_of_the_daemon() {
 #[tokio::test]
 async fn session_starts_even_if_the_caller_goes_away() {
     let setup = Setup::new(json!([]), TIMES);
-    let new = NewSession::new("login-fix", &setup.shop);
+    let new = setup.manager.new_session(Some("login-fix"), &setup.shop);
+    let new = new.unwrap();
     let id = new.id();
     let text = id.to_string();
     let session = named(&text);
     let recorded = setup.record(Action::Started { session });
-    let projects = [setup.shop.clone()];
-    let start = setup.manager.start(recorded, new, &projects);
+    let start = setup.manager.start(recorded, new);
     let gone = tokio::time::timeout(Duration::from_millis(1), start).await;
     assert!(gone.is_err());
     let session = within(async {
@@ -585,8 +638,133 @@ async fn session_starts_even_if_the_caller_goes_away() {
     setup.stop(&session).await.unwrap();
 }
 
+#[tokio::test]
+async fn control_a_name_belongs_to_one_open_session() {
+    let setup = Setup::new(json!([]), TIMES);
+    let manager = &setup.manager;
+    let choose = |name| manager.new_session(Some(name), &setup.shop);
+    let kind = |result: Result<NewSession, Error>| result.map(|_| ()).unwrap_err().kind;
+    // All at the same moment. Those that got the name keep it until the end.
+    let all = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| choose("login-fix")))
+            .collect();
+        all.into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let (mut good, bad): (Vec<_>, Vec<_>) = all.into_iter().partition(Result::is_ok);
+    assert_eq!(good.len(), 1);
+    assert!(bad.into_iter().all(|r| kind(r) == ErrorKind::NameTaken));
+
+    let new = good.remove(0).unwrap();
+    let id = new.id();
+    let text = id.to_string();
+    let recorded = setup.record(Action::Started {
+        session: named(&text),
+    });
+    let session = within(manager.start(recorded, new)).await.unwrap();
+    assert_eq!(kind(choose("login-fix")), ErrorKind::NameTaken);
+    let other = setup.start().await;
+    let taken = manager.new_name(other.id(), "login-fix").map(|_| ());
+    assert_eq!(taken.unwrap_err().kind, ErrorKind::NameTaken);
+    // Its own name is no other session's. A name that is being given is taken, and free again if it is not.
+    manager.new_name(id, "login-fix").unwrap();
+    let next = manager.new_name(id, "tests").unwrap();
+    assert_eq!(kind(choose("tests")), ErrorKind::NameTaken);
+    drop(next);
+    choose("tests").unwrap();
+
+    setup.stop(&session).await.unwrap();
+    choose("login-fix").unwrap();
+    setup.stop(&other).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_only_so_many_sessions_are_open() {
+    let setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    let new = || setup.manager.new_session(None, &setup.shop);
+    // One runs already, and those that are about to start count too.
+    let mut starting: Vec<_> = (1..manager::MAX_OPEN).map(|_| new().unwrap()).collect();
+    let refused = new().map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::TooMany);
+    starting.pop();
+    let last = new().unwrap();
+    assert!(new().is_err());
+    setup.stop(&session).await.unwrap();
+    new().unwrap();
+    drop((starting, last));
+}
+
+#[tokio::test]
+async fn control_a_new_name_survives_a_restart() {
+    let mut setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    let id = session.id();
+    let rename = |setup: &Setup, name: &str| {
+        let new = setup.manager.new_name(id, name)?;
+        let recorded = setup.record(Action::Renamed {
+            session: named("s"),
+            new_name: name,
+        });
+        new.save(recorded).map(drop)
+    };
+    rename(&setup, "tests").unwrap();
+    assert_eq!(session.name(), "tests");
+
+    // If the new one cannot be saved, the old one stays, and the new one is free.
+    let dir = setup.root.join("state/sessions").join(id.to_string());
+    let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    let refused = rename(&setup, "docs").unwrap_err();
+    mode(0o700).unwrap();
+    assert_eq!(refused.kind, ErrorKind::NotRecorded);
+    assert_eq!(session.name(), "tests");
+    setup
+        .manager
+        .new_session(Some("docs"), &setup.shop)
+        .unwrap();
+
+    setup.stop(&session).await.unwrap();
+    let (dir, root) = (setup._dir.take(), setup.root.clone());
+    drop((session, setup));
+    let mut setup = Setup::again(&root, TIMES);
+    setup._dir = dir;
+    let session = setup.manager.get(id).unwrap();
+    assert_eq!(session.name(), "tests");
+    // An ended one can get a new name too.
+    rename(&setup, "old tests").unwrap();
+    assert_eq!(session.name(), "old tests");
+    assert_eq!(setup.manager.project_of(&session), "shop-api");
+}
+
+#[tokio::test]
+async fn control_an_ended_session_is_only_on_disk() {
+    let setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    setup.prompt(&session, "go").await.unwrap();
+    turn_is_over(&session).await;
+    setup.stop(&session).await.unwrap();
+    let (all, newest) = (frames(&session), session.newest().unwrap());
+    assert_eq!(all.1.len() as u64, newest);
+
+    let other = setup.start().await;
+    let ended = setup.manager.get(session.id()).unwrap();
+    assert!(ended.pid().is_none(), "it still has its process");
+    assert_eq!(ended.state(), State::Stopped);
+    assert_eq!(ended.newest().unwrap(), newest);
+    assert_eq!(frames(&ended), all);
+    let refused = setup.prompt(&ended, "more").await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::NotRunning);
+    // One that runs keeps it.
+    setup.manager.new_session(None, &setup.shop).unwrap();
+    assert!(setup.manager.get(other.id()).unwrap().pid().is_some());
+    setup.stop(&other).await.unwrap();
+}
+
 /// This test program again, for only the test `name`.
-fn again(name: &str, dir: &Path) -> Command {
+pub(super) fn again(name: &str, dir: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", name, "--ignored", "--nocapture"])
@@ -606,9 +784,9 @@ async fn session_daemon_for_the_next_test() {
     let script = json!([[{ "child": 120 }, { "wait": 1 }]]);
     let setup = Setup::in_folder(dir.as_ref(), script, TIMES);
     let session = setup.start().await;
-    setup.prompt(&session, "go").unwrap();
+    setup.prompt(&session, "go").await.unwrap();
     wait_for(&session, "assistant", 1).await;
-    println!("{PIDS}{} {}", session.pid(), said(&session)[0]);
+    println!("{PIDS}{} {}", session.pid().unwrap(), said(&session)[0]);
     std::future::pending::<()>().await;
 }
 

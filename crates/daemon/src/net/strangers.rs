@@ -39,11 +39,13 @@ struct Quotas {
     keys: Quota,
     /// Of the last key that was left out.
     last_key: Option<Fingerprint>,
+    pairings: Quota,
     others: Quota,
 }
 
 enum Event {
     Key(Fingerprint),
+    Pairing(Fingerprint, &'static str),
     Other(&'static str),
     Stop,
 }
@@ -82,6 +84,13 @@ impl Strangers {
             let _ = self.events.send(Event::Key(key));
         } else {
             quotas.last_key = Some(key);
+        }
+    }
+
+    /// The reason is one of ours, and never what the stranger sent.
+    pub fn refused_pairing(&self, key: Fingerprint, reason: &'static str) {
+        if lock(&self.quotas).pairings.take(self.limit) {
+            let _ = self.events.send(Event::Pairing(key, reason));
         }
     }
 
@@ -131,6 +140,15 @@ impl Clerk {
                     };
                     self.record(Who::Device(device), Action::RefusedKey).await;
                 }
+                Some(Event::Pairing(key, reason)) => {
+                    (self.log)(&format!("refused to pair {}: {reason}", key.short()));
+                    let device = Device {
+                        name: None,
+                        fingerprint: key,
+                    };
+                    let action = Action::PairingRefused { reason };
+                    self.record(Who::Device(device), action).await;
+                }
                 Some(Event::Other(what)) => (self.log)(&format!("refused a connection: {what}")),
                 Some(Event::Stop) | None => return self.renew().await,
             }
@@ -138,10 +156,11 @@ impl Clerk {
     }
 
     async fn renew(&self) {
-        let (keys, last_key, others) = {
+        let (keys, last_key, pairings, others) = {
             let mut quotas = lock(&self.quotas);
             let last_key = quotas.last_key.take();
-            (quotas.keys.renew(), last_key, quotas.others.renew())
+            let (keys, pairings) = (quotas.keys.renew(), quotas.pairings.renew());
+            (keys, last_key, pairings, quotas.others.renew())
         };
         if others > 0 {
             (self.log)(&format!("refused {others} more connections"));
@@ -154,11 +173,25 @@ impl Clerk {
             };
             self.record(Who::ThisMachine, left_out).await;
         }
+        if pairings > 0 {
+            (self.log)(&format!("refused {pairings} more requests to pair"));
+            let audit = self.audit.clone();
+            self.write(move || {
+                let reason = format!("{pairings} more requests, each not worth an entry");
+                let action = Action::PairingRefused { reason: &reason };
+                audit.record(Who::ThisMachine, action).map(drop)
+            })
+            .await;
+        }
     }
 
     async fn record(&self, who: Who<'static>, action: Action<'static>) {
         let audit = self.audit.clone();
-        let write = move || audit.record(who, action).map(drop);
+        self.write(move || audit.record(who, action).map(drop))
+            .await;
+    }
+
+    async fn write(&self, write: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
         // The key is refused either way.
         if let Ok(Err(e)) = tokio::task::spawn_blocking(write).await {
             (self.log)(&format!("{e:#}"));

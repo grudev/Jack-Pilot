@@ -1,0 +1,10 @@
+{
+  "type": "frame",
+  "seq": 43,
+  "ts": 1700000000043,
+  "msg": {
+    "type": "pilot_line_dropped",
+    "why": "not_utf8",
+    "bytes": 12
+  }
+}

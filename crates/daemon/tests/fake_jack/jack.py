@@ -9,6 +9,7 @@ The script is `script.json` beside this program: a list with one entry per turn,
 A turn without an entry repeats the prompt. The steps:
 
   {"say": "text"}         a message with this text
+  {"many": 1000}          this many messages, with their numbers from 0 on as text
   {"long": 1000}          a message with a text of this length
   {"raw": "text"}         a line as it is; "\\udcff" becomes the byte ff, which is not UTF-8
   {"stderr": "text"}      text for standard error
@@ -18,6 +19,8 @@ A turn without an entry repeats the prompt. The steps:
   {"crash": 9}            death by this signal, in the middle of the turn
   {"exit": 1}             an exit with this code, in the middle of the turn
   {"background": "text"}  one more `result` after the turn's own, as for work in the background
+
+Every prompt that arrives is added to `received` beside the script, one JSON string per line.
 """
 
 import argparse
@@ -69,6 +72,9 @@ def play(steps):
         ((what, value),) = step.items()
         if what == "say":
             say(value)
+        elif what == "many":
+            for number in range(value):
+                say(str(number))
         elif what == "long":
             say("x" * value)
         elif what == "raw":
@@ -128,6 +134,7 @@ def session(args, files):
             "session_id": args.session_id or args.resume,
             # Not in Jack's own message.
             "open_files": files,
+            "name": args.name,
         })
 
     init()
@@ -136,6 +143,8 @@ def session(args, files):
 
     def read():
         for line in sys.stdin.buffer:
+            with open(os.path.join(HERE, "received"), "a") as file:
+                file.write(json.dumps(prompt_of(line)) + "\n")
             prompts.put(line)
         prompts.put(None)
 
