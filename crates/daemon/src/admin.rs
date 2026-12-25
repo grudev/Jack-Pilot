@@ -32,8 +32,8 @@ use tokio::sync::oneshot;
 use tokio::task::{spawn_blocking, JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-use crate::audit::{self, Action, Audit, Recorded, Who};
-use crate::devices::{self, Device, Devices};
+use crate::audit::{self, Audit, Who};
+use crate::devices::{self, Device, Devices, Revoked};
 use crate::net::Live;
 use crate::pair::{self, Pairs};
 use crate::state::State;
@@ -184,35 +184,28 @@ impl Desk {
         }
         let Some(device) = found.pop() else {
             // If an earlier try could not save the list, the device is only missing in memory.
-            return match self.devices.flush() {
-                Ok(()) => Reply::Unknown,
-                Err(e) => Reply::Failed {
-                    reason: format!("the list of devices is not saved: {e:#}"),
-                },
-            };
+            return not_paired(self.devices.flush());
         };
-        let action = Action::Revoked {
-            device: (&device).into(),
-        };
-        match self.audit.record(Who::ThisMachine, action) {
-            Ok(recorded) => self.remove(recorded, device),
-            Err(e) => Reply::Failed {
-                reason: format!("nothing was revoked: {e:#}"),
-            },
-        }
-    }
-
-    fn remove(&self, _: Recorded, device: Device) -> Reply {
-        let listed = self.list_one(device);
-        let removed = self.devices.remove(&listed.fingerprint);
-        // Also after an error: the daemon refuses the device from now on, whatever the file says.
+        // Before it is revoked, so that it still says whether the device is connected.
+        let device = self.list_one(device);
         let live = self.live.as_ref();
-        let closed = live.map_or(0, |live| live.close(&listed.fingerprint));
-        match removed {
-            Ok(_) => Reply::Revoked {
-                device: listed,
-                closed,
-            },
+        let by = Who::ThisMachine;
+        let revoked = self
+            .devices
+            .revoke(&device.fingerprint, by, &self.audit, live, |_| {});
+        let (closed, saved) = match revoked {
+            Revoked::Done { closed, saved } => (closed, saved),
+            // A phone was faster.
+            Revoked::NotPaired(saved) => return not_paired(saved),
+            Revoked::AskerNotPaired => return Reply::Unknown,
+            Revoked::NotRecorded(e) => {
+                return Reply::Failed {
+                    reason: format!("nothing was revoked: {e:#}"),
+                }
+            }
+        };
+        match saved {
+            Ok(()) => Reply::Revoked { device, closed },
             Err(e) if live.is_some() => Reply::Failed {
                 reason: format!("{e:#}. Run the command again"),
             },
@@ -239,6 +232,15 @@ impl Desk {
             paired_at: device.paired_at,
             last_seen: device.last_seen,
         }
+    }
+}
+
+fn not_paired(saved: Result<()>) -> Reply {
+    match saved {
+        Ok(()) => Reply::Unknown,
+        Err(e) => Reply::Failed {
+            reason: format!("the list of devices is not saved: {e:#}"),
+        },
     }
 }
 

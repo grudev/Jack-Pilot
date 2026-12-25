@@ -1,5 +1,8 @@
 //! What strangers do is worth a line in the log, but they can do it as often as they like. So only a
 //! few lines in a time are written, and then one that says how many were left out.
+//!
+//! That the daemon cannot tell who is a stranger goes the same way, because anybody can make it say so.
+//! It has a count of its own and no entry in the audit log: it says nothing about who knocked.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -41,12 +44,14 @@ struct Quotas {
     last_key: Option<Fingerprint>,
     pairings: Quota,
     others: Quota,
+    errors: Quota,
 }
 
 enum Event {
     Key(Fingerprint),
     Pairing(Fingerprint, &'static str),
     Other(&'static str),
+    CannotTell,
     Stop,
 }
 
@@ -100,6 +105,13 @@ impl Strangers {
         }
     }
 
+    /// An error of the daemon, and not of whoever knocked.
+    pub fn cannot_tell(&self) {
+        if lock(&self.quotas).errors.take(self.limit) {
+            let _ = self.events.send(Event::CannotTell);
+        }
+    }
+
     /// Makes the clerk write down what is left and end.
     pub fn stop(&self) {
         let _ = self.events.send(Event::Stop);
@@ -150,18 +162,28 @@ impl Clerk {
                     self.record(Who::Device(device), action).await;
                 }
                 Some(Event::Other(what)) => (self.log)(&format!("refused a connection: {what}")),
+                Some(Event::CannotTell) => (self.log)(
+                    "error: the list of devices cannot be used after an earlier error, so nobody gets in. \
+                     No device was removed. Start the daemon again",
+                ),
                 Some(Event::Stop) | None => return self.renew().await,
             }
         }
     }
 
     async fn renew(&self) {
-        let (keys, last_key, pairings, others) = {
+        let (keys, last_key, pairings, others, errors) = {
             let mut quotas = lock(&self.quotas);
             let last_key = quotas.last_key.take();
             let (keys, pairings) = (quotas.keys.renew(), quotas.pairings.renew());
-            (keys, last_key, pairings, quotas.others.renew())
+            let (others, errors) = (quotas.others.renew(), quotas.errors.renew());
+            (keys, last_key, pairings, others, errors)
         };
+        if errors > 0 {
+            (self.log)(&format!(
+                "error: {errors} more connections failed without a usable list of devices"
+            ));
+        }
         if others > 0 {
             (self.log)(&format!("refused {others} more connections"));
         }

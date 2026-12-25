@@ -3,15 +3,15 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use jack_pilot_proto::tls::{is_refused_key, Trust};
 use jack_pilot_proto::wire::{error_code, path, ControlLink};
 use jack_pilot_proto::{Fingerprint, MAX_CLIENT_FRAME, MAX_DAEMON_FRAME};
-use rustls::CertificateError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -81,6 +81,9 @@ pub struct Connection {
     pub outgoing: Outgoing,
     /// Where the daemon listens, always the current list.
     pub listening: watch::Receiver<Vec<SocketAddr>>,
+    /// All paired devices and their connections, not only this one.
+    pub devices: Devices,
+    pub live: Live,
 }
 
 /// Gets each accepted connection. The connection closes when the handler has returned and every clone of
@@ -110,7 +113,11 @@ pub struct Outgoing {
     room: Arc<Semaphore>,
     size: usize,
     over: Over,
+    last: LastMessage,
 }
+
+/// Goes out when the device is revoked, past the queue, which is not sent any more then.
+type LastMessage = Arc<OnceLock<String>>;
 
 struct Queued {
     text: Bytes,
@@ -159,6 +166,12 @@ impl Outgoing {
         }
     }
 
+    /// Set the message that a device still gets if it is revoked now. It is not sent if another message
+    /// is only half out, or if the connection is over already. Nothing can be queued after this.
+    pub(crate) fn set_last(&self, text: String) {
+        let _ = self.last.set(text);
+    }
+
     fn cost(&self, text: &str) -> Result<u32, SendError> {
         if text.len() > MAX_DAEMON_FRAME {
             return Err(SendError::TooLarge);
@@ -168,6 +181,9 @@ impl Outgoing {
     }
 
     fn push(&self, text: String, room: OwnedSemaphorePermit) -> Result<(), SendError> {
+        if self.last.get().is_some() {
+            return Err(SendError::Closed);
+        }
         let queued = Queued {
             text: text.into(),
             _room: room,
@@ -253,20 +269,25 @@ impl Server {
     async fn serve(&self, ws: Socket, device: Fingerprint, path: Path) {
         let _running = Running::new(&self.running);
         let Some(entry) = self.live.enter(device, self.limits.per_device) else {
-            return self.goodbye(ws, End::Stopping, false).await;
+            return self.goodbye(ws, End::Stopping, None).await;
         };
         // Asked again now that the connection is in the list. If the device was removed during its
         // handshake, either this notices, or whoever removed it finds the connection and closes it.
-        if !self.devices.allows(&device) {
-            end(&entry.over, End::Revoked);
-        } else {
-            self.devices.seen(&device);
-            self.record(&entry.over, device).await;
+        match self.devices.trust(&device) {
+            Trust::Paired => {
+                self.devices.seen(&device);
+                self.record(&entry.over, device).await;
+            }
+            Trust::NotPaired => end(&entry.over, End::Revoked),
+            Trust::Unknown => {
+                self.strangers.cannot_tell();
+                end(&entry.over, End::CannotTell);
+            }
         }
         let refused = *entry.over.borrow();
         if let Some(why) = refused {
             (self.log)(&format!("refused {}: {why:?}", device.short()));
-            return self.goodbye(ws, why, false).await;
+            return self.goodbye(ws, why, None).await;
         }
 
         let short = device.short();
@@ -311,11 +332,13 @@ impl Server {
         let (to_handler, incoming) = mpsc::channel(INCOMING);
         let (queue, mut outgoing) = mpsc::unbounded_channel();
         let room = Arc::new(Semaphore::new(self.limits.queue));
+        let last = LastMessage::default();
         let sender = Outgoing {
             queue,
             room: room.clone(),
             size: self.limits.queue,
             over: over.clone(),
+            last: last.clone(),
         };
         let connection = Connection {
             device,
@@ -326,6 +349,8 @@ impl Server {
             },
             outgoing: sender.clone(),
             listening: self.listening.clone(),
+            devices: self.devices.clone(),
+            live: self.live.clone(),
         };
         // In a task of its own, so that a slow handler does not hold up the pings.
         // It holds on to one sender, so that a handler that only listens can drop its own.
@@ -355,12 +380,27 @@ impl Server {
             why = told.wait_for(Option::is_some) => why.ok().and_then(|w| *w).unwrap_or(End::Lost),
             why = talking => why,
         };
+        // The handler can notice a removal a moment before the connection is told of it.
+        let gone = why == End::Finished && self.devices.trust(&device) == Trust::NotPaired;
+        let why = if gone { End::Revoked } else { why };
         // The queue goes first, or a handler that waits for room could still add to it.
         drop(outgoing);
         room.close();
 
         if let Ok(ws) = sink.reunite(stream) {
-            self.goodbye(ws, why, mid_message.into_inner()).await;
+            let last = match why {
+                // On a session connection this error looks the same.
+                End::TooLarge => serde_json::to_string(&ControlLink::Error {
+                    code: error_code::TOO_LARGE.into(),
+                    message: "the message is over the size limit".into(),
+                })
+                .ok(),
+                End::Revoked => last.get().cloned(),
+                _ => None,
+            };
+            // In the middle of another message only the close frame can be sent.
+            let last = last.filter(|_| !mid_message.into_inner());
+            self.goodbye(ws, why, last).await;
         }
         handler
     }
@@ -457,8 +497,8 @@ impl Server {
         }
     }
 
-    /// Closes the connection so that the client learns why.
-    async fn goodbye(&self, mut ws: Socket, why: End, mid_message: bool) {
+    /// Closes the connection so that the client learns why, after one last message.
+    async fn goodbye(&self, mut ws: Socket, why: End, last: Option<String>) {
         let (code, reason) = match why {
             // There is nobody to tell.
             End::Lost | End::Stalled | End::Silent => return,
@@ -468,20 +508,13 @@ impl Server {
             End::QueueFull => (CloseCode::Again, "too slow"),
             End::Revoked => (CloseCode::Policy, "not paired"),
             End::Replaced => (CloseCode::Policy, "too many connections"),
-            End::NotRecorded => (CloseCode::Error, ""),
+            // Not the same as revoked: the client may try again.
+            End::NotRecorded | End::CannotTell => (CloseCode::Error, ""),
             End::Stopping => (CloseCode::Away, ""),
         };
         let close = async {
-            // In the middle of another message only the close frame can be sent. It says the same.
-            if why == End::TooLarge && !mid_message {
-                // On a session connection this error looks the same.
-                let error = ControlLink::Error {
-                    code: error_code::TOO_LARGE.into(),
-                    message: "the message is over the size limit".into(),
-                };
-                if let Ok(error) = serde_json::to_string(&error) {
-                    let _ = ws.send(error.into()).await;
-                }
+            if let Some(last) = last {
+                let _ = ws.send(last.into()).await;
             }
             let frame = CloseFrame {
                 code,
@@ -507,8 +540,7 @@ pub(super) async fn handshake<P>(
 ) -> Result<(Socket, Fingerprint, P), Refused> {
     let tls = tls.accept(Metered::new(tcp)).await.map_err(|e| {
         let e = e.get_ref().and_then(|e| e.downcast_ref());
-        let unknown = CertificateError::ApplicationVerificationFailure;
-        if e == Some(&rustls::Error::InvalidCertificate(unknown)) {
+        if e.is_some_and(is_refused_key) {
             Refused::Key
         } else {
             Refused::Stranger("the TLS handshake failed")

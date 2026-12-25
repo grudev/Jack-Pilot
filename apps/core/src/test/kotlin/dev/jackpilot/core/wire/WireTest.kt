@@ -58,6 +58,12 @@ class WireTest {
         assertRefused("""{"result":"stopped"}""", ControlMessage::decode)
         assertRefused("""{"id":1,"result":"sessions","sessions":[{"session":"s1"}]}""", ControlMessage::decode)
         assertRefused("""{"id":1,"result":"projects","projects":["a",1]}""", ControlMessage::decode)
+        // Too short, not base64url, the form for people, and none.
+        for (key in listOf("\"AQEB\"", "\"${"*".repeat(43)}\"", "\"0404-0404-0404-0404\"", "null", "7")) {
+            assertRefused("""{"id":1,"op":"revoke_device","fingerprint":$key}""", ControlRequest::decode)
+            val device = """{"fingerprint":$key,"name":"a","paired_at":1,"connected":true,"this_device":true}"""
+            assertRefused("""{"id":1,"result":"devices","devices":[$device]}""", ControlMessage::decode)
+        }
         // Must not be looked up as a host name.
         assertRefused("""{"event":"addresses","addrs":["shop-api"]}""", ControlMessage::decode)
         assertRefused("""{"type":"say","id":"p1"}""", ClientFrame::decode)

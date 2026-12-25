@@ -58,8 +58,8 @@
 //!
 //! **Rules for all messages:**
 //! - Receivers read messages as [`Incoming`], and ignore types and fields they do not know.
-//! - `id` numbers, `seq`, `ts`, `timeout_ms` and `bytes` stay below 2^53, so that every JSON reader
-//!   can hold them exactly.
+//! - `id` numbers, `seq`, `bytes`, `timeout_ms`, `ts` and all other times stay below 2^53, so that
+//!   every JSON reader can hold them exactly.
 //! - Senders never repeat a key in an object. A receiver takes the last one or refuses the message.
 //! - The size limits, [`crate::MAX_CLIENT_FRAME`] and [`crate::MAX_DAEMON_FRAME`], apply to the raw
 //!   message, before it is decoded.
@@ -71,6 +71,8 @@ use std::net::IpAddr;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+
+use crate::Fingerprint;
 
 /// Paths of the WebSocket request.
 pub mod path {
@@ -107,6 +109,8 @@ pub mod error_code {
     pub const NO_SUCH_PROJECT: &str = "no_such_project";
     /// A session connection closes. In a control reply it only fails the request.
     pub const NO_SUCH_SESSION: &str = "no_such_session";
+    /// No paired device has this fingerprint, or not any more.
+    pub const NO_SUCH_DEVICE: &str = "no_such_device";
     /// The session exists, but its Jack process does not run. Resume it first.
     pub const NOT_RUNNING: &str = "not_running";
     /// The session cannot do this now, for example because it is still stopping. Try again later.
@@ -270,6 +274,8 @@ impl Tagged for ControlRequest {
             "rename_session",
             "stop_session",
             "resume_session",
+            "list_devices",
+            "revoke_device",
         ],
     )];
 }
@@ -296,6 +302,15 @@ pub enum ControlOp {
     ResumeSession {
         session: String,
     },
+    ListDevices,
+    /// Stop trusting a device, also the one that asks. All its connections close; the sessions go on.
+    ///
+    /// Until there are roles, any paired device may do this, so a stolen phone could revoke the others:
+    /// `jack-pilot devices` and `jack-pilot revoke` on the Mac are the way back.
+    RevokeDevice {
+        /// In full. Names and short fingerprints of two devices can look the same.
+        fingerprint: Fingerprint,
+    },
 }
 
 /// Daemon to client, on a control connection. Each kind names its type in a field of its own, so an
@@ -319,7 +334,8 @@ impl Tagged for ControlMessage {
         (
             "result",
             &[
-                "projects", "sessions", "started", "resumed", "renamed", "stopped", "error",
+                "projects", "sessions", "started", "resumed", "renamed", "stopped", "devices",
+                "revoked", "error",
             ],
         ),
         ("event", &["addresses"]),
@@ -373,6 +389,12 @@ pub enum ControlResult {
         session: SessionInfo,
     },
     Stopped,
+    /// The oldest pairing first.
+    Devices {
+        devices: Vec<DeviceInfo>,
+    },
+    /// A device that revoked itself gets this as its last message, or only sees the connection close.
+    Revoked,
     /// See [`error_code`].
     Error {
         code: String,
@@ -391,6 +413,24 @@ pub struct SessionInfo {
     pub running: bool,
     /// Sequence number of the newest frame.
     pub seq: u64,
+}
+
+/// A paired device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    /// In full, for [`ControlOp::RevokeDevice`]. People compare [`Fingerprint::short`].
+    pub fingerprint: Fingerprint,
+    /// As the device sent it, so escape it before showing it.
+    pub name: String,
+    /// Milliseconds since the Unix epoch.
+    pub paired_at: u64,
+    /// When it last connected, in milliseconds since the Unix epoch. Absent if it never has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<u64>,
+    /// It has a connection now.
+    pub connected: bool,
+    /// It is the one that asks.
+    pub this_device: bool,
 }
 
 /// Client to daemon, on a session connection.
@@ -707,6 +747,8 @@ mod tests {
         fails::<PairReply>(r#"{"type":"paired"}"#);
         fails::<ControlRequest>(r#"{"id":1,"op":"stop_session"}"#);
         fails::<ControlRequest>(r#"{"op":"list_projects"}"#);
+        fails::<ControlRequest>(r#"{"id":1,"op":"revoke_device"}"#);
+        fails::<ControlRequest>(r#"{"id":1,"op":"revoke_device","fingerprint":"AQEB"}"#);
         fails::<ControlMessage>(r#"{"type":"ready"}"#);
         fails::<ControlMessage>(r#"{"result":"stopped"}"#);
         fails::<ControlMessage>(r#"{"event":"addresses","addrs":["shop-api"]}"#);

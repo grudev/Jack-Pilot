@@ -24,6 +24,9 @@ object ErrorCode {
     const val UNKNOWN_OP = "unknown_op"
     const val NO_SUCH_PROJECT = "no_such_project"
     const val NO_SUCH_SESSION = "no_such_session"
+
+    /** Also for a device that was revoked a moment ago. */
+    const val NO_SUCH_DEVICE = "no_such_device"
     const val NOT_RUNNING = "not_running"
     const val BUSY = "busy"
 

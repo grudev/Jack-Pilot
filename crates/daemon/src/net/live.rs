@@ -28,6 +28,8 @@ pub(super) enum End {
     Silent,
     /// The device is no longer paired.
     Revoked,
+    /// The daemon cannot tell whether the device is paired, because of an error of its own.
+    CannotTell,
     /// The device has opened too many newer ones.
     Replaced,
     /// The daemon cannot record the connection.

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Result};
-use jack_pilot_proto::tls::server_config;
+use jack_pilot_proto::tls::{server_config, Trust};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
@@ -146,11 +146,13 @@ impl Entrance {
             Strangers::new(limits.refusals, state.audit(), options.log.clone());
         let (known, refused) = (devices.clone(), strangers.clone());
         let tls = server_config(&state.identity()?, move |key| {
-            let allowed = known.allows(key);
-            if !allowed {
-                refused.refused_key(*key);
+            let trust = known.trust(key);
+            match trust {
+                Trust::Paired => {}
+                Trust::NotPaired => refused.refused_key(*key),
+                Trust::Unknown => refused.cannot_tell(),
             }
-            allowed
+            trust
         })?;
 
         let (publish, listening) = watch::channel(Vec::new());
@@ -190,7 +192,7 @@ impl Entrance {
         })
     }
 
-    /// The connections, to close those of a device that is revoked.
+    /// The connections of each device.
     pub fn live(&self) -> Live {
         self.live.clone()
     }

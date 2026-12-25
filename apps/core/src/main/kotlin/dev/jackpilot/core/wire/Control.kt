@@ -1,5 +1,6 @@
 package dev.jackpilot.core.wire
 
+import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.formatIpAddress
 import dev.jackpilot.core.parseIpAddress
 import java.net.InetAddress
@@ -58,6 +59,14 @@ sealed interface ControlOp {
     /** Start Jack again for a stopped session. A session that already runs is left as it is. */
     data class ResumeSession(val session: String) : ControlOp
 
+    data object ListDevices : ControlOp
+
+    /**
+     * Stop trusting a device, also this one. All its connections close; the sessions go on. Until there
+     * are roles, any paired device may do this.
+     */
+    data class RevokeDevice(val fingerprint: Fingerprint) : ControlOp
+
     companion object {
         internal fun read(fields: Fields, name: String): ControlOp? = with(fields) {
             when (name) {
@@ -67,6 +76,8 @@ sealed interface ControlOp {
                 "rename_session" -> RenameSession(text("session"), text("name"))
                 "stop_session" -> StopSession(text("session"))
                 "resume_session" -> ResumeSession(text("session"))
+                "list_devices" -> ListDevices
+                "revoke_device" -> RevokeDevice(fingerprint())
                 else -> null
             }
         }
@@ -94,6 +105,11 @@ private fun ControlOp.write(json: JsonObjectBuilder) = with(json) {
         is ControlOp.ResumeSession -> {
             put("op", "resume_session")
             put("session", op.session)
+        }
+        ControlOp.ListDevices -> put("op", "list_devices")
+        is ControlOp.RevokeDevice -> {
+            put("op", "revoke_device")
+            put("fingerprint", op.fingerprint.toString())
         }
     }
 }
@@ -193,6 +209,12 @@ sealed interface ControlResult {
 
     data object Stopped : ControlResult
 
+    /** The oldest pairing first. */
+    data class Devices(val devices: List<DeviceInfo>) : ControlResult
+
+    /** If this phone revoked itself, this is the last message, or only the connection closes. */
+    data object Revoked : ControlResult
+
     /** See [ErrorCode]. */
     data class Error(val code: String, val message: String) : ControlResult
 
@@ -205,6 +227,8 @@ sealed interface ControlResult {
                 "resumed" -> Resumed(inner("session", SessionInfo::read))
                 "renamed" -> Renamed(inner("session", SessionInfo::read))
                 "stopped" -> Stopped
+                "devices" -> Devices(innerList("devices", DeviceInfo::read))
+                "revoked" -> Revoked
                 "error" -> Error(text("code"), text("message"))
                 else -> null
             }
@@ -235,6 +259,11 @@ private fun ControlResult.write(json: JsonObjectBuilder) = with(json) {
             put("session", result.session.toJson())
         }
         ControlResult.Stopped -> put("result", "stopped")
+        is ControlResult.Devices -> {
+            put("result", "devices")
+            put("devices", buildJsonArray { result.devices.forEach { add(it.toJson()) } })
+        }
+        ControlResult.Revoked -> put("result", "revoked")
         is ControlResult.Error -> {
             put("result", "error")
             put("code", result.code)
@@ -278,3 +307,47 @@ data class SessionInfo(
         }
     }
 }
+
+/**
+ * A paired device.
+ *
+ * @property fingerprint names the device in [ControlOp.RevokeDevice]. Show its short form.
+ * @property name as the device sent it, so escape it before showing it
+ * @property pairedAt milliseconds since the Unix epoch
+ * @property lastSeen when it last connected, in milliseconds since the Unix epoch. Null if it never has
+ * @property connected it has a connection now
+ * @property thisDevice it is this phone
+ */
+data class DeviceInfo(
+    val fingerprint: Fingerprint,
+    val name: String,
+    val pairedAt: Long,
+    val lastSeen: Long?,
+    val connected: Boolean,
+    val thisDevice: Boolean,
+) : WireMessage {
+    override fun toJson(): JsonObject = buildJsonObject {
+        put("fingerprint", fingerprint.toString())
+        put("name", name)
+        put("paired_at", pairedAt)
+        lastSeen?.let { put("last_seen", it) }
+        put("connected", connected)
+        put("this_device", thisDevice)
+    }
+
+    companion object {
+        internal fun read(fields: Fields) = with(fields) {
+            DeviceInfo(
+                fingerprint = fingerprint(),
+                name = text("name"),
+                pairedAt = number("paired_at"),
+                lastSeen = optionalNumber("last_seen"),
+                connected = flag("connected"),
+                thisDevice = flag("this_device"),
+            )
+        }
+    }
+}
+
+private fun Fields.fingerprint(): Fingerprint =
+    read("fingerprint") { json -> textOrNull(json)?.let(Fingerprint::parse) }

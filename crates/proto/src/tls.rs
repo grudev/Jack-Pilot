@@ -16,7 +16,39 @@ use rustls::{
 
 use crate::{Fingerprint, Identity};
 
-type Allow = Arc<dyn Fn(&Fingerprint) -> bool + Send + Sync>;
+/// What a look-up says about a key. Who only knows yes or no can answer with a `bool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    Paired,
+    NotPaired,
+    /// The look-up itself failed. The key does not get in, but its owner must not take that for a
+    /// removal, and forget the pairing.
+    Unknown,
+}
+
+impl From<bool> for Trust {
+    fn from(paired: bool) -> Self {
+        if paired {
+            Self::Paired
+        } else {
+            Self::NotPaired
+        }
+    }
+}
+
+type Allow = Arc<dyn Fn(&Fingerprint) -> Trust + Send + Sync>;
+
+const CANNOT_TELL: &str = "cannot tell whether this key is paired";
+
+/// Whether a handshake failed because the look-up did not let the key in, for either reason. Whoever
+/// wrote the look-up knows about it already.
+pub fn is_refused_key(e: &Error) -> bool {
+    match e {
+        Error::InvalidCertificate(e) => *e == CertificateError::ApplicationVerificationFailure,
+        Error::General(why) => why == CANNOT_TELL,
+        _ => false,
+    }
+}
 
 /// Accepts a peer when `allow` says so. The handshake signature is always checked too, so a peer
 /// must hold the private key and not just know the certificate.
@@ -33,12 +65,15 @@ impl std::fmt::Debug for Pinned {
 
 impl Pinned {
     fn check(&self, cert: &CertificateDer<'_>) -> Result<(), Error> {
-        if (self.allow)(&Fingerprint::of_cert(cert)?) {
-            return Ok(());
+        match (self.allow)(&Fingerprint::of_cert(cert)?) {
+            Trust::Paired => Ok(()),
+            // The peer gets the alert `access_denied`, and only for this.
+            Trust::NotPaired => Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            )),
+            // `handshake_failure`, as for every error that is not about the certificate.
+            Trust::Unknown => Err(Error::General(CANNOT_TELL.into())),
         }
-        Err(Error::InvalidCertificate(
-            CertificateError::ApplicationVerificationFailure,
-        ))
     }
 
     fn signature(
@@ -139,13 +174,13 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 /// Server side: only clients whose key passes `allow` complete the handshake.
-pub fn server_config(
+pub fn server_config<T: Into<Trust>>(
     id: &Identity,
-    allow: impl Fn(&Fingerprint) -> bool + Send + Sync + 'static,
+    allow: impl Fn(&Fingerprint) -> T + Send + Sync + 'static,
 ) -> Result<Arc<ServerConfig>> {
     let provider = provider();
     let verifier = Arc::new(Pinned {
-        allow: Arc::new(allow),
+        allow: Arc::new(move |key| allow(key).into()),
         provider: provider.clone(),
     });
     let mut cfg = ServerConfig::builder_with_provider(provider)
@@ -162,7 +197,7 @@ pub fn server_config(
 pub fn client_config(id: &Identity, daemon: Fingerprint) -> Result<Arc<ClientConfig>> {
     let provider = provider();
     let verifier = Arc::new(Pinned {
-        allow: Arc::new(move |f| *f == daemon),
+        allow: Arc::new(move |f| (*f == daemon).into()),
         provider: provider.clone(),
     });
     let mut cfg = ClientConfig::builder_with_provider(provider)
@@ -319,11 +354,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_look_up_is_not_told_as_a_removal() {
+        let (daemon, phone) = (identity(), identity());
+        let client = client_config(&phone, daemon.fingerprint).unwrap();
+        let refuse_with = |trust| {
+            let server = server_config(&daemon, move |_| trust).unwrap();
+            let outcome = connect(&server, &client);
+            assert_eq!(outcome.server_got, b"");
+            assert!(is_refused_key(&outcome.server.unwrap_err()));
+            outcome.client_first_read.unwrap_err()
+        };
+        let alert = refuse_with(Trust::NotPaired);
+        assert_eq!(alert, Error::AlertReceived(AlertDescription::AccessDenied));
+        let alert = refuse_with(Trust::Unknown);
+        assert_eq!(
+            alert,
+            Error::AlertReceived(AlertDescription::HandshakeFailure)
+        );
+        assert!(!is_refused_key(&bad_signature()));
+        assert!(!is_refused_key(&no_tls12()));
+    }
+
+    #[test]
     fn client_without_a_certificate_is_refused() {
         let (daemon, phone) = (identity(), identity());
         let pinned = daemon.fingerprint;
         let verifier = Arc::new(Pinned {
-            allow: Arc::new(move |f| *f == pinned),
+            allow: Arc::new(move |f| (*f == pinned).into()),
             provider: provider(),
         });
         let client = ClientConfig::builder_with_provider(provider())
@@ -358,7 +415,7 @@ mod tests {
         // The right keys on both sides, so the version is the only thing left to refuse.
         let pinned = daemon.fingerprint;
         let verifier = Arc::new(Pinned {
-            allow: Arc::new(move |f| *f == pinned),
+            allow: Arc::new(move |f| (*f == pinned).into()),
             provider: provider(),
         });
         let client = ClientConfig::builder_with_provider(provider())
