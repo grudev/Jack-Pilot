@@ -14,4 +14,11 @@
     <string name="key_differs">Doesn’t match</string>
     <string name="action_back">Back</string>
     <string name="action_send">Send</string>
+
+    <string name="channel_connection">Connection</string>
+    <string name="channel_events">Events</string>
+    <string name="notification_connected">Jack connected</string>
+    <string name="notification_connecting">Connecting to Jack</string>
+    <string name="notification_stopped">Jack can’t connect</string>
+    <string name="notification_event">Something happened in Jack</string>
 </resources>

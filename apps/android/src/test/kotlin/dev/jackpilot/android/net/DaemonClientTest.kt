@@ -6,6 +6,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.time.Duration
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
@@ -113,6 +114,14 @@ class DaemonClientTest {
         assertEquals("open", heard.next())
         connection.cancel()
         assertEquals("Lost", heard.next())
+    }
+
+    @Test
+    fun `the ping interval can be chosen`() {
+        val daemon = mac.certificate.keyFingerprint()
+        assertEquals(45_000, DaemonClient(phone).httpClient(daemon).pingIntervalMillis)
+        val rare = DaemonClient(phone, Duration.ofSeconds(120))
+        assertEquals(120_000, rare.httpClient(daemon).pingIntervalMillis)
     }
 
     private fun connect(

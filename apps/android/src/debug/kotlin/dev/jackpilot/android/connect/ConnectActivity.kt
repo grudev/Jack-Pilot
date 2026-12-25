@@ -28,4 +28,10 @@ class ConnectActivity : ComponentActivity() {
             }
         }
     }
+
+    // Also after one of Android's own dialogs, which is where the answers change.
+    override fun onResume() {
+        super.onResume()
+        model.onResume()
+    }
 }

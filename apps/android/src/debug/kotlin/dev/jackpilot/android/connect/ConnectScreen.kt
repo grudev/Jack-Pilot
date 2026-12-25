@@ -1,10 +1,18 @@
 package dev.jackpilot.android.connect
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -13,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
@@ -21,10 +30,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.jackpilot.android.net.PhoneIdentity
+import dev.jackpilot.android.service.ConnectionState
 import dev.jackpilot.android.ui.components.ButtonKind
 import dev.jackpilot.android.ui.components.ConnectionStatus
 import dev.jackpilot.android.ui.components.InputBar
@@ -41,13 +52,14 @@ import dev.jackpilot.android.ui.theme.JackType
 fun ConnectScreen(model: ConnectModel) {
     var code by rememberSaveable { mutableStateOf("") }
     var draft by rememberSaveable { mutableStateOf("") }
-    val connected = model.status == ConnectionStatus.Connected
+    val state = model.state
+    val connected = state == ConnectionState.Connected
     Column(
         Modifier
             .fillMaxSize()
             .background(JackColors.Screen),
     ) {
-        JackTopBar("Connection test", model.status)
+        JackTopBar("Connection test", statusOf(state))
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -56,20 +68,8 @@ fun ConnectScreen(model: ConnectModel) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             model.problem?.let { OfflineBanner(it) }
-            TextField(
-                value = code,
-                onValueChange = { code = it },
-                modifier = Modifier.fillMaxWidth(),
-                textStyle = JackType.Code,
-                label = { Text("Pairing code") },
-                placeholder = { Text("jackpilot://pair?…") },
-                keyboardOptions = KeyboardOptions(
-                    autoCorrectEnabled = false,
-                    keyboardType = KeyboardType.Uri,
-                ),
-                maxLines = 4,
-            )
-            if (model.status == ConnectionStatus.Offline) {
+            if (state == ConnectionState.Off) {
+                CodeField(code) { code = it }
                 JackButton(
                     "Connect",
                     { model.connect(code) },
@@ -77,6 +77,9 @@ fun ConnectScreen(model: ConnectModel) {
                     enabled = code.isNotBlank() && model.identity != null,
                 )
             } else {
+                if (state is ConnectionState.Stopped) {
+                    JackButton("Try again", model::tryAgain, Modifier.fillMaxWidth())
+                }
                 JackButton(
                     "Disconnect",
                     model::disconnect,
@@ -84,11 +87,13 @@ fun ConnectScreen(model: ConnectModel) {
                     kind = ButtonKind.Deny,
                 )
             }
-            for (line in model.log) {
-                Text(line, color = JackColors.Text, style = JackType.Small)
-            }
+            PingIntervals(model)
+            Permissions(model)
+            JackButton("Save the log in Downloads", model::exportLog, Modifier.fillMaxWidth())
+            model.exported?.let { Note(it) }
+            for (line in model.log.lines.asReversed()) Note(line, JackColors.Text)
             model.identity?.let { PhoneKey(it) }
-            Text(model.keyPlace, color = JackColors.SecondaryText, style = JackType.Small)
+            Note(model.keyPlace)
         }
         InputBar(
             value = draft,
@@ -102,6 +107,88 @@ fun ConnectScreen(model: ConnectModel) {
             enabled = connected,
         )
     }
+}
+
+private fun statusOf(state: ConnectionState): ConnectionStatus = when (state) {
+    ConnectionState.Connected -> ConnectionStatus.Connected
+    ConnectionState.Connecting -> ConnectionStatus.Connecting
+    else -> ConnectionStatus.Offline
+}
+
+@Composable
+private fun CodeField(code: String, onChange: (String) -> Unit) {
+    TextField(
+        value = code,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth(),
+        textStyle = JackType.Code,
+        label = { Text("Pairing code") },
+        placeholder = { Text("jackpilot://pair?…") },
+        keyboardOptions = KeyboardOptions(
+            autoCorrectEnabled = false,
+            keyboardType = KeyboardType.Uri,
+        ),
+        maxLines = 4,
+    )
+}
+
+@Composable
+private fun PingIntervals(model: ConnectModel) {
+    Note("Ping the Mac every")
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        for (interval in ConnectModel.PING_INTERVALS) {
+            FilterChip(
+                selected = interval == model.pingInterval,
+                onClick = { model.changePingInterval(interval) },
+                label = { Text("${interval.seconds} s", style = JackType.Small) },
+            )
+        }
+    }
+}
+
+// The Mac can only be reached over its own connection, never through a push service. So Doze would
+// break what the app is for, which is when Google allows asking for this directly.
+@SuppressLint("BatteryLife")
+@Composable
+private fun Permissions(model: ConnectModel) {
+    val context = LocalContext.current
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // The screen resumes after the dialog and reads the answer then.
+    }
+    Note(if (model.mayNotify) "Notifications: allowed" else "Notifications: NOT allowed")
+    if (!model.mayNotify) {
+        JackButton(
+            "Allow notifications",
+            { ask.launch(Manifest.permission.POST_NOTIFICATIONS) },
+            Modifier.fillMaxWidth(),
+        )
+    }
+    Note(
+        if (model.mayRunFreely) {
+            "Battery optimisation: off for this app"
+        } else {
+            "Battery optimisation: ON, Android may cut the connection"
+        },
+    )
+    if (!model.mayRunFreely) {
+        JackButton(
+            "Turn battery optimisation off",
+            {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.fromParts("package", context.packageName, null),
+                    ),
+                )
+            },
+            Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun Note(text: String, color: Color = JackColors.SecondaryText) {
+    Text(text, color = color, style = JackType.Small)
 }
 
 @Composable

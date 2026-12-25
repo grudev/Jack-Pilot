@@ -18,8 +18,16 @@ import okhttp3.TlsVersion
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
-/** Opens WebSockets to a Mac over mutual TLS 1.3, where each side knows the other by its key. */
-class DaemonClient(private val identity: PhoneIdentity) {
+/**
+ * Opens WebSockets to a Mac over mutual TLS 1.3, where each side knows the other by its key.
+ *
+ * The [pingInterval] decides how soon a dead connection is noticed: after two of them at most,
+ * while the phone is awake. Its clock stands still during sleep.
+ */
+class DaemonClient(
+    private val identity: PhoneIdentity,
+    private val pingInterval: Duration = DEFAULT_PING_INTERVAL,
+) {
     /** Called on a background thread. After [onClosed] or [onProblem] nothing more comes. */
     interface Listener {
         fun onOpen()
@@ -84,7 +92,7 @@ class DaemonClient(private val identity: PhoneIdentity) {
             .cookieJar(CookieJar.NO_COOKIES)
             .cache(null)
             // Finds a dead connection that never said goodbye.
-            .pingInterval(Duration.ofSeconds(20))
+            .pingInterval(pingInterval)
             .build()
     }
 
@@ -116,7 +124,8 @@ class DaemonClient(private val identity: PhoneIdentity) {
             listener.onProblem(ConnectionProblem.of(t, wasOpen = open), t)
     }
 
-    private companion object {
-        const val NORMAL_CLOSE = 1000
+    companion object {
+        val DEFAULT_PING_INTERVAL: Duration = Duration.ofSeconds(45)
+        private const val NORMAL_CLOSE = 1000
     }
 }

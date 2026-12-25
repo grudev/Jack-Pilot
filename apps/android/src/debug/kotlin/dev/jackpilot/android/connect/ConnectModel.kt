@@ -1,43 +1,54 @@
 package dev.jackpilot.android.connect
 
+import android.Manifest
+import android.app.Application
+import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
+import android.os.PowerManager
 import android.security.keystore.KeyProperties
 import android.util.Log
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import dev.jackpilot.android.net.ConnectionProblem
 import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
-import dev.jackpilot.android.ui.components.ConnectionStatus
+import dev.jackpilot.android.service.Connection
+import dev.jackpilot.android.service.ConnectionState
+import dev.jackpilot.android.service.SavedConnection
 import dev.jackpilot.core.PairingCode
 import dev.jackpilot.core.PairingCodeException
 import dev.jackpilot.core.PairingCodeProblem
+import java.time.Duration
 import kotlin.concurrent.thread
-import org.json.JSONException
-import org.json.JSONObject
 
-/** Lives through a rotation, and so does the connection. All state changes on the main thread. */
-class ConnectModel : ViewModel() {
+/** What the test screen shows and does. The connection itself belongs to the service. */
+class ConnectModel(private val app: Application) : AndroidViewModel(app) {
     var identity by mutableStateOf<PhoneIdentity?>(null)
         private set
     var keyPlace by mutableStateOf("Preparing the key…")
         private set
-    var status by mutableStateOf(ConnectionStatus.Offline)
+    var mayNotify by mutableStateOf(false)
         private set
-    var problem by mutableStateOf<String?>(null)
+    var mayRunFreely by mutableStateOf(false)
         private set
-    val log = mutableStateListOf<String>()
+    var pingInterval by mutableStateOf(DaemonClient.DEFAULT_PING_INTERVAL)
+        private set
+    var exported by mutableStateOf<String?>(null)
+        private set
+    private var codeProblem by mutableStateOf<String?>(null)
+
+    val state get() = Connection.state
+    val problem get() = codeProblem ?: describe(state)
+    val log = (app as DebugApp).log
 
     private val main = Handler(Looper.getMainLooper())
-    private var attempt: Attempt? = null
 
     init {
+        SavedConnection.load(app)?.let { pingInterval = it.pingInterval }
         thread {
             val result = runCatching {
                 PhoneKeyStore.loadOrCreate().let { it to PhoneKeyStore.securityLevel(it) }
@@ -54,102 +65,81 @@ class ConnectModel : ViewModel() {
         }
     }
 
+    fun onResume() {
+        mayNotify = app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        mayRunFreely = app.getSystemService(PowerManager::class.java)
+            .isIgnoringBatteryOptimizations(app.packageName)
+        // After a reboot, for example, nothing else starts the service again.
+        if (state == ConnectionState.Off) Connection.resume(app)
+    }
+
     fun connect(text: String) {
-        val identity = identity ?: return
-        disconnect()
-        problem = null
+        codeProblem = null
         val code = try {
             PairingCode.parse(text)
         } catch (e: PairingCodeException) {
-            problem = describe(e.problem)
+            codeProblem = describe(e.problem)
             return
         }
         // The parser takes 0, as the Mac's does, but nothing can listen there.
         if (code.port == 0) {
-            problem = describe(PairingCodeProblem.Damaged)
+            codeProblem = describe(PairingCodeProblem.Damaged)
             return
         }
-        note("Mac in the code: ${code.fingerprint.short}")
-        status = ConnectionStatus.Connecting
-        attempt = Attempt(DaemonClient(identity), code).also { it.tryNext() }
+        Connection.open(app, SavedConnection(code, pingInterval))
     }
 
+    fun tryAgain() = Connection.resume(app)
+
+    fun disconnect() = Connection.close(app)
+
     fun send(text: String): Boolean {
-        val sent = attempt?.send(text) == true
-        if (sent) note("→ $text")
+        val sent = Connection.send(text)
+        if (sent) log.sent(text)
         return sent
     }
 
-    fun disconnect() {
-        attempt?.drop()
-        attempt = null
-        status = ConnectionStatus.Offline
+    /** Takes effect at once, with a new connection if there is one. */
+    fun changePingInterval(interval: Duration) {
+        pingInterval = interval
+        val saved = SavedConnection.load(app) ?: return
+        Connection.open(
+            app,
+            SavedConnection(saved.daemon, saved.addresses, saved.port, interval),
+        )
     }
 
-    override fun onCleared() = disconnect()
-
-    private fun note(line: String) {
-        log.add(line)
-    }
-
-    /** Tries the addresses of one code in turn. */
-    private inner class Attempt(private val client: DaemonClient, private val code: PairingCode) :
-        DaemonClient.Listener {
-        private val addresses = code.addresses.iterator()
-        private var connection: DaemonClient.Connection? = null
-        private var startedAt = 0L
-        private var sentAt = 0L
-
-        fun tryNext() {
-            startedAt = SystemClock.elapsedRealtime()
-            connection = client.connect(addresses.next(), code.port, "/", code.fingerprint, this)
-        }
-
-        fun send(text: String): Boolean {
-            sentAt = SystemClock.elapsedRealtime()
-            return connection?.send(text) == true
-        }
-
-        fun drop() {
-            connection?.close()
-        }
-
-        override fun onOpen() = onMain { now ->
-            status = ConnectionStatus.Connected
-            note("Connected in ${now - startedAt} ms")
-        }
-
-        override fun onMessage(text: String) = onMain { now ->
-            note("← ${describeMessage(text)} (${now - sentAt} ms after the last send)")
-        }
-
-        override fun onClosed() = onMain {
-            status = ConnectionStatus.Offline
-            note("Closed by the Mac")
-        }
-
-        override fun onProblem(problem: ConnectionProblem, error: Throwable) = onMain {
-            Log.w(TAG, "$problem", error)
-            if (problem == ConnectionProblem.Unreachable && addresses.hasNext()) {
-                note("No answer, trying the next address")
-                tryNext()
-            } else {
-                status = ConnectionStatus.Offline
-                this@ConnectModel.problem = describe(problem)
-                note("$problem: ${error.message?.lineSequence()?.first()}")
+    fun exportLog() {
+        val content = log.read()
+        thread {
+            val result = runCatching { saveToDownloads(app, content) }
+            main.post {
+                exported = result.fold(
+                    { "Saved in Downloads as $it" },
+                    {
+                        Log.w(TAG, "no export", it)
+                        "The log could not be saved: $it"
+                    },
+                )
             }
         }
-
-        /** Drops what an earlier attempt still reports. The time is taken before the wait. */
-        private fun onMain(action: (Long) -> Unit) {
-            val now = SystemClock.elapsedRealtime()
-            main.post { if (attempt === this) action(now) }
-        }
     }
 
-    private companion object {
-        const val TAG = "ConnectTest"
+    companion object {
+        val PING_INTERVALS: List<Duration> = listOf(25L, 45L, 120L).map(Duration::ofSeconds)
+        private const val TAG = "ConnectTest"
     }
+}
+
+private fun describe(state: ConnectionState): String? = when (state) {
+    is ConnectionState.Waiting -> {
+        val reason = state.problem?.let(::describe) ?: "The Mac closed the connection."
+        "$reason The next try is ${state.delay.seconds} s after the last."
+    }
+    is ConnectionState.Stopped ->
+        "${describe(state.problem)} No new try until the network changes or you ask for one."
+    else -> null
 }
 
 private fun describeLevel(level: Int): String = when (level) {
@@ -176,12 +166,4 @@ private fun describe(problem: ConnectionProblem): String = when (problem) {
     ConnectionProblem.Failed ->
         "The connection broke before it was ready, and the Mac gave no reason."
     ConnectionProblem.Lost -> "The connection was lost."
-}
-
-/** The test server wraps the echoed text in a frame. Anything else is shown as it came. */
-private fun describeMessage(text: String): String = try {
-    val json = JSONObject(text)
-    if (json.optString("type") == "frame") json.getString("msg") else text
-} catch (_: JSONException) {
-    text
 }
