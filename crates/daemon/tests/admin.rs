@@ -81,6 +81,15 @@ const BOTH: Terminal = Terminal {
     output: true,
 };
 
+/// Under load, a terminal of macOS sometimes sends more than one `\r` in front of a `\n`.
+fn plain_line_ends(said: &str) -> String {
+    let mut said = said.to_string();
+    while said.contains("\r\n") {
+        said = said.replace("\r\n", "\n");
+    }
+    said
+}
+
 fn run_with(mut command: Command, terminal: Terminal) -> Ended {
     let (mut master, mut child) = {
         let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -115,7 +124,7 @@ fn run_with(mut command: Command, terminal: Terminal) -> Ended {
     let said = String::from_utf8(reader.join().unwrap()).unwrap();
     Ended {
         good,
-        said: said.replace("\r\n", "\n") + &piped,
+        said: plain_line_ends(&said) + &piped,
     }
 }
 
@@ -703,6 +712,13 @@ fn admin_a_folder_without_a_list_stays_as_it_is() {
         );
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn admin_only_the_line_ends_lose_their_returns() {
+    let said = "one\r\ntwo\r\r\nthree\r\r\r\n\r\nfo\rur\n\rfive\r";
+    let plain = "one\ntwo\nthree\n\nfo\rur\n\rfive\r";
+    assert_eq!(plain_line_ends(said), plain);
 }
 
 #[test]

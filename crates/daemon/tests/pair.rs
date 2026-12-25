@@ -37,6 +37,8 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_jack-pilot");
 const PATIENCE: Duration = Duration::from_secs(60);
 /// So many times in a row a port is in use only if the program itself is the reason.
 const STARTS: usize = 10;
+/// So many codes in a row have another size than the one before only if something is broken.
+const SIZES: usize = 50;
 const WAITING: &str = "Waiting for the phone ...\n";
 const QUESTION: &str = "Allow this phone? [y/N] ";
 
@@ -47,6 +49,14 @@ static STARTING: Mutex<()> = Mutex::new(());
 fn start(command: &mut Command) -> Child {
     let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
     command.spawn().unwrap()
+}
+
+/// What it writes to stdout, until it ends.
+fn output(command: &mut Command) -> String {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = start(command).wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn wait(child: &mut Child) -> ExitStatus {
@@ -76,8 +86,17 @@ fn collect(mut from: impl Read + Send + 'static) -> Said {
     said
 }
 
+/// Under load, a terminal of macOS sometimes sends more than one `\r` in front of a `\n`.
+fn plain_line_ends(said: &str) -> String {
+    let mut said = said.to_string();
+    while said.contains("\r\n") {
+        said = said.replace("\r\n", "\n");
+    }
+    said
+}
+
 fn text(said: &Said) -> String {
-    String::from_utf8_lossy(&said.lock().unwrap()).replace("\r\n", "\n")
+    plain_line_ends(&String::from_utf8_lossy(&said.lock().unwrap()))
 }
 
 fn until(said: &Said, what: &str) {
@@ -213,11 +232,9 @@ impl Daemon {
 
     /// Whether it has the port for pairing itself, also if it does not answer there.
     fn pairs(&self) -> bool {
-        let out = Command::new("/usr/sbin/lsof")
-            .args(["-nP", "-a", "-p", &self.child.id().to_string()])
-            .args(["-iTCP", "-sTCP:LISTEN"])
-            .output();
-        let out = String::from_utf8(out.unwrap().stdout).unwrap();
+        let mut lsof = Command::new("/usr/sbin/lsof");
+        lsof.args(["-nP", "-a", "-p", &self.child.id().to_string()]);
+        let out = output(lsof.args(["-iTCP", "-sTCP:LISTEN"]));
         let has = |port| out.contains(&format!(":{port} (LISTEN)"));
         // Otherwise the list does not show what it should.
         assert!(has(self.port), "{out}");
@@ -521,10 +538,7 @@ async fn pair_the_secret_is_only_in_the_code() {
     let mut window = setup.pair(&mut daemon);
     let (code, uri) = (window.code(), window.uri());
     let secret = secret_in(&uri);
-    let out = Command::new("/bin/ps")
-        .args(["-axww", "-o", "args="])
-        .output();
-    let processes = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
+    let processes = output(Command::new("/bin/ps").args(["-axww", "-o", "args="]));
     assert!(processes.contains(setup.path().to_str().unwrap()));
 
     let key = Identity::generate().unwrap();
@@ -569,40 +583,62 @@ async fn pair_the_secret_is_only_in_the_code() {
     assert_eq!(found, 0, "the secret is somewhere else too");
 }
 
-#[test]
-fn pair_a_small_terminal_shows_only_the_text() {
-    let setup = Setup::new();
-    let mut daemon = setup.start();
-    let picture = |uri: &str| {
-        let code = QrCode::with_error_correction_level(uri, EcLevel::L).unwrap();
-        code.render::<Dense1x2>().build()
-    };
-    let window = setup.pair(&mut daemon);
+/// The picture of the code that this window shows, and the columns and lines that it needs.
+fn picture(window: &Window) -> (String, (u16, u16)) {
+    let code = QrCode::with_error_correction_level(window.uri(), EcLevel::L).unwrap();
+    let picture = code.render::<Dense1x2>().build();
+    let columns = picture.lines().next().unwrap().chars().count() as u16;
+    let lines = picture.lines().count() as u16 + 2;
+    (picture, (columns, lines))
+}
+
+/// Whether a window of this size shows the picture. It must be the right one, and only there if it fits.
+fn shows_picture(window: &Window, columns: u16, lines: u16) -> bool {
     window.code();
-    let expected = picture(&window.uri());
+    let (expected, needed) = picture(window);
+    let fits = columns >= needed.0 && lines >= needed.1;
     let said = text(&window.said);
     let shown = said.lines().filter_map(|line| {
         let line = line.strip_prefix("\x1b[38;5;16;48;5;231m")?;
         line.strip_suffix("\x1b[0m")
     });
-    assert!(shown.collect::<Vec<_>>().join("\n") == expected);
-    let columns = expected.lines().next().unwrap().chars().count() as u16;
-    let lines = expected.lines().count() as u16 + 2;
+    // Not with the picture in the message, which would then show the secret.
+    let shown = shown.collect::<Vec<_>>().join("\n");
+    assert!(shown == if fits { &expected[..] } else { "" });
+    assert_eq!(said.contains("\x1b[38"), fits);
+    assert_eq!(said.contains("too small"), !fits);
+    assert!(said.contains("jackpilot://pair?"));
+    fits
+}
+
+#[test]
+fn pair_a_small_terminal_shows_only_the_text() {
+    let setup = Setup::new();
+    let mut daemon = setup.start();
+    let window = setup.pair(&mut daemon);
+    assert!(shows_picture(&window, 120, 60));
+    let mut size = picture(&window).1;
     drop(window);
 
-    // The code is another one each time, but not its size.
-    for (columns, lines, fits) in [
-        (columns, lines, true),
-        (columns - 1, lines, false),
-        (columns, lines - 1, false),
-    ] {
-        let window = setup.pair_in(&mut daemon, columns, lines);
-        window.code();
-        let said = text(&window.said);
-        assert_eq!(said.contains("\x1b[38"), fits);
-        assert_eq!(said.contains("too small"), !fits);
-        assert!(said.contains("jackpilot://pair?"));
+    for (fewer_columns, fewer_lines) in [(0, 0), (1, 0), (0, 1)] {
+        // The code is another one each time, and some secrets pack tighter than others. Each window is
+        // checked against its own code, until one was made for exactly the size that its code has.
+        let met = (0..SIZES).any(|_| {
+            let (columns, lines) = (size.0 - fewer_columns, size.1 - fewer_lines);
+            let window = setup.pair_in(&mut daemon, columns, lines);
+            shows_picture(&window, columns, lines);
+            let made_for = std::mem::replace(&mut size, picture(&window).1);
+            made_for == size
+        });
+        assert!(met, "the size of the code is another one each time");
     }
+}
+
+#[test]
+fn pair_only_the_line_ends_lose_their_returns() {
+    let said = "one\r\ntwo\r\r\nthree\r\r\r\n\r\nfo\rur\n\rfive\r";
+    let plain = "one\ntwo\nthree\n\nfo\rur\n\rfive\r";
+    assert_eq!(plain_line_ends(said), plain);
 }
 
 #[test]
