@@ -5,11 +5,12 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jack_pilot::audit::{self, Action, Who};
-use jack_pilot::session::{Manager, NewSession, Session, Settings, Times};
+use jack_pilot::session::{Manager, NewSession, Prompt, Session, Settings, Times};
 use jack_pilot::state::State;
 use serde_json::{json, Value};
 
@@ -70,12 +71,12 @@ impl Daemon {
 
     fn open(root: &Path) -> Self {
         let state = State::open(&root.join("state")).unwrap();
-        let manager = Manager::new(Settings {
+        let settings = Settings {
             jack: root.join("jack"),
             guard: env!("CARGO_BIN_EXE_jack-pilot").into(),
-            state_dir: state.dir().into(),
             times: Times::default(),
-        });
+        };
+        let manager = Manager::open(settings, &state).unwrap();
         let shop = root.join("shop-api");
         Self {
             state,
@@ -97,14 +98,20 @@ impl Daemon {
         started.unwrap_or_else(|e| panic!("{e}: {}", e.detail()))
     }
 
-    fn prompt(&self, session: &Session) {
-        let (id, text) = (session.id().to_string(), "Run the tests again");
-        let action = Action::Prompt {
-            session: named(&id),
-            text,
+    async fn prompt(&self, session: &Arc<Session>) {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let text = "Run the tests again";
+        let prompt = Prompt {
+            id: format!("p-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            text: text.into(),
+            author: None,
         };
-        let recorded = self.state.audit().record(Who::ThisMachine, action).unwrap();
-        session.prompt(recorded, text).unwrap();
+        let (id, audit) = (session.id().to_string(), self.state.audit());
+        let record = move || {
+            let session = named(&id);
+            audit.record(Who::ThisMachine, Action::Prompt { session, text })
+        };
+        session.prompt(prompt, record).await.unwrap();
     }
 }
 
@@ -174,7 +181,7 @@ async fn awake_only_during_a_turn() {
     let session = daemon.start().await;
     for _ in 0..2 {
         assert_eq!(assertions(me), 0);
-        daemon.prompt(&session);
+        daemon.prompt(&session).await;
         wait_for(me, 1);
         assert!(in_turn(&session), "the assertion came too late");
         turn_is_over(&session).await;
@@ -206,8 +213,8 @@ async fn awake_ends_with_the_process() {
     if std::env::var_os(DAEMON_DIR).is_some() {
         let daemon = Daemon::here(test, &json!([])).unwrap();
         let session = daemon.start().await;
-        daemon.prompt(&session);
-        println!("{JACK}{}", session.pid());
+        daemon.prompt(&session).await;
+        println!("{JACK}{}", session.pid().unwrap());
         return std::future::pending().await;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -236,10 +243,10 @@ async fn awake_until_the_last_turn_ends() {
     };
     let me = std::process::id();
     let (short, long) = (daemon.start().await, daemon.start().await);
-    daemon.prompt(&short);
+    daemon.prompt(&short).await;
     // The second prompt waits for the first turn. Between the two the Mac stays awake too.
-    daemon.prompt(&long);
-    daemon.prompt(&long);
+    daemon.prompt(&long).await;
+    daemon.prompt(&long).await;
     wait_for(me, 1);
 
     let mut alone = 0;

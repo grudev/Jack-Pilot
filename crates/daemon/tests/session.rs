@@ -5,10 +5,11 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jack_pilot::audit::{self, Action, Who};
-use jack_pilot::session::{Line, Manager, NewSession, Session, Settings, Times};
+use jack_pilot::session::{Manager, NewSession, Prompt, Session, Settings, Times};
 use jack_pilot::state::{State, NO_BACKUP_MARK};
 use serde_json::{json, Value};
 
@@ -100,25 +101,35 @@ async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
     done.expect("this took too long")
 }
 
+/// All frames so far, as a client gets them.
+fn frames(session: &Session) -> Vec<String> {
+    let (_, mut follower) = session.follow(0).unwrap();
+    let pages = std::iter::from_fn(|| Some(follower.read().unwrap()).filter(|p| !p.is_empty()));
+    pages.flatten().collect()
+}
+
+/// Jack's own messages.
 fn messages(session: &Session) -> Vec<Value> {
-    let text = |line: &Line| match line {
-        Line::Message(text) => Some(serde_json::from_str(text).unwrap()),
-        Line::Dropped { .. } => None,
-    };
-    session.log(0).lines.iter().filter_map(text).collect()
+    let msg = |frame: &String| serde_json::from_str::<Value>(frame).unwrap()["msg"].take();
+    let all = frames(session);
+    let own = |msg: &Value| !msg["type"].as_str().unwrap().starts_with("pilot_");
+    all.iter().map(msg).filter(own).collect()
 }
 
 /// Waits until `count` messages of this type have come.
 async fn wait_for(session: &Session, kind: &str, count: usize) {
-    let mut logged = session.logged();
-    let enough = |_: &u64| {
-        messages(session)
-            .iter()
-            .filter(|m| m["type"] == kind)
-            .count()
-            >= count
-    };
-    within(logged.wait_for(enough)).await.unwrap();
+    let (_, mut follower) = session.follow(0).unwrap();
+    let mut found = 0;
+    within(async {
+        while found < count {
+            assert!(follower.wait().await);
+            for frame in follower.read().unwrap() {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                found += usize::from(frame["msg"]["type"] == kind);
+            }
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -148,12 +159,12 @@ async fn real_jack_session() {
     };
     let state = State::open(dir.as_ref()).unwrap();
     let folder = probe_folder();
-    let manager = Manager::new(Settings {
+    let settings = Settings {
         jack: real_jack(),
         guard: env!("CARGO_BIN_EXE_jack-pilot").into(),
-        state_dir: state.dir().into(),
         times: Times::default(),
-    });
+    };
+    let manager = Manager::open(settings, &state).unwrap();
     let new = NewSession::new("login-fix", &folder);
     let id = new.id().to_string();
     let record = |action| state.audit().record(Who::ThisMachine, action).unwrap();
@@ -161,22 +172,30 @@ async fn real_jack_session() {
         id: &id,
         name: "login-fix",
     };
-    let prompt = |session: &Session, text| {
-        let recorded = record(Action::Prompt {
-            session: named,
-            text,
-        });
-        session.prompt(recorded, text).unwrap();
+    let prompt = async |session: &Arc<Session>, text: &'static str| {
+        let prompt = Prompt {
+            // The two texts differ.
+            id: text.replace(' ', "-"),
+            text: text.into(),
+            author: None,
+        };
+        let (audit, id) = (state.audit(), id.clone());
+        let record = move || {
+            let name = "login-fix";
+            let session = audit::Session { id: &id, name };
+            audit.record(Who::ThisMachine, Action::Prompt { session, text })
+        };
+        session.prompt(prompt, record).await.unwrap();
     };
 
     let recorded = record(Action::Started { session: named });
     let projects = [folder.clone()];
     let session = within(manager.start(recorded, new, &projects)).await;
     let session = session.unwrap_or_else(|e| panic!("{}", e.detail()));
-    prompt(&session, "Say one word.");
+    prompt(&session, "Say one word.").await;
     wait_for(&session, "system", 1).await;
     // During the first turn.
-    prompt(&session, "Say one more word.");
+    prompt(&session, "Say one more word.").await;
     wait_for(&session, "result", 1).await;
     assert!(*session.in_turn().borrow());
     let mut in_turn = session.in_turn();
@@ -193,9 +212,8 @@ async fn real_jack_session() {
     let ids: Vec<_> = inits.map(|m| m["session_id"].clone()).collect();
     assert_eq!(ids, vec![json!(id); 2]);
     // What the daemon relies on when a line is too long to read.
-    let lines = session.log(0).lines;
-    let begins = |l: &&Line| matches!(l, Line::Message(t) if t.starts_with(r#"{"type":"result""#));
-    assert_eq!(lines.iter().filter(begins).count(), 2);
+    let begins = |frame: &&String| frame.contains(r#","msg":{"type":"result""#);
+    assert_eq!(frames(&session).iter().filter(begins).count(), 2);
 
     let begin = Instant::now();
     let recorded = record(Action::Stopped { session: named });
