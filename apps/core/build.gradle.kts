@@ -19,7 +19,7 @@ kotlin {
 dependencies {
     // Only its JSON tree. The generated decoders are more lenient than the daemon: they read "42" as
     // a number. In `api`, because messages from Jack stay a JsonElement.
-    api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    api(libs.kotlinx.serialization.json)
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.test.junit)
 }

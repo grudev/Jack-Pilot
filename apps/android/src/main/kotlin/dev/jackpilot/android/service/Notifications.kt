@@ -12,6 +12,7 @@ import android.content.Intent
 import androidx.annotation.StringRes
 import dev.jackpilot.android.MainActivity
 import dev.jackpilot.android.R
+import dev.jackpilot.core.session.LinkState
 
 /** The texts name no session, computer or address, because they can show on the lock screen. */
 internal class Notifications(private val context: Context) {
@@ -26,14 +27,14 @@ internal class Notifications(private val context: Context) {
         )
     }
 
-    fun connection(state: ConnectionState): Notification =
+    fun connection(state: LinkState): Notification =
         builder(CONNECTION, connectionText(state))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
 
-    fun showConnection(state: ConnectionState) =
+    fun showConnection(state: LinkState) =
         manager.notify(CONNECTION_ID, connection(state))
 
     /** False if the user has turned these notifications off. */
@@ -70,9 +71,9 @@ internal class Notifications(private val context: Context) {
         private const val EVENTS = "events"
 
         @StringRes
-        fun connectionText(state: ConnectionState): Int = when (state) {
-            ConnectionState.Connected -> R.string.notification_connected
-            is ConnectionState.Stopped -> R.string.notification_stopped
+        fun connectionText(state: LinkState): Int = when (state) {
+            LinkState.Live -> R.string.notification_connected
+            LinkState.NotPaired, LinkState.WrongVersion -> R.string.notification_stopped
             else -> R.string.notification_connecting
         }
     }

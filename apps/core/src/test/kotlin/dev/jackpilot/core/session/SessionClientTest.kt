@@ -233,6 +233,44 @@ class SessionClientTest {
     }
 
     @Test
+    fun session_an_unclear_answer_can_be_given_again() {
+        val setup = Setup()
+        setup.start()
+        val request = setup.daemon.asks("r1")
+        setup.network.settle()
+        setup.network.isAutomatic = false
+        assertTrue(setup.session.answer(request, Decision.Allow))
+        setup.network.breakAll()
+        setup.network.isAutomatic = true
+        setup.network.settle()
+        repeat(2) { setup.timePasses() }
+        assertEquals(listOf("r1"), setup.screen.openIds)
+
+        assertTrue(setup.session.answer(request, Decision.Deny), "the lost answer is in the way")
+        setup.network.settle()
+        assertEquals<List<Pair<String?, ReplyResult>>>(
+            listOf("r1" to ReplyResult.Unclear, "r1" to ReplyResult.Accepted),
+            setup.screen.replies,
+        )
+        assertEquals(emptyList(), setup.screen.openIds)
+    }
+
+    @Test
+    fun session_a_ready_for_another_session_is_refused() {
+        val setup = Setup()
+        setup.daemon.write("hello")
+        setup.start()
+        setup.network.sessions["s1"] = FakeSession("s2").apply { repeat(3) { write("not ours $it") } }
+        setup.network.breakAll()
+        setup.network.settle()
+        repeat(2) { setup.timePasses() }
+        val state = setup.screen.states.last() as LinkState.Reconnecting
+        assertEquals(LinkProblem.BadMessage, state.problem)
+        assertEquals(1, setup.screen.history.size)
+        assertEquals(1, setup.session.lastSeq)
+    }
+
+    @Test
     fun session_a_late_answer_is_already_answered() {
         val setup = Setup()
         setup.start()

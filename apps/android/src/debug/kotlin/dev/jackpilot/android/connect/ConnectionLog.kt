@@ -3,74 +3,50 @@ package dev.jackpilot.android.connect
 import android.os.SystemClock
 import androidx.compose.runtime.mutableStateListOf
 import dev.jackpilot.android.service.Connection
-import dev.jackpilot.android.service.ConnectionState
 import dev.jackpilot.android.service.ServiceEvent
+import dev.jackpilot.android.service.isTrying
+import dev.jackpilot.core.session.LinkState
 import java.io.File
 import java.time.Instant
 import java.time.temporal.ChronoUnit
-import org.json.JSONException
-import org.json.JSONObject
 
 /**
  * Writes connects, drops, pushes and notifications to [file], with times in UTC. No addresses, no
  * fingerprints and no message texts, so the file can be passed on. Main thread only.
  */
 class ConnectionLog(private val file: File) : Connection.Observer {
-    /** The latest lines, for the screen. Here there are also message texts. */
+    /** The latest lines, for the screen. */
     val lines = mutableStateListOf<String>()
 
-    private var state: ConnectionState = ConnectionState.Off
+    private var state: LinkState = Connection.Off
     private var connectingSince = 0L
-    private var sentAt = 0L
 
-    override fun onState(state: ConnectionState) {
-        // The addresses of one round follow each other without a wait. They count as one try.
+    override fun onState(state: LinkState) {
+        // The service says that it connects, and then the core does.
         if (state == this.state) return
         val now = SystemClock.elapsedRealtime()
-        val was = if (this.state == ConnectionState.Connected) "dropped" else "not_connected"
-        when (state) {
-            ConnectionState.Off -> Unit
-            ConnectionState.Connecting -> {
+        val was = if (this.state == LinkState.Live) "dropped" else "not_connected"
+        when {
+            state == Connection.Off -> Unit
+            state.isTrying -> {
                 connectingSince = now
                 write("connecting")
             }
-            ConnectionState.Connected -> write("connected after_ms=${now - connectingSince}")
-            is ConnectionState.Waiting ->
-                write("$was reason=${state.problem ?: "Closed"} retry_s=${state.delay.seconds}")
-            is ConnectionState.Stopped -> write("$was reason=${state.problem} retry=never")
+            state == LinkState.Live -> write("connected after_ms=${now - connectingSince}")
+            state is LinkState.Reconnecting ->
+                write("$was reason=${state.problem} retry_s=${state.retryIn?.seconds}")
+            state is LinkState.Offline -> write("$was reason=${state.reason} retry=new_network")
+            else -> write("$was reason=$state retry=never")
         }
         this.state = state
     }
 
     override fun onEvent(event: ServiceEvent) {
-        if (event == ServiceEvent.Ended) state = ConnectionState.Off
+        if (event == ServiceEvent.Ended) state = Connection.Off
         write("service $event")
     }
 
-    override fun onMessage(text: String) {
-        val now = SystemClock.elapsedRealtime()
-        val json = try {
-            JSONObject(text)
-        } catch (_: JSONException) {
-            null
-        }
-        when (json?.optString("type")) {
-            "spike_event" -> {
-                write("spike_event")
-                Connection.showEvent()
-            }
-            // The test server wraps the echoed text in a frame.
-            "frame" -> show("← ${json.optString("msg")} (${now - sentAt} ms after the last send)")
-            else -> show("← $text")
-        }
-    }
-
     fun push(event: String) = write("push $event")
-
-    fun sent(text: String) {
-        sentAt = SystemClock.elapsedRealtime()
-        show("→ $text")
-    }
 
     fun read(): ByteArray = if (file.exists()) file.readBytes() else ByteArray(0)
 

@@ -199,6 +199,8 @@ internal class Link(private val mac: Mac, private val path: String, private val 
                     mac.key -> mac.refused(LinkState.NotPaired)
                     else -> wrongKey(this)
                 }
+                // The Mac would send the same again, so it counts like any other nonsense.
+                TransportProblem.TooLarge -> if (taken === this) complain() else ended(this)
                 TransportProblem.Unreachable, TransportProblem.Broken -> ended(this)
             }
         }

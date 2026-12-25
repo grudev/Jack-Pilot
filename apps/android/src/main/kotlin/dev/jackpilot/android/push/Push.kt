@@ -2,7 +2,7 @@ package dev.jackpilot.android.push
 
 import android.app.Activity
 import android.content.Context
-import dev.jackpilot.android.service.ConnectionState
+import dev.jackpilot.core.session.LinkState
 import org.unifiedpush.android.connector.FailedReason
 import org.unifiedpush.android.connector.UnifiedPush
 import org.unifiedpush.android.connector.data.PushEndpoint
@@ -52,7 +52,8 @@ internal fun textOf(message: PushMessage): String? =
     if (message.decrypted) message.content.decodeToString() else null
 
 /** Leaves a living connection alone, and a refusal too: a push doesn't change the Mac's mind. */
-internal fun isWorthConnecting(state: ConnectionState): Boolean = when (state) {
-    ConnectionState.Off, is ConnectionState.Waiting -> true
-    ConnectionState.Connecting, ConnectionState.Connected, is ConnectionState.Stopped -> false
+internal fun isWorthConnecting(state: LinkState): Boolean = when (state) {
+    is LinkState.Offline -> true
+    is LinkState.Reconnecting -> state.retryIn != null
+    LinkState.Connecting, LinkState.Live, LinkState.NotPaired, LinkState.WrongVersion -> false
 }

@@ -23,6 +23,8 @@ android {
     }
 
     buildFeatures {
+        // To tell a debug build, which may use the loopback address.
+        buildConfig = true
         compose = true
     }
 }

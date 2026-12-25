@@ -36,6 +36,9 @@ class ManualScheduler : Scheduler {
     /** How long until the next timer, or null. */
     val nextIn: Duration? get() = waits.minOfOrNull { it.at }?.minus(now)
 
+    /** What the next timer runs. A real one can already be on its way when it is cancelled. */
+    val nextTask: () -> Unit get() = waits.minBy { it.at }.task
+
     override fun post(task: () -> Unit) {
         posted += task
     }
@@ -72,6 +75,9 @@ class Socket(
 
     /** Whether the phone has ended it, or heard that it ended. */
     var isOver = false
+
+    /** Whether the phone has ended it with a goodbye. */
+    var isClosed = false
     var isServed = false
 
     override fun send(text: String): Boolean {
@@ -81,7 +87,10 @@ class Socket(
         return true
     }
 
-    override fun close() = cancel()
+    override fun close() {
+        isClosed = true
+        cancel()
+    }
 
     override fun cancel() {
         isOver = true

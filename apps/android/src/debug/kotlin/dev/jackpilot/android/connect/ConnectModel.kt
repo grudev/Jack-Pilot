@@ -12,16 +12,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
-import dev.jackpilot.android.net.ConnectionProblem
 import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
 import dev.jackpilot.android.service.Connection
-import dev.jackpilot.android.service.ConnectionState
 import dev.jackpilot.android.service.SavedConnection
 import dev.jackpilot.core.PairingCode
 import dev.jackpilot.core.PairingCodeException
 import dev.jackpilot.core.PairingCodeProblem
+import dev.jackpilot.core.session.LinkProblem
+import dev.jackpilot.core.session.LinkState
+import dev.jackpilot.core.session.OfflineReason
 import java.time.Duration
 import kotlin.concurrent.thread
 
@@ -49,7 +50,7 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
     private val main = Handler(Looper.getMainLooper())
 
     init {
-        SavedConnection.load(app)?.let { pingInterval = it.pingInterval }
+        saved()?.let { pingInterval = it.pingInterval }
         thread {
             val result = runCatching {
                 PhoneKeyStore.loadOrCreate().let { it to PhoneKeyStore.securityLevel(it) }
@@ -72,7 +73,7 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
         mayRunFreely = app.getSystemService(PowerManager::class.java)
             .isIgnoringBatteryOptimizations(app.packageName)
         // After a reboot, for example, nothing else starts the service again.
-        if (state == ConnectionState.Off) Connection.resume(app)
+        if (state == Connection.Off) Connection.resume(app)
     }
 
     fun connect(text: String) {
@@ -83,33 +84,26 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
             codeProblem = describe(e.problem)
             return
         }
-        // The parser takes 0, as the Mac's does, but nothing can listen there.
-        if (code.port == 0) {
-            codeProblem = describe(PairingCodeProblem.Damaged)
+        val connection = SavedConnection.of(code)
+        if (connection == null) {
+            codeProblem = "The code has no private address in it, or no port."
             return
         }
-        Connection.open(app, SavedConnection(code, pingInterval))
+        Connection.open(app, connection.copy(pingInterval = pingInterval))
     }
 
     fun tryAgain() = Connection.resume(app)
 
     fun disconnect() = Connection.close(app)
 
-    fun send(text: String): Boolean {
-        val sent = Connection.send(text)
-        if (sent) log.sent(text)
-        return sent
-    }
-
     /** Takes effect at once, with a new connection if there is one. */
     fun changePingInterval(interval: Duration) {
         pingInterval = interval
-        val saved = SavedConnection.load(app) ?: return
-        Connection.open(
-            app,
-            SavedConnection(saved.daemon, saved.addresses, saved.port, interval),
-        )
+        val saved = saved() ?: return
+        Connection.open(app, saved.copy(pingInterval = interval))
     }
+
+    private fun saved() = SavedConnection.load(SavedConnection.preferences(app))
 
     fun exportLog() {
         val content = log.read()
@@ -133,14 +127,17 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
     }
 }
 
-private fun describe(state: ConnectionState): String? = when (state) {
-    is ConnectionState.Waiting -> {
-        val reason = state.problem?.let(::describe) ?: "The Mac closed the connection."
-        "$reason The next try is ${state.delay.seconds} s after the last."
-    }
-    is ConnectionState.Stopped ->
-        "${describe(state.problem)} No new try until the network changes or you ask for one."
-    else -> null
+private fun describe(state: LinkState): String? = when (state) {
+    is LinkState.Reconnecting -> listOfNotNull(
+        state.problem?.let(::describe),
+        state.retryIn?.let { "The next try is ${it.seconds} s after the last." },
+    ).joinToString(" ").ifEmpty { null }
+    is LinkState.Offline ->
+        if (state.reason == OfflineReason.NoNetwork) "The phone has no network." else null
+    LinkState.NotPaired -> "Removed: the Mac doesn’t allow this phone. The connection is forgotten."
+    LinkState.WrongVersion ->
+        "The Mac uses another protocol version. Update Jack Pilot on both sides."
+    LinkState.Connecting, LinkState.Live -> null
 }
 
 private fun describeLevel(level: Int): String = when (level) {
@@ -159,12 +156,10 @@ private fun describe(problem: PairingCodeProblem): String = when (problem) {
     PairingCodeProblem.Damaged -> "The code is damaged or incomplete. Copy it again."
 }
 
-private fun describe(problem: ConnectionProblem): String = when (problem) {
-    ConnectionProblem.WrongDaemon ->
+private fun describe(problem: LinkProblem): String = when (problem) {
+    LinkProblem.Unreachable -> "Can’t reach the Mac. Is it on, and on the same network?"
+    LinkProblem.WrongKey ->
         "Wrong Mac: its fingerprint doesn’t match the code. Nothing was sent."
-    ConnectionProblem.Refused -> "Refused: the Mac doesn’t allow this phone."
-    ConnectionProblem.Unreachable -> "Can’t reach the Mac. Is it on, and on the same network?"
-    ConnectionProblem.Failed ->
-        "The connection broke before it was ready, and the Mac gave no reason."
-    ConnectionProblem.Lost -> "The connection was lost."
+    LinkProblem.Lost -> "The connection was lost."
+    LinkProblem.BadMessage -> "The Mac sent something that can’t be right."
 }

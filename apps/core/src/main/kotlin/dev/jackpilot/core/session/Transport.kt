@@ -55,6 +55,9 @@ sealed interface TransportProblem {
      */
     data class KeyRefused(val daemon: Fingerprint) : TransportProblem
 
+    /** The other side sent a message over the limit. It was not read, and the connection ended. */
+    data object TooLarge : TransportProblem
+
     /** It was open, and then it broke. */
     data object Broken : TransportProblem
 }

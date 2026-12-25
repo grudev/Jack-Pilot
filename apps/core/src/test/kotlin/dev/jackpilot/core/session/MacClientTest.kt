@@ -1,6 +1,7 @@
 package dev.jackpilot.core.session
 
 import dev.jackpilot.core.PROTO
+import dev.jackpilot.core.PairingCode
 import dev.jackpilot.core.wire.ControlLink
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlReply
@@ -108,9 +109,9 @@ class MacClientTest {
 
     @Test
     fun session_addresses_that_are_not_private_are_ignored() {
-        val good = listOf("10.0.0.1", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.3.4", "fd00::1", "fc00::1")
+        val good = listOf("10.0.0.1", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.3.4", "100.64.0.1", "100.127.255.254", "fd00::1", "fc00::1")
         val bad = listOf(
-            "192.0.2.10", "8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "0.0.0.0",
+            "192.0.2.10", "8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.63.255.255", "100.128.0.1", "0.0.0.0",
             "255.255.255.255", "224.0.0.1", "2001:db8::1", "fe80::1", "::", "::ffff:10.0.0.1", "ff02::1",
         )
         val loopback = listOf("127.0.0.1", "::1").map(::address)
@@ -124,6 +125,38 @@ class MacClientTest {
         assertEquals(known, known.learn(bad.map(::address)))
         assertEquals(known, known.learn(emptyList()))
         assertEquals(listOf("10.0.0.1", "192.168.7.10").map(::address), known.all)
+    }
+
+    @Test
+    fun session_addresses_from_a_pairing_code_follow_the_same_rule() {
+        fun code(addresses: String) = PairingCode.parse(
+            "jackpilot://pair?v=1&f=${key("the Mac")}&s=AgICAgICAgICAgICAgICAg&a=$addresses&p=1&q=2&n=TWFj",
+        )
+        val mixed = code("192.0.2.10,127.0.0.1,192.168.7.10,::1,192.168.7.10")
+        assertEquals(AddressBook(listOf(address("192.168.7.10"))), AddressBook.of(mixed))
+        val withLoopback = listOf("127.0.0.1", "192.168.7.10", "::1").map(::address)
+        assertEquals(AddressBook(withLoopback), AddressBook.of(mixed, allowLoopback = true))
+        assertNull(AddressBook.of(code("192.0.2.10,127.0.0.1")))
+    }
+
+    @Test
+    fun session_a_stored_address_book_comes_back_or_is_nothing() {
+        val lan = address("192.168.7.10")
+        val books = listOf(
+            AddressBook(listOf(lan)),
+            AddressBook(listOf(lan, address("fd00::1")), listOf(address("10.77.0.1"), lan)),
+        )
+        for (book in books) assertEquals(book, AddressBook.decode(book.encode()))
+        // As the first version of the app stored it.
+        val old = AddressBook(listOf(lan, address("fd00::1")))
+        assertEquals(old, AddressBook.decode("192.168.7.10,fd00:0:0:0:0:0:0:1"))
+
+        val unreadable = listOf("", ";", "mac.local", "192.168.7.10,", "192.168.7.10;x", "192.168.7.10;;")
+        for (text in unreadable) assertNull(AddressBook.decode(text), text)
+        // The rule for private addresses holds here too.
+        assertNull(AddressBook.decode("192.0.2.10,127.0.0.1;8.8.8.8"))
+        assertEquals(AddressBook(listOf(lan)), AddressBook.decode("192.0.2.10,192.168.7.10;8.8.8.8"))
+        assertNotNull(AddressBook.decode("127.0.0.1", allowLoopback = true))
     }
 
     @Test
@@ -148,6 +181,69 @@ class MacClientTest {
         setup.network.breakAll()
         setup.network.settle()
         assertEquals(1, setup.scheduler.nextIn?.seconds)
+    }
+
+    @Test
+    fun session_a_goodbye_from_the_mac_is_also_a_drop() {
+        val setup = Setup()
+        setup.start()
+        val socket = setup.controlSockets().single()
+        socket.isOver = true
+        socket.listener.onClosed()
+        setup.network.settle()
+        val lost = LinkState.Reconnecting(LinkProblem.Lost, Duration.ofSeconds(1))
+        assertEquals(lost, setup.app.states.last())
+        setup.timePasses()
+        assertEquals(LinkState.Live, setup.app.states.last())
+        assertEquals(2, setup.controlSockets().size)
+    }
+
+    @Test
+    fun session_a_round_ends_when_no_address_is_left() {
+        val setup = Setup(automatic = false)
+        setup.client(setup.lan, setup.vpn).start()
+        val (lan, vpn) = setup.network.sockets
+        lan.breaks(TransportProblem.Unreachable)
+        setup.network.settle()
+        assertEquals(LinkState.Connecting, setup.app.states.last())
+        vpn.breaks(TransportProblem.Unreachable)
+        setup.network.settle()
+        val waiting = LinkState.Reconnecting(LinkProblem.Unreachable, Duration.ofSeconds(1))
+        assertEquals(waiting, setup.app.states.last())
+        setup.scheduler.timePasses()
+        assertEquals(listOf(setup.lan, setup.vpn), setup.network.live.map { it.address })
+    }
+
+    @Test
+    fun session_a_stranger_is_asked_less_and_less() {
+        val setup = Setup(automatic = false)
+        setup.client(setup.lan, setup.vpn).start()
+        val waits = List(8) {
+            val (lan, vpn) = setup.network.live
+            lan.breaks(TransportProblem.WrongKey)
+            vpn.breaks(TransportProblem.Unreachable)
+            setup.network.settle()
+            val wait = setup.scheduler.nextIn?.seconds
+            setup.scheduler.timePasses()
+            wait
+        }
+        assertEquals(listOf<Long?>(1, 2, 4, 8, 16, 32, 60, 60), waits)
+    }
+
+    @Test
+    fun session_a_message_over_the_limit_is_asked_for_less_and_less() {
+        val setup = Setup()
+        setup.start()
+        val waits = List(4) {
+            setup.socket.breaks(TransportProblem.TooLarge)
+            setup.network.settle()
+            val state = setup.screen.states.last() as LinkState.Reconnecting
+            assertEquals(LinkProblem.BadMessage, state.problem)
+            setup.timePasses()
+            assertEquals(LinkState.Live, setup.screen.states.last())
+            state.retryIn?.seconds
+        }
+        assertEquals(listOf<Long?>(1, 2, 4, 8), waits)
     }
 
     @Test
@@ -192,6 +288,84 @@ class MacClientTest {
         setup.mac.networkChanged()
         setup.network.settle()
         assertEquals(LinkState.Live, setup.screen.states.last())
+    }
+
+    @Test
+    fun session_a_new_network_ends_the_wait_and_resets_it() {
+        val setup = Setup(automatic = false)
+        val client = setup.client()
+        client.start()
+        fun fails(): Long? {
+            setup.network.live.single().breaks(TransportProblem.Unreachable)
+            setup.network.settle()
+            return setup.scheduler.nextIn?.seconds
+        }
+        repeat(5) {
+            fails()
+            setup.scheduler.timePasses()
+        }
+        assertEquals(32, fails())
+        // This wait ends at the same moment, and may not start a second round.
+        val overdue = setup.scheduler.nextTask
+        client.networkChanged()
+        overdue()
+        assertEquals(7, setup.network.sockets.size)
+        assertEquals(1, fails())
+    }
+
+    @Test
+    fun session_what_a_replaced_connection_reports_changes_nothing() {
+        val setup = Setup()
+        setup.start()
+        val old = setup.controlSockets().single()
+        setup.network.isAutomatic = false
+        setup.mac.networkChanged()
+        assertTrue(old.isClosed, "no goodbye")
+        val notOpen = setup.controlSockets().last()
+        setup.mac.networkChanged()
+        // A goodbye would wait for the handshake to finish.
+        assertTrue(notOpen.isOver && !notOpen.isClosed)
+
+        setup.network.isAutomatic = true
+        setup.network.settle()
+        val before = setup.app.states.toList()
+        assertEquals(LinkState.Live, before.last())
+        for (late in listOf(old, notOpen)) {
+            late.listener.onOpen(setup.network.macKey)
+            late.listener.onProblem(TransportProblem.KeyRefused(setup.network.macKey))
+            late.listener.onProblem(TransportProblem.Broken)
+            late.listener.onClosed()
+        }
+        setup.network.settle()
+        assertEquals(before, setup.app.states)
+        assertNull(setup.scheduler.nextIn)
+    }
+
+    @Test
+    fun session_nothing_happens_after_a_stop() {
+        val setup = Setup()
+        setup.network.hosts.clear()
+        setup.start()
+        val overdue = setup.scheduler.nextTask
+        setup.mac.stop()
+        overdue()
+        setup.mac.networkChanged()
+        setup.network.settle()
+        assertEquals(LinkState.Offline(OfflineReason.Off), setup.app.states.last())
+        assertEquals(2, setup.network.sockets.size)
+        assertNull(setup.scheduler.nextIn)
+        assertNull(setup.mac.request(ControlOp.ListProjects))
+    }
+
+    @Test
+    fun session_a_refusal_ends_the_tries_at_all_addresses() {
+        val setup = Setup(automatic = false)
+        setup.client(setup.lan, setup.vpn).start()
+        setup.network.sockets.first().breaks(TransportProblem.KeyRefused(setup.network.macKey))
+        setup.network.settle()
+        assertEquals(LinkState.NotPaired, setup.app.states.last())
+        assertEquals(emptyList(), setup.network.live)
+        assertNull(setup.scheduler.nextIn)
     }
 
     @Test

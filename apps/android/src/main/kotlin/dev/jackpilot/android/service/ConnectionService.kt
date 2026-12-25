@@ -11,15 +11,16 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
-import dev.jackpilot.android.net.ConnectionProblem
+import dev.jackpilot.android.BuildConfig
 import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
+import dev.jackpilot.core.session.LinkState
 import kotlin.concurrent.thread
 
 /**
  * Owns the connection, so that it lives on without a screen. It connects to what
- * [SavedConnection] holds, each time it is started.
+ * [SavedConnection] holds, each time it is started, and ends when the Mac has removed this phone.
  */
 class ConnectionService : Service() {
     private val main = Handler(Looper.getMainLooper())
@@ -27,7 +28,7 @@ class ConnectionService : Service() {
     private lateinit var notifications: Notifications
     private lateinit var connectivity: ConnectivityManager
     private lateinit var awake: PowerManager.WakeLock
-    private var keeper: ConnectionKeeper? = null
+    private var link: MacLink? = null
     private var network: Network? = null
     private var inForeground = false
 
@@ -50,7 +51,7 @@ class ConnectionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val saved = SavedConnection.load(this)
+        val saved = SavedConnection.load(SavedConnection.preferences(this))
         if (!inForeground || saved == null) {
             stopSelf()
             return START_NOT_STICKY
@@ -69,16 +70,21 @@ class ConnectionService : Service() {
             connectivity.unregisterNetworkCallback(networks)
             Connection.service = null
         }
-        latestStart = null
-        keeper?.stop()
-        keeper = null
+        disconnect()
+        scheduler.quit()
         if (awake.isHeld) awake.release()
-        Connection.state = ConnectionState.Off
+        // A screen still has to say that the Mac has removed this phone.
+        if (Connection.state != LinkState.NotPaired) Connection.state = Connection.Off
         tell(ServiceEvent.Ended)
         super.onDestroy()
     }
 
-    fun send(text: String): Boolean = keeper?.send(text) == true
+    /** From here on, nothing that the old connection reports counts any more. */
+    fun disconnect() {
+        latestStart = null
+        link?.stop()
+        link = null
+    }
 
     fun showEvent() {
         val shown = notifications.showEvent()
@@ -100,17 +106,19 @@ class ConnectionService : Service() {
     }
 
     private fun connect(saved: SavedConnection) {
-        keeper?.stop()
-        keeper = null
+        disconnect()
         val start = Any()
         latestStart = start
-        show(ConnectionState.Connecting)
+        stayAwake()
+        show(LinkState.Connecting)
         thread {
             val identity = runCatching { PhoneKeyStore.loadOrCreate() }
             main.post {
                 if (latestStart !== start) return@post
                 identity
-                    .onSuccess { keeper = keeper(saved, it).apply { start() } }
+                    .onSuccess { key ->
+                        link = linkTo(saved, key).apply { start(hasNetwork = network != null) }
+                    }
                     .onFailure {
                         Log.w(TAG, "no key", it)
                         tell(ServiceEvent.NoKey)
@@ -120,20 +128,24 @@ class ConnectionService : Service() {
         }
     }
 
-    private fun keeper(saved: SavedConnection, identity: PhoneIdentity): ConnectionKeeper {
-        val client = DaemonClient(identity, saved.pingInterval)
-        return ConnectionKeeper(saved.addresses, scheduler, events) { address, listener ->
-            client.connect(address, saved.port, "/", saved.daemon, listener)
+    private fun linkTo(saved: SavedConnection, identity: PhoneIdentity): MacLink {
+        val client = DaemonClient(identity, saved.pingInterval) { problem, error ->
+            // Not the message, which can contain an address.
+            Log.w(TAG, "${problem.javaClass.simpleName}: ${error.javaClass.name}")
         }
+        return MacLink(
+            saved,
+            clientName = "Android ${BuildConfig.VERSION_NAME}",
+            transport = client,
+            allowLoopback = BuildConfig.DEBUG,
+            preferences = SavedConnection.preferences(this),
+            scheduler = scheduler,
+            main = { main.post(it) },
+            listener = events,
+        )
     }
 
-    private fun show(state: ConnectionState) {
-        // The phone may have woken up only for this try, and would fall asleep in the middle.
-        if (state == ConnectionState.Connecting) {
-            awake.acquire(LONGEST_TRY_MS)
-        } else if (awake.isHeld) {
-            awake.release()
-        }
+    private fun show(state: LinkState) {
         val old = Connection.state
         Connection.state = state
         Connection.observer?.onState(state)
@@ -142,20 +154,24 @@ class ConnectionService : Service() {
         }
     }
 
+    /** The phone may have woken up only for this try, and would fall asleep in the middle. */
+    private fun stayAwake() = awake.acquire(LONGEST_TRY_MS)
+
     private fun tell(event: ServiceEvent) {
         Connection.observer?.onEvent(event)
     }
 
-    private val events = object : ConnectionKeeper.Listener {
-        override fun onState(state: ConnectionState) = show(state)
-
-        override fun onMessage(text: String) {
-            Connection.observer?.onMessage(text)
+    private val events = object : MacLink.Listener {
+        override fun onState(state: LinkState) {
+            show(state)
+            // Nothing is saved any more, so there is nothing left to do.
+            if (state == LinkState.NotPaired) stopSelf()
         }
 
-        override fun onProblem(problem: ConnectionProblem, error: Throwable) {
-            // Not the message, which can contain an address.
-            Log.w(TAG, "$problem: ${error.javaClass.name}")
+        override fun onWrongKey() = tell(ServiceEvent.WrongKey)
+
+        override fun onTrying(isTrying: Boolean) {
+            if (isTrying) stayAwake() else if (awake.isHeld) awake.release()
         }
     }
 
@@ -165,19 +181,20 @@ class ConnectionService : Service() {
             if (network == this@ConnectionService.network) return
             this@ConnectionService.network = network
             tell(ServiceEvent.NewNetwork)
-            keeper?.networkChanged()
+            link?.networkChanged()
         }
 
         override fun onLost(network: Network) {
             this@ConnectionService.network = null
             tell(ServiceEvent.NetworkLost)
+            link?.networkLost()
         }
     }
 
     private companion object {
         const val TAG = "JackConnection"
 
-        /** For one address: 10 seconds each to connect, for TLS and for the first answer. */
+        /** As long as the core waits for one round. */
         const val LONGEST_TRY_MS = 30_000L
     }
 }

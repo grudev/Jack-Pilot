@@ -49,6 +49,6 @@ enum class LinkProblem {
     /** The connection was open, and ended. */
     Lost,
 
-    /** The Mac sent something that can't be right, for example numbers with a hole in them. */
+    /** The Mac sent something that can't be right: numbers with a hole in them, or far too much. */
     BadMessage,
 }
