@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use jack_pilot::audit::{self, Action, Who};
 use jack_pilot::session::{Line, Manager, NewSession, Session, Settings, Times};
-use jack_pilot::state::State;
+use jack_pilot::state::{State, NO_BACKUP_MARK};
 use serde_json::{json, Value};
 
 /// Names the folder for the test in a process of its own.
@@ -129,6 +129,10 @@ async fn real_jack_session() {
         let dir = tempfile::tempdir().unwrap();
         let private = std::fs::Permissions::from_mode(0o700);
         std::fs::set_permissions(dir.path(), private).unwrap();
+        // The mark that `tmutil` would leave, so that the daemon never starts it here.
+        let mut mark = Command::new("/usr/bin/xattr");
+        mark.args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"]);
+        assert!(mark.arg(dir.path()).status().unwrap().success());
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "real_jack_session", "--ignored", "--nocapture"])
             .env(CHILD_DIR, dir.path())

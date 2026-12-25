@@ -22,6 +22,9 @@
 //! An entry therefore says that something was about to happen, not that it worked. If only the last
 //! step of writing failed, the log can also hold an entry for an action that was refused.
 //!
+//! The first entry of every log says that the log is new. So if one was deleted or emptied, the next
+//! one shows it, by beginning later than the daemon was first used.
+//!
 //! **It can hold secrets.** Prompts go in whole, with any password a person typed into one. Pairing
 //! secrets and keys never do: no [`Action`] has a place for them, and a caller must not put them into
 //! a text.
@@ -36,7 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{ensure, Context, Result};
 use jack_pilot_proto::Fingerprint;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::devices::{self, now};
 use crate::state::Folder;
@@ -46,8 +49,8 @@ pub(crate) const FILE: &str = "audit.log";
 /// Who asked for an action.
 #[derive(Clone, Copy, Serialize)]
 pub enum Who<'a> {
-    /// Somebody at the Mac itself. In the log this is a plain string and a device is an object, so a
-    /// device that calls itself "this machine" does not pass for it.
+    /// Somebody at the Mac itself, or the daemon of its own accord. In the log this is a plain string
+    /// and a device is an object, so a device that calls itself "this machine" does not pass for it.
     #[serde(rename = "this machine")]
     ThisMachine,
     #[serde(rename = "device")]
@@ -89,6 +92,8 @@ pub struct Session<'a> {
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action<'a> {
+    /// The log was empty or missing. [`Audit`] writes this by itself, and nobody else does.
+    LogCreated,
     /// The device in [`Who`] becomes a trusted one.
     Paired {
         /// The person who approved it.
@@ -101,6 +106,13 @@ pub enum Action<'a> {
     Connected,
     /// A device that is not paired tried to connect.
     RefusedKey,
+    /// More devices that are not paired tried to connect than are worth an entry each.
+    RefusedKeysLeftOut {
+        count: u64,
+        /// The key of the last one, in the short form that people compare.
+        #[serde(serialize_with = "short")]
+        last: Fingerprint,
+    },
     Started {
         session: Session<'a>,
     },
@@ -126,6 +138,10 @@ pub enum Action<'a> {
     Revoked {
         device: Device<'a>,
     },
+}
+
+fn short<S: Serializer>(key: &Fingerprint, out: S) -> Result<S::Ok, S::Error> {
+    out.serialize_str(&key.short())
 }
 
 #[derive(Serialize)]
@@ -156,7 +172,8 @@ impl Audit {
     /// Creates the log on first use. A log that cannot be written stops the start, because nothing
     /// could be done without it.
     pub(crate) fn open(folder: Arc<Folder>) -> Result<Self> {
-        folder.open_to_append(FILE)?;
+        open_log(&folder)
+            .with_context(|| format!("cannot use {}", folder.path_of(FILE).display()))?;
         Ok(Self(Arc::new(Shared {
             folder,
             writing: Mutex::new(()),
@@ -181,26 +198,40 @@ impl Audit {
 
         // Opened for each entry: if the log was deleted, or opened to others, since the last one, an
         // old handle would not notice.
-        let mut file = self.0.folder.open_to_append(FILE)?;
-        let mut line = String::new();
-        if !ends_a_line(&file)? {
-            line.push('\n');
-        }
-        let ts = now();
-        let entry = serde_json::to_string(&Entry { ts, who, action })?;
-        escape_controls(&entry, &mut line);
-        line.push('\n');
-
-        // One call and not `write_all`, so that an entry is never put together from pieces.
-        let written = file.write(line.as_bytes())?;
-        ensure!(
-            written == line.len(),
-            "only {written} of {} bytes were written",
-            line.len()
-        );
-        file.sync_data()?;
-        Ok(())
+        write_entry(&mut open_log(&self.0.folder)?, who, action)
     }
+}
+
+/// Opens the log to add an entry. A new one gets its first entry here.
+fn open_log(folder: &Folder) -> Result<File> {
+    let mut file = folder.open_to_append(FILE)?;
+    // Not only if this call created it: a crash can come before the first entry, and somebody can
+    // empty a log instead of deleting it.
+    if file.metadata()?.len() == 0 {
+        write_entry(&mut file, Who::ThisMachine, Action::LogCreated)?;
+    }
+    Ok(file)
+}
+
+fn write_entry(file: &mut File, who: Who<'_>, action: Action<'_>) -> Result<()> {
+    let mut line = String::new();
+    if !ends_a_line(file)? {
+        line.push('\n');
+    }
+    let ts = now();
+    let entry = serde_json::to_string(&Entry { ts, who, action })?;
+    escape_unseen(&entry, &mut line);
+    line.push('\n');
+
+    // One call and not `write_all`, so that an entry is never put together from pieces.
+    let written = file.write(line.as_bytes())?;
+    ensure!(
+        written == line.len(),
+        "only {written} of {} bytes were written",
+        line.len()
+    );
+    file.sync_data()?;
+    Ok(())
 }
 
 /// False if a crash or a full disk cut off the last entry.
@@ -214,16 +245,59 @@ fn ends_a_line(file: &File) -> Result<bool> {
 }
 
 /// JSON only has to escape the controls below U+0020. But a stranger picks a device's name, a terminal
-/// obeys some of the others too, and some programs end a line at U+2028. In JSON text all of these can
-/// only be inside a string, where an escape means the same.
-fn escape_controls(json: &str, out: &mut String) {
+/// obeys some of the others too, and what is invisible or turns the direction of the text around can
+/// make an entry look like another one. In JSON text all of these can only be inside a string, where
+/// an escape means the same.
+fn escape_unseen(json: &str, out: &mut String) {
     for c in json.chars() {
-        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        if c.is_control() || is_unseen(c) {
+            // Two escapes for a character above U+FFFF, as JSON wants it.
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
         } else {
             out.push(c);
         }
     }
+}
+
+/// Whether a character is invisible or directs how others are shown.
+///
+/// The set is everything that Unicode 18.0 gives the general category `Cf` (format characters: the
+/// direction marks, zero-width characters and tags) or the property `Default_Ignorable_Code_Point`
+/// (what a program shows as nothing if it does not know it: also fillers and variation selectors, and
+/// code points that are kept free for more of the kind). With them go U+2028 and U+2029, at which some
+/// programs end a line. A few signs in it are visible, and the parts of a joined emoji are written one
+/// by one. Neither loses anything, so the set has no exceptions. Other spaces are not in it: they show.
+fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 #[cfg(test)]
@@ -259,12 +333,19 @@ mod tests {
         std::fs::read_to_string(dir.join(FILE)).unwrap()
     }
 
-    /// Every line of the log, each of which has to be valid.
+    /// Every line of the log, each of which has to be valid. Without the first one, which has to say
+    /// that the log is new.
     fn entries(dir: &Path) -> Vec<Value> {
         let log = read(dir);
-        assert!(log.is_empty() || log.ends_with('\n'));
+        assert!(log.ends_with('\n'));
         let parse = |line| serde_json::from_str(line).unwrap();
-        log.lines().map(parse).collect()
+        let mut entries: Vec<Value> = log.lines().map(parse).collect();
+        let first = entries.remove(0);
+        let ts = &first["ts"];
+        assert!(ts.is_u64());
+        let expected = json!({"ts": ts, "who": "this machine", "action": "log_created"});
+        assert_eq!(first, expected);
+        entries
     }
 
     #[test]
@@ -276,7 +357,7 @@ mod tests {
         let _ = audit.record(phone("Phone 1"), prompt(text)).unwrap();
         let after = now();
 
-        assert_eq!(read(tmp.path()).matches('\n').count(), 1);
+        assert_eq!(read(tmp.path()).matches('\n').count(), 2);
         let entry = &entries(tmp.path())[0];
         let ts = entry["ts"].as_u64().unwrap();
         assert!((before..=after).contains(&ts));
@@ -307,7 +388,13 @@ mod tests {
         let approved_by = "alex";
         let reason = "wrong code";
         let new_name = "login";
+        let last = stranger.fingerprint;
         let cases = [
+            (Action::LogCreated, json!({"action": "log_created"})),
+            (
+                Action::RefusedKeysLeftOut { count: 3, last },
+                json!({"action": "refused_keys_left_out", "count": 3, "last": last.short()}),
+            ),
             (
                 Action::Paired { approved_by },
                 json!({"action": "paired", "approved_by": "alex"}),
@@ -389,6 +476,83 @@ mod tests {
     }
 
     #[test]
+    fn audit_escapes_invisible_characters() {
+        let tmp = private_tempdir();
+        let audit = open(tmp.path()).unwrap().audit();
+        let unseen = "\u{ad}\u{34f}\u{61c}\u{180e}\u{200b}\u{200d}\u{200f}\u{202a}\u{202e}\u{2060}\
+                      \u{2066}\u{2069}\u{3164}\u{fe0f}\u{feff}\u{fffb}\u{e0001}\u{e0041}\u{e007f}\u{e0100}";
+        let readable = "Zoë's 📱 – 手机 طلب שלום ½ \u{a0}|";
+        let text = format!("{readable}{unseen}{readable}");
+        let _ = audit.record(phone(&text), prompt(&text)).unwrap();
+
+        let log = read(tmp.path());
+        assert!(!log.contains(|c| unseen.contains(c)), "{log:?}");
+        assert_eq!(log.matches(readable).count(), 4, "other text stays");
+        assert_eq!(log.matches(r"\u202e").count(), 2);
+        assert_eq!(log.matches(r"\udb40\udc41").count(), 2, "a tag character");
+        let entry = &entries(tmp.path())[0];
+        assert_eq!(entry["who"]["device"]["name"], text);
+        assert_eq!(entry["text"], text);
+    }
+
+    #[test]
+    fn audit_refuses_a_log_with_a_second_link() {
+        let tmp = private_tempdir();
+        let dir = tmp.path().join("pilot");
+        let audit = open(&dir).unwrap().audit();
+        let (path, other) = (dir.join(FILE), tmp.path().join("other"));
+        let _ = audit.record(Who::ThisMachine, prompt("one")).unwrap();
+        let before = read(&dir);
+
+        std::fs::hard_link(&path, &other).unwrap();
+        let expected = format!("{} has 2 hard links", path.display());
+        let error = refusal(audit.record(Who::ThisMachine, prompt("two")));
+        assert!(error.contains(&expected), "{error}");
+        // The daemon does not start like this either.
+        drop(audit);
+        let error = refusal(open(&dir));
+        assert!(error.contains(&expected), "{error}");
+        assert_eq!(read(&dir), before);
+
+        std::fs::remove_file(&other).unwrap();
+        let audit = open(&dir).unwrap().audit();
+        let _ = audit.record(Who::ThisMachine, prompt("three")).unwrap();
+        assert_eq!(entries(&dir).len(), 2);
+    }
+
+    #[test]
+    fn audit_a_new_log_says_so() {
+        let tmp = private_tempdir();
+        let path = tmp.path().join(FILE);
+        let start = || open(tmp.path()).unwrap().audit();
+        // `entries` checks the first line.
+        drop(start());
+        assert!(entries(tmp.path()).is_empty());
+        let audit = start();
+        let _ = audit.record(Who::ThisMachine, prompt("one")).unwrap();
+        assert_eq!(entries(tmp.path()).len(), 1, "it says so only once");
+
+        // It vanishes, or is emptied, while the daemon runs.
+        for emptied in [false, true] {
+            if emptied {
+                std::fs::write(&path, "").unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let _ = audit.record(Who::ThisMachine, prompt("two")).unwrap();
+            let entries = entries(tmp.path());
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["text"], "two");
+        }
+
+        // And while it does not.
+        drop(audit);
+        std::fs::remove_file(&path).unwrap();
+        drop(start());
+        assert!(entries(tmp.path()).is_empty());
+    }
+
+    #[test]
     fn an_unwritable_log_refuses_a_prompt() {
         let tmp = private_tempdir();
         let audit = open(tmp.path()).unwrap().audit();
@@ -431,7 +595,7 @@ mod tests {
         assert!(refusal(record()).contains("is a symlink"));
         std::fs::remove_file(&path).unwrap();
         let kept = std::fs::read_to_string(&moved).unwrap();
-        assert_eq!(kept.lines().count(), 1, "nothing went through the link");
+        assert_eq!(kept.lines().count(), 2, "nothing went through the link");
 
         // It is gone, and cannot be created again.
         chmod(&dir, 0o500);
@@ -497,9 +661,9 @@ mod tests {
 
         let log = read(tmp.path());
         let lines: Vec<_> = log.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], cut);
-        for (line, text) in lines[1..].iter().zip(["two", "three"]) {
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[..2].join("\n"), cut);
+        for (line, text) in lines[2..].iter().zip(["two", "three"]) {
             let entry: Value = serde_json::from_str(line).unwrap();
             assert_eq!(entry["text"], text);
         }
@@ -514,9 +678,9 @@ mod tests {
         }
         let log = read(tmp.path());
         let lines: Vec<_> = log.lines().collect();
-        assert_eq!(lines.len(), 3, "{log}");
-        assert!(lines[1].starts_with("{\"ts\":") && lines[1].ends_with("xxx"));
-        for (line, text) in [(lines[0], "one"), (lines[2], "three")] {
+        assert_eq!(lines.len(), 4, "{log}");
+        assert!(lines[2].starts_with("{\"ts\":") && lines[2].ends_with("xxx"));
+        for (line, text) in [(lines[1], "one"), (lines[3], "three")] {
             let entry: Value = serde_json::from_str(line).unwrap();
             assert_eq!(entry["text"], text);
         }

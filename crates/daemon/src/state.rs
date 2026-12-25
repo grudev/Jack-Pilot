@@ -4,7 +4,7 @@
 //! symlink stops the start, with its path in the error. The contents never get into an error or a log,
 //! and that is also why [`Config`] and [`State`] have no `Debug`.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read};
 use std::net::IpAddr;
@@ -13,6 +13,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::identity::{check_private, create_private_dir, write_private};
@@ -29,6 +30,9 @@ pub const STATE_DIR: &str = ".jack-pilot";
 const CONFIG: &str = "config.json";
 const IDENTITY: [&str; 2] = ["identity.key", "identity.crt"];
 const TMUTIL: &str = "/usr/bin/tmutil";
+
+/// The extended attribute that `tmutil addexclusion` leaves on a folder.
+pub const NO_BACKUP_MARK: &CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
 
 /// Format of the JSON files. Any other version is refused.
 pub(crate) const VERSION: u32 = 1;
@@ -154,17 +158,14 @@ impl State {
 
     /// Open the state in `dir`, creating it on first use.
     pub fn open(dir: &Path) -> Result<Self> {
-        Self::open_with(dir, Path::new(TMUTIL))
+        Ok(Self::open_with(dir, Path::new(TMUTIL))?.0)
     }
 
-    /// `open` with another program in place of `tmutil`, so that tests leave Time Machine alone.
-    pub(crate) fn open_with(dir: &Path, tmutil: &Path) -> Result<Self> {
+    /// `open` with another program in place of `tmutil`, so that tests leave Time Machine alone. Also
+    /// returns the thread that waits for that program, if it was needed.
+    fn open_with(dir: &Path, tmutil: &Path) -> Result<(Self, Option<JoinHandle<()>>)> {
         let folder = Arc::new(Folder::open(dir)?);
         folder.remove_leftovers()?;
-        // Backups are only a matter of hygiene, so the daemon also runs without this.
-        if let Err(e) = exclude_from_backups(tmutil, &folder.path) {
-            eprintln!("warning: {e:#}");
-        }
 
         let mut has_identity = false;
         for name in IDENTITY {
@@ -176,12 +177,15 @@ impl State {
             .with_context(|| format!("{} is not valid", folder.path_of(CONFIG).display()))?;
         let devices = Devices::open(folder.clone(), has_identity)?;
         let audit = Audit::open(folder.clone())?;
-        Ok(Self {
+        // Last, so that a start that is refused leaves nothing running.
+        let excluding = folder.keep_out_of_backups(tmutil);
+        let state = Self {
             folder,
             config,
             devices,
             audit,
-        })
+        };
+        Ok((state, excluding))
     }
 
     pub fn dir(&self) -> &Path {
@@ -288,8 +292,15 @@ impl Folder {
                 file
             }
         };
-        let regular = file.metadata()?.is_file();
-        ensure!(regular, "{} is not a regular file", path.display());
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        // Under a second name it could be read or changed where nobody looks for it.
+        ensure!(
+            meta.nlink() == 1,
+            "{} has {} hard links, and only one is allowed",
+            path.display(),
+            meta.nlink()
+        );
         Ok(file)
     }
 
@@ -360,6 +371,35 @@ impl Folder {
         self.handle
             .sync_all()
             .with_context(|| format!("cannot sync {}", self.path.display()))
+    }
+
+    /// Whether the folder has the mark, with any value.
+    fn is_kept_out_of_backups(&self) -> bool {
+        let fd = self.handle.as_raw_fd();
+        // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
+        // Without a buffer it only returns the size.
+        let size =
+            unsafe { libc::fgetxattr(fd, NO_BACKUP_MARK.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+        // After any error `tmutil` is asked, which does no harm if it was not needed.
+        size >= 0
+    }
+
+    /// `tmutil` can take many seconds, so it is only asked if the mark is missing, and nothing waits
+    /// for it. Backups are only a matter of hygiene, so the daemon also runs if this fails.
+    fn keep_out_of_backups(&self, tmutil: &Path) -> Option<JoinHandle<()>> {
+        if self.is_kept_out_of_backups() {
+            return None;
+        }
+        let (tmutil, dir) = (tmutil.to_path_buf(), self.path.clone());
+        let exclude = move || {
+            if let Err(e) = exclude_from_backups(&tmutil, &dir) {
+                eprintln!("warning: {e:#}");
+            }
+        };
+        let started = thread::Builder::new().spawn(exclude);
+        started
+            .inspect_err(|e| eprintln!("warning: cannot start a thread for tmutil: {e}"))
+            .ok()
     }
 
     /// Remove what a killed daemon left half-written. The lock is held, so nobody is writing now.
@@ -465,7 +505,16 @@ pub(crate) mod tests {
 
     /// Opens a state folder without touching Time Machine.
     pub(crate) fn open(dir: &Path) -> Result<State> {
-        State::open_with(dir, Path::new("/usr/bin/true"))
+        open_and_wait(dir, Path::new("/usr/bin/true"))
+    }
+
+    /// Also waits for the stand-in for `tmutil`, so that it does not outlive the test.
+    fn open_and_wait(dir: &Path, tmutil: &Path) -> Result<State> {
+        let (state, excluding) = State::open_with(dir, tmutil)?;
+        if let Some(thread) = excluding {
+            thread.join().unwrap();
+        }
+        Ok(state)
     }
 
     /// The usual temporary folder is open to others, and so refused as a state folder.
@@ -973,16 +1022,61 @@ pub(crate) mod tests {
         open(tmp.path()).unwrap();
     }
 
-    #[test]
-    fn the_folder_is_excluded_from_backups() {
-        let tmp = private_tempdir();
-        let (tool, dir) = (tmp.path().join("tmutil"), tmp.path().join("pilot"));
-        std::fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+    /// A stand-in for `tmutil`: a shell script in `dir`.
+    fn stand_in(dir: &Path, script: &str) -> PathBuf {
+        let tool = dir.join("tmutil");
+        std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
         chmod(&tool, 0o700);
-        State::open_with(&dir, &tool).unwrap();
-        let args = std::fs::read_to_string(tmp.path().join("tmutil.args")).unwrap();
-        assert_eq!(args, format!("addexclusion\n{}\n", dir.display()));
+        tool
+    }
+
+    #[test]
+    fn state_start_does_not_wait_for_tmutil() {
+        let tmp = private_tempdir();
+        // It ends when the test says so, or after a while if the test cannot.
+        let script = r#"for _ in $(seq 200); do [ -e "$0.go" ] && break; sleep 0.05; done
+            : > "$0.done""#;
+        let tool = stand_in(tmp.path(), script);
+        let (go, done) = (tmp.path().join("tmutil.go"), tmp.path().join("tmutil.done"));
+        let (_state, excluding) = State::open_with(&tmp.path().join("pilot"), &tool).unwrap();
+        assert!(!done.exists(), "the start waited for it");
+        std::fs::write(go, "").unwrap();
+        excluding.expect("tmutil was not asked").join().unwrap();
+        assert!(done.exists());
+    }
+
+    #[test]
+    fn state_asks_tmutil_only_if_the_mark_is_missing() {
         assert_eq!(TMUTIL, "/usr/bin/tmutil");
+        let mark = "com.apple.metadata:com_apple_backup_excludeItem";
+        assert_eq!(NO_BACKUP_MARK.to_str(), Ok(mark));
+
+        let tmp = private_tempdir();
+        let tool = stand_in(tmp.path(), r#"printf '%s\n' "$@" >> "$0.args""#);
+        let (args, dir) = (tmp.path().join("tmutil.args"), tmp.path().join("pilot"));
+        let asked = || {
+            open_and_wait(&dir, &tool).unwrap();
+            let asked = std::fs::read_to_string(&args).unwrap_or_default();
+            let _ = std::fs::remove_file(&args);
+            asked
+        };
+        let xattr = |change: &[&str]| {
+            let done = Command::new("/usr/bin/xattr")
+                .args(change)
+                .arg(&dir)
+                .status();
+            assert!(done.unwrap().success());
+        };
+        let once = format!("addexclusion\n{}\n", dir.display());
+        assert_eq!(asked(), once);
+        // The stand-in leaves no mark, so the next start tries again.
+        assert_eq!(asked(), once);
+        for value in ["anything", ""] {
+            xattr(&["-w", mark, value]);
+            assert_eq!(asked(), "", "with the value {value:?}");
+        }
+        xattr(&["-d", mark]);
+        assert_eq!(asked(), once);
     }
 
     #[test]
@@ -992,7 +1086,7 @@ pub(crate) mod tests {
             let tool = Path::new(tool);
             let error = refusal(exclude_from_backups(tool, tmp.path()));
             assert!(error.contains(tmp.path().to_str().unwrap()), "{error}");
-            State::open_with(tmp.path(), tool).unwrap();
+            open_and_wait(tmp.path(), tool).unwrap();
         }
     }
 }

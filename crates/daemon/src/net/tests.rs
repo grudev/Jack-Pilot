@@ -251,9 +251,10 @@ async fn a_paired_key_connects() {
     assert_eq!(setup.calls(), 2);
     assert_eq!(setup.entrance.live().count(&setup.phone.fingerprint), 2);
     let audit = setup.audit();
-    assert_eq!(audit.len(), 2);
-    assert_eq!(audit[0]["action"], "connected");
-    assert_eq!(audit[0]["who"]["device"]["name"], "Phone");
+    assert_eq!(audit.len(), 3);
+    assert_eq!(audit[0]["action"], "log_created");
+    assert_eq!(audit[1]["action"], "connected");
+    assert_eq!(audit[1]["who"]["device"]["name"], "Phone");
     assert!(setup.state.devices().list()[0].last_seen.is_some());
 
     ws.close(None).await.unwrap();
@@ -271,11 +272,12 @@ async fn an_unknown_key_fails_and_no_handler_runs() {
     let request = "ws://jack-pilot/control";
     assert!(setup.connect_with(&stranger, request).await.is_err());
 
-    until("an audit entry", || !setup.audit().is_empty()).await;
+    until("an audit entry", || setup.audit().len() > 1).await;
     assert_eq!(setup.calls(), 0);
     let audit = setup.audit();
-    assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0]["action"], "refused_key");
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0]["action"], "log_created");
+    assert_eq!(audit[1]["action"], "refused_key");
     let log = setup.log();
     assert!(log.contains(&stranger.fingerprint.short()), "{log}");
     assert!(!log.contains(&stranger.fingerprint.to_string()), "{log}");
@@ -588,7 +590,9 @@ async fn a_device_removed_during_its_handshake_does_not_stay() {
     let (mut ws, _) = client_async("ws://jack-pilot/control", tls).await.unwrap();
     assert_eq!(closed(&mut ws).await.0, CloseCode::Policy);
     assert_eq!(setup.calls(), 0);
-    assert!(setup.audit().is_empty());
+    let audit = setup.audit();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["action"], "log_created");
 }
 
 #[tokio::test]
@@ -881,14 +885,18 @@ async fn refused_keys_are_recorded_only_a_few_times() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(audit.len(), 6);
-    assert!(audit.iter().all(|entry| entry["action"] == "refused_key"));
-    let note = &audit[5]["who"]["device"];
-    assert_eq!(
-        note["name"],
-        "(15 more refused keys, this one was the last)"
-    );
-    assert_eq!(note["fingerprint"], last.unwrap().to_string());
+    assert_eq!(audit.len(), 7);
+    assert_eq!(audit[0]["action"], "log_created");
+    let refused = &audit[1..6];
+    assert!(refused.iter().all(|entry| entry["action"] == "refused_key"));
+    let left_out = json!({
+        "ts": audit[6]["ts"],
+        "who": "this machine",
+        "action": "refused_keys_left_out",
+        "count": 15,
+        "last": last.unwrap().short(),
+    });
+    assert_eq!(audit[6], left_out);
 
     let log = log.lock().unwrap().join("\n");
     assert_eq!(log.matches("refused an unknown key").count(), 5, "{log}");
@@ -906,13 +914,13 @@ async fn refusals_are_recorded_again_after_a_while() {
     })
     .await;
     let stranger = Identity::generate().unwrap();
-    let count = |name: bool| {
+    let count = |action: &str| {
         let audit = setup.audit();
-        let named = |entry: &&Value| entry["who"]["device"]["name"].is_string() == name;
-        audit.iter().filter(named).count()
+        let same = |entry: &&Value| entry["action"] == action;
+        audit.iter().filter(same).count()
     };
     let deadline = Instant::now() + PATIENCE;
-    while count(false) < 3 || count(true) < 2 {
+    while count("refused_key") < 3 || count("refused_keys_left_out") < 2 {
         assert!(Instant::now() < deadline, "{:?}", setup.audit());
         let mut tls = setup.tls(&stranger).await.unwrap();
         assert!(is_ended(&mut tls).await);

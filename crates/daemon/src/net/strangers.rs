@@ -125,7 +125,11 @@ impl Clerk {
             match event {
                 Some(Event::Key(key)) => {
                     (self.log)(&format!("refused an unknown key: {}", key.short()));
-                    self.record(None, key).await;
+                    let device = Device {
+                        name: None,
+                        fingerprint: key,
+                    };
+                    self.record(Who::Device(device), Action::RefusedKey).await;
                 }
                 Some(Event::Other(what)) => (self.log)(&format!("refused a connection: {what}")),
                 Some(Event::Stop) | None => return self.renew().await,
@@ -144,23 +148,57 @@ impl Clerk {
         }
         if let Some(key) = last_key {
             (self.log)(&format!("refused {keys} more unknown keys"));
-            // The log has no field for a number. A refused key never comes with a name, so nobody can
-            // take this for one.
-            let note = format!("({keys} more refused keys, this one was the last)");
-            self.record(Some(note), key).await;
+            let left_out = Action::RefusedKeysLeftOut {
+                count: keys,
+                last: key,
+            };
+            self.record(Who::ThisMachine, left_out).await;
         }
     }
 
-    async fn record(&self, name: Option<String>, fingerprint: Fingerprint) {
+    async fn record(&self, who: Who<'static>, action: Action<'static>) {
         let audit = self.audit.clone();
-        let write = move || {
-            let name = name.as_deref();
-            let who = Who::Device(Device { name, fingerprint });
-            audit.record(who, Action::RefusedKey).map(drop)
-        };
+        let write = move || audit.record(who, action).map(drop);
         // The key is refused either way.
         if let Ok(Err(e)) = tokio::task::spawn_blocking(write).await {
             (self.log)(&format!("{e:#}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::state::tests::{open, private_tempdir};
+
+    #[tokio::test]
+    async fn audit_left_out_refusals_have_their_own_action() {
+        let tmp = private_tempdir();
+        let audit = open(tmp.path()).unwrap().audit();
+        let (strangers, clerk) = Strangers::new(1, audit, Arc::new(|_| {}));
+        for key in 1..=4 {
+            strangers.refused_key(Fingerprint([key; 32]));
+        }
+        strangers.stop();
+        clerk.run(Duration::from_secs(3600)).await;
+
+        let log = std::fs::read_to_string(tmp.path().join("audit.log")).unwrap();
+        let entries: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let actions: Vec<_> = entries.iter().map(|e| &e["action"]).collect();
+        let expected = ["log_created", "refused_key", "refused_keys_left_out"];
+        assert_eq!(actions, expected);
+        let expected = json!({
+            "ts": entries[2]["ts"],
+            "who": "this machine",
+            "action": "refused_keys_left_out",
+            "count": 3,
+            "last": "0404-0404-0404-0404",
+        });
+        assert_eq!(entries[2], expected);
     }
 }

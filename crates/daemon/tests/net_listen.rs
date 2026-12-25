@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use jack_pilot::state::NO_BACKUP_MARK;
 use serde_json::json;
 
 /// Only reached when something is broken.
@@ -83,10 +84,15 @@ impl Drop for Daemon {
     }
 }
 
+/// With the mark that `tmutil` would leave, so that the daemon never starts it here.
 fn private_tempdir() -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
     let private = builder.permissions(Permissions::from_mode(0o700));
-    private.tempdir().unwrap()
+    let dir = private.tempdir().unwrap();
+    let mut mark = Command::new("/usr/bin/xattr");
+    mark.args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"]);
+    assert!(mark.arg(dir.path()).status().unwrap().success());
+    dir
 }
 
 fn free_port() -> u16 {
