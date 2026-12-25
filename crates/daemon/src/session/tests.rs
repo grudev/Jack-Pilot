@@ -698,6 +698,40 @@ async fn control_only_so_many_sessions_are_open() {
 }
 
 #[tokio::test]
+async fn resume_counts_as_an_open_session() {
+    let setup = Setup::new(json!([]), TIMES);
+    let manager = &setup.manager;
+    let session = setup.start().await;
+    setup.stop(&session).await.unwrap();
+    let id = session.id();
+    let audit = setup.state.audit();
+    let resume = || {
+        let audit = audit.clone();
+        let record = move |session: &Session| {
+            let id = session.id().to_string();
+            let session = named(&id);
+            let recorded = audit.record(Who::ThisMachine, Action::Resumed { session });
+            Ok(recorded.unwrap())
+        };
+        within(manager.resume(id, record))
+    };
+    let new = || manager.new_session(None, &setup.shop);
+    let mut starting: Vec<_> = (0..manager::MAX_OPEN).map(|_| new().unwrap()).collect();
+    let refused = resume().await.map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::TooMany);
+    starting.pop();
+    let resumed = resume().await.unwrap();
+    assert_eq!(resumed.state(), State::Running);
+    assert!(new().is_err());
+    // Its name is taken again as well.
+    starting.clear();
+    let name = resumed.name();
+    let taken = manager.new_session(Some(&name), &setup.shop).map(|_| ());
+    assert_eq!(taken.unwrap_err().kind, ErrorKind::NameTaken);
+    setup.stop(&resumed).await.unwrap();
+}
+
+#[tokio::test]
 async fn control_a_new_name_survives_a_restart() {
     let mut setup = Setup::new(json!([]), TIMES);
     let session = setup.start().await;

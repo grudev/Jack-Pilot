@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_char;
+use std::io;
 
 /// A process that a session started and that is still there after its Jack ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,13 +13,14 @@ pub struct Leftover {
     pub program: String,
 }
 
-struct Process {
+pub(super) struct Process {
     pid: u32,
     parent: u32,
     group: u32,
-    /// With the number, this tells a process from a later one that got the same number.
-    started: (u64, u64),
-    program: String,
+    /// With the number, this tells a process from a later one that got the same number. In seconds and
+    /// microseconds, and it stays the same when the process becomes another program.
+    pub started: (u64, u64),
+    pub program: String,
 }
 
 pub(super) struct Family {
@@ -90,14 +92,34 @@ fn running() -> HashMap<u32, Process> {
 }
 
 fn process(pid: i32) -> Option<Process> {
+    look_up(pid).ok().flatten()
+}
+
+/// The process that has this number now. `None` if there is none, or only one that has ended or belongs to
+/// another user. An error means that the system did not tell.
+pub(super) fn find(pid: u32) -> io::Result<Option<Process>> {
+    match i32::try_from(pid) {
+        Ok(pid) if pid > 0 => look_up(pid),
+        _ => Err(io::Error::other("not the number of a process")),
+    }
+}
+
+fn look_up(pid: i32) -> io::Result<Option<Process>> {
     // SAFETY: the struct has only numbers, for which zero is valid.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as i32;
     let buffer = (&raw mut info).cast();
     // SAFETY: the buffer is valid for `size` bytes.
     let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, buffer, size) };
-    if filled != size || info.pbi_status == libc::SZOMB {
-        return None;
+    if filled != size {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ESRCH | libc::EPERM) => Ok(None),
+            _ => Err(e),
+        };
+    }
+    if info.pbi_status == libc::SZOMB {
+        return Ok(None);
     }
     let text = |name: &[c_char]| {
         let bytes: Vec<u8> = name.iter().map(|c| *c as u8).collect();
@@ -108,11 +130,11 @@ fn process(pid: i32) -> Option<Process> {
     if program.is_empty() {
         program = text(&info.pbi_comm);
     }
-    Some(Process {
+    Ok(Some(Process {
         pid: info.pbi_pid,
         parent: info.pbi_ppid,
         group: info.pbi_pgid,
         started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         program,
-    })
+    }))
 }

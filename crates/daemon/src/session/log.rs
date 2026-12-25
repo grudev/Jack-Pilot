@@ -266,7 +266,7 @@ struct Held {
     newest: u64,
     turns: Turns,
     ids: Ids,
-    /// Jack does not run any more.
+    /// Jack does not run, or not any more.
     ended: bool,
     /// The disk does not take what Jack writes.
     failing: bool,
@@ -288,6 +288,8 @@ pub(super) struct History {
     held: Mutex<Held>,
     newest: watch::Sender<u64>,
     in_turn: watch::Sender<bool>,
+    /// The daemon ended in the middle of a turn, and this is the first look at the log since then.
+    cut_off: bool,
 }
 
 impl History {
@@ -323,16 +325,50 @@ impl History {
         *self.newest.borrow()
     }
 
-    /// Whether the end of the session is on disk, so that nothing is written here any more.
+    /// Whether the end of the session is on disk, so that nothing is written here until it is resumed.
     pub fn is_closed(&self) -> bool {
         self.held().turns.stopped
+    }
+
+    pub fn was_cut_off(&self) -> bool {
+        self.cut_off
+    }
+
+    /// Whether there ever was a prompt.
+    pub fn has_prompts(&self) -> bool {
+        !self.held().ids.order.is_empty()
+    }
+
+    /// Whether Jack ever answered a prompt here, or may have. Reads files, all of them if it did not.
+    pub fn has_answers(self: &Arc<Self>) -> Result<bool, Error> {
+        let (position, mut messages) = self.clone().follow(0);
+        // So much was written that the beginning is gone.
+        if position.oldest > 1 {
+            return Ok(true);
+        }
+        loop {
+            let page = messages.read()?;
+            if page.is_empty() {
+                return Ok(false);
+            }
+            for text in page {
+                // A frame that this program wrote. If it cannot be read, it may have been an answer.
+                let frame = serde_json::from_str::<Value>(&text).unwrap_or_default();
+                let msg = &frame["msg"];
+                let kind = msg["type"].as_str();
+                if matches!(kind, None | Some("assistant")) || Effect::of(msg) == Effect::Result {
+                    return Ok(true);
+                }
+            }
+        }
     }
 
     /// Runs `send`, which gives Jack the prompt with this id. From then on a turn runs.
     pub fn hand_over(&self, id: &str, send: impl FnOnce()) -> Result<(), Error> {
         // Held until it is counted, because the answer may come first.
         let mut held = self.held();
-        if held.ended {
+        // Without the id, that end was followed by a new start already.
+        if held.ended || !held.ids.unsent.contains_key(id) {
             let detail = "Jack ended before it got the prompt";
             return Err(Error::new(ErrorKind::NotRunning, detail));
         }
@@ -488,6 +524,7 @@ impl Writer {
             held: Mutex::new(held),
             newest: watch::Sender::new(0),
             in_turn: watch::Sender::new(false),
+            cut_off: false,
         });
         // Also looks for an access list that the folder has inherited.
         let begun = open_folder(dir).and_then(|_| begin(&history));
@@ -579,6 +616,7 @@ impl Writer {
             newest: watch::Sender::new(held.newest),
             in_turn: watch::Sender::new(false),
             held: Mutex::new(held),
+            cut_off: !turns.stopped && turns.owes(),
         });
         let mut writer = Self {
             history,
@@ -590,6 +628,25 @@ impl Writer {
             writer.commit(&end_of_session(turns.owes(), false))?;
         }
         Ok(writer)
+    }
+
+    /// Goes on with the log of an ended session, for its next Jack. Whoever follows it sees that too. Nobody
+    /// else may be writing here.
+    pub fn again(history: Arc<History>, state: Audit) -> Result<Self> {
+        ensure!(
+            history.is_closed(),
+            "the end of the last Jack is not in {} yet",
+            history.dir.display()
+        );
+        let newest = history.held().parts.back().map(|part| part.first);
+        let path = history.path(newest.context("the log has no file")?);
+        let file = open_private(&path, true)?;
+        Ok(Self {
+            history,
+            file,
+            limits: LIMITS,
+            _locked: state,
+        })
     }
 
     pub fn history(&self) -> Arc<History> {
@@ -622,7 +679,10 @@ impl Writer {
                     held.ids.add(id.clone());
                     held.ids.unsent.insert(id.clone(), *text);
                 }
-                Effect::Started => held.ids.unsent.clear(),
+                Effect::Started => {
+                    held.ids.unsent.clear();
+                    held.ended = false;
+                }
                 _ => {}
             }
         }
@@ -735,6 +795,25 @@ fn list(dir: &Path) -> Result<Vec<u64>> {
     }
     found.sort_unstable();
     Ok(found)
+}
+
+/// Whether the last message is that Jack ended. Reads only the end of the newest file, because there can be
+/// many sessions. False can also mean that this does not tell, and then [`Writer::open`] does.
+pub(super) fn has_ended(dir: &Path) -> Result<bool> {
+    open_folder(dir)?;
+    let Some(first) = list(dir)?.pop() else {
+        return Ok(false);
+    };
+    let mut file = open_private(&dir.join(format!("{first:016}{SUFFIX}")), false)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(1024)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    let last = end.strip_suffix(b"\n");
+    let last = last.and_then(|lines| lines.rsplit(|b| *b == b'\n').next());
+    let last = last.and_then(split);
+    let last = last.and_then(|(_, m)| serde_json::from_slice::<Value>(m).ok());
+    Ok(last.is_some_and(|m| Effect::of(&m["msg"]) == Effect::Stopped))
 }
 
 fn end_of_session(lost: bool, requested: bool) -> Vec<Entry> {
@@ -1088,6 +1167,67 @@ mod tests {
             // Nothing is repaired twice.
             assert_eq!(read(&place.open(LIMITS).unwrap(), 0), all);
         }
+    }
+
+    #[test]
+    fn resume_does_not_give_the_next_jack_a_prompt_of_the_last_one() {
+        let place = Place::new();
+        let mut log = place.create(LIMITS);
+        log.commit(&[started(), prompt("p-1")]).unwrap();
+        let history = log.history();
+        // Jack ends after the prompt is in the log and before it is handed over, and is resumed.
+        history.end();
+        let refused = |id: &str| {
+            let refused = history.hand_over(id, || panic!("{id} was sent"));
+            assert_eq!(refused.unwrap_err().kind, ErrorKind::NotRunning);
+        };
+        refused("p-1");
+        log.commit(&end_of_session(true, false)).unwrap();
+        log.commit(&[started()]).unwrap();
+        refused("p-1");
+        assert!(!*history.in_turn().borrow());
+
+        log.commit(&[prompt("p-2")]).unwrap();
+        let mut sent = 0;
+        history.hand_over("p-2", || sent += 1).unwrap();
+        assert_eq!(sent, 1);
+        assert!(*history.in_turn().borrow());
+        // Not twice either.
+        refused("p-2");
+    }
+
+    #[test]
+    fn resume_knows_whether_jack_ever_answered() {
+        let init = || Entry::jack(r#"{"type":"system","subtype":"init"}"#.into(), Effect::Init);
+        let result = || Entry::jack(r#"{"type":"result"}"#.into(), Effect::Result);
+        let place = Place::new();
+        let mut log = place.create(LIMITS);
+        let answered = |log: &Writer| log.history().has_answers().unwrap();
+        log.commit(&[started(), init(), prompt("p-1"), stopped()])
+            .unwrap();
+        assert!(!answered(&log));
+        log.commit(&[started(), init(), prompt("p-2"), result(), stopped()])
+            .unwrap();
+        assert!(answered(&log));
+        // Only in an earlier part of the session.
+        log.commit(&[started(), init(), prompt("p-3"), stopped()])
+            .unwrap();
+        assert!(answered(&log));
+        drop(log);
+        assert!(answered(&place.open(LIMITS).unwrap()));
+
+        let place = Place::new();
+        let mut log = place.create(LIMITS);
+        log.commit(&[started(), prompt("p-1"), text("a")]).unwrap();
+        assert!(answered(&log));
+
+        // The beginning is gone, and with it perhaps the answers.
+        let place = Place::new();
+        let mut log = place.create(SMALL);
+        while log.history().follow(0).0.oldest == 1 {
+            log.commit(&[started(), init(), stopped()]).unwrap();
+        }
+        assert!(answered(&log));
     }
 
     #[test]

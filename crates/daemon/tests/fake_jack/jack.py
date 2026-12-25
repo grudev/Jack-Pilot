@@ -6,7 +6,9 @@ input is open it answers each prompt with a turn: an `init` message (the first o
 what the script says, and a `result`.
 
 The script is `script.json` beside this program: a list with one entry per turn, each a list of steps.
-A turn without an entry repeats the prompt. The steps:
+A turn without an entry repeats the prompt. The script can also be an object with two such lists: `first`
+for the first Jack of a session, and `resumed` for every later one. With a text as `fails`, each later one
+writes that to standard error and ends at once. The steps:
 
   {"say": "text"}         a message with this text
   {"many": 1000}          this many messages, with their numbers from 0 on as text
@@ -18,9 +20,14 @@ A turn without an entry repeats the prompt. The steps:
   {"ignore_term": true}   from now on SIGTERM does nothing
   {"crash": 9}            death by this signal, in the middle of the turn
   {"exit": 1}             an exit with this code, in the middle of the turn
+  {"unsaved": 0.5}        only as the first: this many seconds before the prompt is in the conversation
   {"background": "text"}  one more `result` after the turn's own, as for work in the background
 
-Every prompt that arrives is added to `received` beside the script, one JSON string per line.
+Like Jack, it keeps each conversation from its first prompt on, in a file in Jack's settings folder. It goes
+on only with one that is there, and begins only one that is not.
+
+Every prompt that arrives is added to `received` beside the script, one JSON string per line. Every Jack
+that runs a session is added to `started`, with its number and whether it goes on with one.
 """
 
 import argparse
@@ -119,6 +126,25 @@ def session(args, files):
             script = json.load(file)
     except FileNotFoundError:
         script = []
+    id = args.session_id or args.resume
+    with open(os.path.join(HERE, "started"), "a+") as file:
+        file.seek(0)
+        later = any(json.loads(line)["session"] == id for line in file)
+        me = {"pid": os.getpid(), "session": id, "resumed": bool(args.resume)}
+        file.write(json.dumps(me) + "\n")
+    if isinstance(script, dict):
+        if later and "fails" in script:
+            sys.exit(script["fails"])
+        script = script["resumed" if later else "first"]
+
+    config = os.environ.get("JACK_CONFIG_DIR") or os.path.expanduser("~/.jack")
+    folder = os.path.join(config, "projects", os.getcwd().replace("/", "-"))
+    os.makedirs(folder, exist_ok=True)
+    conversation = os.path.join(folder, f"{id}.jsonl")
+    if args.resume and not os.path.exists(conversation):
+        sys.exit(f"No conversation found with session ID: {id}")
+    if args.session_id and os.path.exists(conversation):
+        sys.exit(f"Error: Session ID {id} is already in use.")
 
     def terminated(*_):
         result("", "error_during_execution")
@@ -131,7 +157,7 @@ def session(args, files):
             "type": "system",
             "subtype": "init",
             "cwd": os.getcwd(),
-            "session_id": args.session_id or args.resume,
+            "session_id": id,
             # Not in Jack's own message.
             "open_files": files,
             "name": args.name,
@@ -155,9 +181,14 @@ def session(args, files):
         if not text:
             emit({"type": "error", "code": "stdin_skipped", "message": "not a user frame"})
             continue
+        steps = script[turn] if turn < len(script) else [{"say": f"You said: {text}"}]
+        if steps and "unsaved" in steps[0]:
+            time.sleep(steps[0]["unsaved"])
+            steps = steps[1:]
+        with open(conversation, "a") as file:
+            file.write(json.dumps({"type": "user", "text": text}) + "\n")
         if turn > 0:
             init()
-        steps = script[turn] if turn < len(script) else [{"say": f"You said: {text}"}]
         turn += 1
         later = play(steps)
         result(f"turn {turn}")

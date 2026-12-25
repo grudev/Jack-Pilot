@@ -4,7 +4,9 @@
 //! end, the process number still belongs to Jack, and only then does it send a signal.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -21,8 +23,9 @@ use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
 
 use super::children::{Family, Leftover};
 use super::folder::Identity;
-use super::log::{Effect, History, Recorder, Writer};
-use super::{Error, ErrorKind};
+use super::log::{note, Effect, Entry, History, Recorder, Writer};
+use super::{recover, Error, ErrorKind};
+use crate::admin::printable;
 
 /// A line can hold a whole file. A longer one is dropped, because no client could take it. The rest is
 /// for what a frame has around it.
@@ -30,10 +33,15 @@ const LINE_LIMIT: usize = MAX_DAEMON_FRAME - 1024;
 /// How deep a message may be nested. Readers in Rust stop at 128, and the frame is around it.
 const DEPTH: u8 = 120;
 const STDERR_LIMIT: usize = 64 * 1024;
+/// How much of it goes to the log on this Mac if Jack ends at once, in characters.
+const STDERR_NOTED: usize = 1000;
 /// Prompts that wait for the pipe. Jack reads ahead, so normally none does.
 const QUEUE: usize = 16;
 /// How often to look for new child processes while Jack ends.
 const LOOK_WHILE_ENDING: Duration = Duration::from_millis(100);
+
+/// How long Jack's output or its end waits for a change of the note about it.
+const NOTE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// The error of a start in another folder than the one that was checked. A new process can report only
 /// a number, and the system uses this one for much the same: a folder that is no longer what it was.
@@ -133,6 +141,8 @@ struct Shared {
     /// `None` once no more prompts are taken.
     prompts: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     recorder: Recorder,
+    /// Whether Jack has said that it is ready.
+    ready: AtomicBool,
     stderr: Mutex<VecDeque<u8>>,
     stop: watch::Sender<bool>,
     end: watch::Sender<Option<Arc<End>>>,
@@ -149,13 +159,18 @@ pub(super) struct Process {
 }
 
 impl Process {
-    /// Fails with [`REPLACED`] if the command's folder is not `folder`. What Jack writes goes to `log`.
-    /// Needs a Tokio runtime.
+    /// Fails with [`REPLACED`] if the command's folder is not `folder`. What Jack writes goes to `log`,
+    /// after `started`. `dir` is the session's own folder. After an error Jack does not run, and nothing
+    /// is in the log.
+    ///
+    /// Waits for the disk, and needs a Tokio runtime.
     pub fn spawn(
         command: std::process::Command,
         folder: Identity,
         times: Times,
-        log: Writer,
+        mut log: Writer,
+        started: &Entry,
+        dir: &Path,
     ) -> std::io::Result<Self> {
         let mut command = Command::from(command);
         command
@@ -186,23 +201,48 @@ impl Process {
         let stdin = child.stdin.take().ok_or_else(missing)?;
         let stdout = child.stdout.take().ok_or_else(missing)?;
         let stderr = child.stderr.take().ok_or_else(missing)?;
+        // Before anyone can give it a prompt.
+        let noted = recover::write_down(dir, pid).and_then(|()| log.commit([started]));
+        if let Err(e) = noted {
+            // SAFETY: only sends a signal, to a child that nobody has waited for.
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            let mut said = Vec::new();
+            tokio::runtime::Handle::current().block_on(async {
+                let _ = child.wait().await;
+                // It may have ended by itself, and then this says why.
+                let mut stderr = stderr.take(STDERR_LIMIT as u64);
+                let _ = timeout(times.settle, stderr.read_to_end(&mut said)).await;
+            });
+            let said = shorten(&String::from_utf8_lossy(&said));
+            return Err(std::io::Error::other(format!("{e:#}; it said: {said}")));
+        }
 
         let (prompts, queue) = mpsc::channel(QUEUE);
         let shared = Arc::new(Shared {
             prompts: Mutex::new(Some(prompts)),
             recorder: Recorder::new(log),
+            ready: AtomicBool::new(false),
             stderr: Mutex::default(),
             stop: watch::Sender::new(false),
             end: watch::Sender::new(None),
         });
         let reader = shared.clone();
+        let (dir, reader_dir) = (dir.to_path_buf(), dir.to_path_buf());
         let parts = Parts {
+            dir,
             // Before anyone can ask for the end, so that no request is missed.
             stop: shared.stop.subscribe(),
             stdin: tokio::spawn(write(stdin, queue)),
             stdout: tokio::spawn(async move {
                 let mut lines = Lines::new(stdout, LINE_LIMIT);
+                let mut dir = Some(reader_dir);
                 while let Some((line, effect)) = lines.next().await {
+                    // If `jack` is a script, it can have become another program since its start. Now it is
+                    // the one that stays.
+                    if let Some(dir) = dir.take_if(|_| effect == Effect::Init) {
+                        reader.ready.store(true, Ordering::Relaxed);
+                        on_disk(dir, recover::renew).await;
+                    }
                     reader.recorder.jack(line.into_msg(&effect), effect).await;
                 }
             }),
@@ -264,7 +304,13 @@ impl Process {
     }
 
     pub fn stderr(&self) -> String {
-        let mut tail = lock(&self.shared.stderr);
+        self.shared.stderr()
+    }
+}
+
+impl Shared {
+    fn stderr(&self) -> String {
+        let mut tail = lock(&self.stderr);
         String::from_utf8_lossy(tail.make_contiguous()).into_owned()
     }
 }
@@ -449,7 +495,20 @@ async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Vec<u8>>) {
     }
 }
 
+/// Changes the note about Jack. If the disk does not take it, the session goes on without it.
+async fn on_disk(dir: PathBuf, change: fn(&Path) -> anyhow::Result<()>) {
+    let changed = tokio::task::spawn_blocking(move || change(&dir));
+    let why = match timeout(NOTE_PATIENCE, changed).await {
+        Ok(Ok(Err(e))) => format!("{e:#}"),
+        Err(_) => "the disk is too slow".into(),
+        Ok(_) => return,
+    };
+    note(&format!("the note about a Jack is not up to date: {why}"));
+}
+
 struct Parts {
+    /// The session's own folder.
+    dir: PathBuf,
     stop: watch::Receiver<bool>,
     stdin: JoinHandle<()>,
     stdout: JoinHandle<()>,
@@ -474,6 +533,9 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
         }
     };
     let asked = *shared.stop.borrow();
+    if asked && status.is_none() {
+        on_disk(parts.dir.clone(), recover::stopping).await;
+    }
 
     // Without the sender and the writer, Jack's standard input is closed. The writer may be stuck in
     // the middle of a line; Jack skips a line that it cannot read.
@@ -512,6 +574,17 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
         leftovers = family.left();
     }
 
+    if !asked && !shared.ready.load(Ordering::Relaxed) {
+        // Nothing else says why. The reason comes last, after what Jack always says.
+        let id = parts.dir.file_name().unwrap_or_default().to_string_lossy();
+        let how = status
+            .as_ref()
+            .map_or("unknown".into(), ToString::to_string);
+        let said = shorten(&shared.stderr());
+        note(&format!(
+            "the Jack of session {id} ended before it was ready ({how}): {said}"
+        ));
+    }
     let in_turn = shared.recorder.end(asked).await;
     shared.end.send_replace(Some(Arc::new(End {
         asked,
@@ -519,6 +592,16 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
         status: status.ok(),
         leftovers,
     })));
+}
+
+/// The end of a text, on one line and safe for a terminal.
+fn shorten(text: &str) -> String {
+    let text = text.trim();
+    let cut = text.char_indices().rev().nth(STDERR_NOTED - 1);
+    match cut {
+        Some((at @ 1.., _)) => format!("... {}", printable(&text[at..])),
+        _ => printable(text),
+    }
 }
 
 /// `None` if Jack still runs after this time.

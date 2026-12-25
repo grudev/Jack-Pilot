@@ -1,4 +1,5 @@
-//! What clients ask for on a control connection: the projects, and to list, start, name and stop sessions.
+//! What clients ask for on a control connection: the projects, and to list, start, resume, name
+//! and stop sessions.
 //!
 //! What changes something is in the audit log first, with the device that asked. If that fails, it does not
 //! happen. A client names a project by a name from the list and a session by its id, and never a path.
@@ -136,6 +137,7 @@ async fn answer(message: &str, manager: &Manager, device: Device) -> ControlMess
 /// The details are only for the log on this Mac, and only if something there needs a look.
 fn refusal(e: &Error) -> ControlResult {
     if let ErrorKind::CannotStart
+    | ErrorKind::OldJackRuns
     | ErrorKind::FolderReplaced
     | ErrorKind::NotRecorded
     | ErrorKind::Unreadable = e.kind
@@ -214,10 +216,24 @@ async fn carry_out(
             session.stop(recorded).await?;
             Ok(ControlResult::Stopped)
         }
-        // Not `busy`, which would mean that a later try can work.
-        ControlOp::ResumeSession { .. } => {
-            let what = "this daemon cannot resume a session yet";
-            Ok(error(error_code::UNKNOWN_OP, what))
+        // If it runs already, that is what the client wants to hear, whoever resumed it.
+        ControlOp::ResumeSession { session } => {
+            let id = known(&session)?;
+            let resume = move |session: &Session| {
+                let (id, name) = (session.id().to_string(), session.name());
+                let session = audit::Session {
+                    id: &id,
+                    name: &name,
+                };
+                record(&this, &device, Action::Resumed { session })
+            };
+            let session = manager.resume(id, resume).await?;
+            for warning in session.warnings() {
+                note(&printable(warning));
+            }
+            let this = manager.clone();
+            let session = blocking(move || Ok(info(&this, &session))).await?;
+            Ok(ControlResult::Resumed { session })
         }
     }
 }

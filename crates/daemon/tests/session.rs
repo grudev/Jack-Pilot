@@ -3,8 +3,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 /// Names the folder for the test in a process of its own.
 const CHILD_DIR: &str = "JACK_PILOT_SESSION_TEST_DIR";
+const PROJECT: &str = "jack-pilot-probe";
 
 /// Answers everything with a short text, after a second.
 fn slow_model() -> String {
@@ -77,22 +78,30 @@ fn real_jack() -> PathBuf {
         .expect("jack is not installed")
 }
 
-/// The same fixed folder as in the launcher's tests, so that Jack's list gets only one entry.
-fn probe_folder() -> PathBuf {
-    let folder = std::env::temp_dir().join("jack-pilot-probe");
-    if let Ok(meta) = std::fs::symlink_metadata(&folder) {
-        assert!(meta.is_dir(), "{} is not a folder", folder.display());
-        std::fs::remove_dir_all(&folder).unwrap();
+/// Makes a home folder and a temporary folder for the process that runs Jack, both in `dir`. In the second
+/// one is the project, and only the Jack of this home trusts it.
+fn own_home(dir: &Path) -> (PathBuf, PathBuf) {
+    let dir = dir.canonicalize().unwrap();
+    let (home, tmp) = (dir.join("home"), dir.join("tmp"));
+    let (jack, project) = (home.join(".jack"), tmp.join(PROJECT));
+    let mut private = std::fs::DirBuilder::new();
+    private.mode(0o700).recursive(true);
+    for folder in [&jack, &project] {
+        private.create(folder).unwrap();
     }
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&folder)
-        .unwrap();
-    let mut trust = Command::new(real_jack());
-    trust.arg("--trust-workspace").current_dir(&folder);
-    let trust = trust.stdin(Stdio::null()).output().unwrap();
-    assert!(trust.status.success());
-    folder.canonicalize().unwrap()
+    let trusted = json!([project]).to_string();
+    std::fs::write(jack.join("trusted-workspaces.json"), trusted).unwrap();
+    (home, tmp)
+}
+
+/// The project, if this process has its home and its temporary folder in `dir`. Otherwise it ends here,
+/// before Jack could write into the home folder of a person.
+fn probe_folder(dir: &Path) -> PathBuf {
+    let dir = dir.canonicalize().unwrap();
+    let (home, tmp) = (std::env::home_dir().unwrap(), std::env::temp_dir());
+    assert_eq!((&home, &tmp), (&dir.join("home"), &dir.join("tmp")));
+    assert!(std::env::var_os("JACK_CONFIG_DIR").is_none());
+    tmp.join(PROJECT)
 }
 
 async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
@@ -144,21 +153,24 @@ async fn real_jack_session() {
         let mut mark = Command::new("/usr/bin/xattr");
         mark.args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"]);
         assert!(mark.arg(dir.path()).status().unwrap().success());
+        let (home, tmp) = own_home(dir.path());
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "real_jack_session", "--ignored", "--nocapture"])
             .env(CHILD_DIR, dir.path())
+            .env("HOME", home)
+            .env("TMPDIR", tmp)
             .env("JACK_BASE_URL", slow_model())
             .env("JACK_MODEL", "scripted")
             // Nothing from a test belongs in the user's long-term memory.
             .env("JACK_MEMORY", "off");
-        for other in ["JACK_PROVIDER", "JACK_API_KEY"] {
+        for other in ["JACK_CONFIG_DIR", "JACK_PROVIDER", "JACK_API_KEY"] {
             run.env_remove(other);
         }
         assert!(run.status().unwrap().success());
         return;
     };
+    let folder = probe_folder(dir.as_ref());
     let mut state = State::open(dir.as_ref()).unwrap();
-    let folder = probe_folder();
     let mut config = state.config().clone();
     config.projects = vec![folder.clone()];
     state.set_config(config).unwrap();

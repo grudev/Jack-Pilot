@@ -1,17 +1,19 @@
 //! Jack's sessions. The daemon owns their processes, so a session does not notice whether a phone is
 //! connected. If the daemon itself ends, however it ends, the system closes Jack's standard input,
-//! and Jack ends after the turns it already has.
+//! and Jack ends after the turns it already has. `recover.rs` ends it sooner if the session goes on.
 //!
 //! What happens in a session is numbered and on disk before anyone sees it, see `log.rs`. [`serve()`] shows
 //! it to a client and takes its messages.
 
 mod children;
+mod conversation;
 mod folder;
 mod log;
 mod manager;
 mod name;
 mod process;
 mod project;
+mod recover;
 #[cfg(test)]
 mod replay_tests;
 mod serve;
@@ -42,6 +44,8 @@ pub enum ErrorKind {
     /// Another folder took its place while the session was starting. Jack did not run.
     FolderReplaced,
     CannotStart,
+    /// The last Jack of this session may still be at work, and two must never share one.
+    OldJackRuns,
     /// Not usable as the name of a session, for this reason.
     BadName(&'static str),
     /// Another open session has this name, or is just getting it.
@@ -77,6 +81,7 @@ impl ErrorKind {
             // There is no code of their own for these. All of them can be over at the next try.
             Self::FolderReplaced
             | Self::CannotStart
+            | Self::OldJackRuns
             | Self::NameTaken
             | Self::TooMany
             | Self::Busy
@@ -113,6 +118,7 @@ impl fmt::Display for Error {
             ErrorKind::FolderNotTrusted => "Jack does not trust this folder",
             ErrorKind::FolderReplaced => "the folder was replaced during the start",
             ErrorKind::CannotStart => "Jack could not be started",
+            ErrorKind::OldJackRuns => "the last Jack of this session may still be running",
             ErrorKind::BadName(why) => why,
             ErrorKind::NameTaken => "another open session has this name",
             ErrorKind::TooMany => "too many sessions are open; stop one first",
