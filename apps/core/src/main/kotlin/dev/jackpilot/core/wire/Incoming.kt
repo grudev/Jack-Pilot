@@ -27,7 +27,7 @@ internal fun Incoming<WireMessage>.toJson(): JsonObject = when (this) {
 }
 
 /**
- * [read] gets the first of the fields [tags] that names a type, and that name. It returns null for a
+ * [read] gets the first of the fields [tags] that is there, and the name in it. It returns null for a
  * name it does not know.
  */
 internal fun <T : Any> readTagged(
@@ -35,8 +35,8 @@ internal fun <T : Any> readTagged(
     vararg tags: String,
     read: Fields.(tag: String, name: String) -> T?,
 ): Incoming<T> {
-    val (tag, name) = tags.firstNotNullOfOrNull { tag -> textOrNull(raw[tag])?.let { tag to it } }
-        ?: throw WireException("no type")
+    val tag = tags.firstOrNull { it in raw } ?: throw WireException("no type")
+    val name = textOrNull(raw[tag]) ?: throw WireException("the type is not a string")
     Fields(raw).read(tag, name)?.let { return Incoming.Known(it) }
     val answersRequest = tag == "op" || tag == "result"
     return Incoming.Unknown(raw, if (answersRequest) numberOrNull(raw["id"]) else null)

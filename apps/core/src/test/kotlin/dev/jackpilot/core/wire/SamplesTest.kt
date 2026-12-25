@@ -229,6 +229,11 @@ class SamplesTest {
         "pilot_message.turn_lost.json" to Known(PilotMessage.TurnLost),
         "pilot_message.session_started.json" to Known(PilotMessage.SessionStarted(resumed = true)),
         "pilot_message.session_stopped.json" to Known(PilotMessage.SessionStopped(requested = true)),
+        "pilot_message.line_dropped.json" to Known(
+            PilotMessage.LineDropped(DropReason.TOO_LONG, bytes = 20_000_000, was = DroppedType.RESULT),
+        ),
+        "pilot_message.line_dropped.no_was.json" to
+            Known(PilotMessage.LineDropped(DropReason.NOT_UTF8, bytes = 12, was = null)),
         "pilot_message.unknown.json" to
             unknown("""{"type": "pilot_from_the_future", "detail": "example"}"""),
     )

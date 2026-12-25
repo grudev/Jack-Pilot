@@ -6,10 +6,10 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use jack_pilot_proto::wire::{
-    error_code, resolved_by, AgentFrame, ClientFrame, ControlEvent, ControlHello, ControlLink,
-    ControlMessage, ControlOp, ControlReply, ControlRequest, ControlResult, Decision, Incoming,
-    PairReply, PairRequest, PendingRequest, PermissionRequest, PilotMessage, Question,
-    QuestionOption, QuestionRequest, SessionInfo, Tagged,
+    drop_reason, dropped_type, error_code, resolved_by, AgentFrame, ClientFrame, ControlEvent,
+    ControlHello, ControlLink, ControlMessage, ControlOp, ControlReply, ControlRequest,
+    ControlResult, Decision, Incoming, PairReply, PairRequest, PendingRequest, PermissionRequest,
+    PilotMessage, Question, QuestionOption, QuestionRequest, SessionInfo, Tagged,
 };
 use jack_pilot_proto::{Fingerprint, PairingCode, PROTO};
 use serde::de::DeserializeOwned;
@@ -545,6 +545,22 @@ fn pilot_messages() -> Samples<Incoming<PilotMessage>> {
             Known(PilotMessage::SessionStopped { requested: true }),
         ),
         (
+            "pilot_message.line_dropped.json",
+            Known(PilotMessage::LineDropped {
+                why: drop_reason::TOO_LONG.into(),
+                bytes: 20_000_000,
+                was: Some(dropped_type::RESULT.into()),
+            }),
+        ),
+        (
+            "pilot_message.line_dropped.no_was.json",
+            Known(PilotMessage::LineDropped {
+                why: drop_reason::NOT_UTF8.into(),
+                bytes: 12,
+                was: None,
+            }),
+        ),
+        (
             "pilot_message.unknown.json",
             unknown(json!({"type": "pilot_from_the_future", "detail": "example"})),
         ),
@@ -701,6 +717,7 @@ variants!(PilotMessage, pilot_message, PILOT_MESSAGES, {
     PilotMessage::TurnLost => "pilot_turn_lost",
     PilotMessage::SessionStarted { .. } => "pilot_session_started",
     PilotMessage::SessionStopped { .. } => "pilot_session_stopped",
+    PilotMessage::LineDropped { .. } => "pilot_line_dropped",
 });
 
 /// The known samples of a family, which must also have an unknown one.

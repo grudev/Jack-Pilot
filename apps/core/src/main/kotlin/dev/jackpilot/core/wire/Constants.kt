@@ -39,3 +39,25 @@ object ResolvedBy {
     /** The daemon itself, because nobody could answer any more. Always a `deny` or `declined`. */
     const val DAEMON = "@daemon"
 }
+
+/**
+ * Values of `why` in [PilotMessage.LineDropped]. The list is open: with an unknown one, still show
+ * that something is missing, just not why.
+ */
+object DropReason {
+    /** Over the limit for one line. */
+    const val TOO_LONG = "too_long"
+    const val NOT_UTF8 = "not_utf8"
+
+    /** Not a JSON object, one that a client could not read, or one that poses as the daemon's own. */
+    const val NOT_A_MESSAGE = "not_a_message"
+}
+
+/** Values of `was` in [PilotMessage.LineDropped]. Treat an unknown one like an absent one. */
+object DroppedType {
+    /** A turn began. */
+    const val INIT = "init"
+
+    /** The turn is over, and nothing else will say so. */
+    const val RESULT = "result"
+}

@@ -37,6 +37,24 @@ sealed interface PilotMessage : WireMessage {
         }
     }
 
+    /**
+     * Jack wrote a line that cannot be passed on, and its text is gone. Show that something is
+     * missing here.
+     *
+     * @property why one of [DropReason], or one that this build does not know
+     * @property bytes the length of the line
+     * @property was one of [DroppedType], or one that this build does not know. Null for a line that
+     * does not begin or end a turn, and when the daemon could not tell.
+     */
+    data class LineDropped(val why: String, val bytes: Long, val was: String? = null) : PilotMessage {
+        override fun toJson() = buildJsonObject {
+            put("type", "pilot_line_dropped")
+            put("why", why)
+            put("bytes", bytes)
+            was?.let { put("was", it) }
+        }
+    }
+
     companion object {
         /**
          * Reads `msg` of a frame. Null means that the message is Jack's own.
@@ -52,6 +70,8 @@ sealed interface PilotMessage : WireMessage {
                     "pilot_turn_lost" -> TurnLost
                     "pilot_session_started" -> SessionStarted(flag("resumed"))
                     "pilot_session_stopped" -> SessionStopped(flag("requested"))
+                    "pilot_line_dropped" ->
+                        LineDropped(text("why"), number("bytes"), optionalText("was"))
                     else -> null
                 }
             }

@@ -58,8 +58,8 @@
 //!
 //! **Rules for all messages:**
 //! - Receivers read messages as [`Incoming`], and ignore types and fields they do not know.
-//! - `id` numbers, `seq`, `ts` and `timeout_ms` stay below 2^53, so that every JSON reader can hold
-//!   them exactly.
+//! - `id` numbers, `seq`, `ts`, `timeout_ms` and `bytes` stay below 2^53, so that every JSON reader
+//!   can hold them exactly.
 //! - Senders never repeat a key in an object. A receiver takes the last one or refuses the message.
 //! - The size limits, [`crate::MAX_CLIENT_FRAME`] and [`crate::MAX_DAEMON_FRAME`], apply to the raw
 //!   message, before it is decoded.
@@ -126,7 +126,27 @@ pub mod resolved_by {
     pub const DAEMON: &str = "@daemon";
 }
 
-/// The fields that can name a message's type, each with the names this build knows.
+/// Values of `why` in [`PilotMessage::LineDropped`]. The list is open: with an unknown one, a client
+/// still says that something is missing, just not why.
+pub mod drop_reason {
+    /// Over the limit for one line.
+    pub const TOO_LONG: &str = "too_long";
+    pub const NOT_UTF8: &str = "not_utf8";
+    /// Not a JSON object, one that a client could not read, or one that poses as the daemon's own.
+    pub const NOT_A_MESSAGE: &str = "not_a_message";
+}
+
+/// Values of `was` in [`PilotMessage::LineDropped`]. The list is open: treat an unknown one like an
+/// absent one.
+pub mod dropped_type {
+    /// Jack's `system` message with the subtype `init`: a turn began.
+    pub const INIT: &str = "init";
+    /// Jack's `result`: the turn is over, and nothing else will say so.
+    pub const RESULT: &str = "result";
+}
+
+/// The fields that can name a message's type, each with the names this build knows. The first one
+/// that is there counts.
 pub type Tags = &'static [(&'static str, &'static [&'static str])];
 
 /// A message family whose JSON names its own type.
@@ -148,9 +168,17 @@ pub enum Incoming<T> {
 fn tag<T: Tagged>(
     raw: &Map<String, Value>,
 ) -> Option<(&'static str, &str, &'static [&'static str])> {
-    T::TAGS
+    let (key, name, known) = T::TAGS
         .iter()
-        .find_map(|(key, known)| Some((*key, raw.get(*key)?.as_str()?, *known)))
+        .find_map(|(key, known)| Some((*key, raw.get(*key)?, *known)))?;
+    Some((key, name.as_str()?, known))
+}
+
+/// For a part that names its own type, inside a message that serde reads through a buffer of its own:
+/// one with `flatten` or `untagged`. From that buffer serde also takes a number for the name, as the
+/// position of the variant: `"op": 0` for the first one. From a [`Value`] it does not.
+fn by_name<'de, D: Deserializer<'de>, T: DeserializeOwned>(deserializer: D) -> Result<T, D::Error> {
+    T::deserialize(Value::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
 impl<T: Tagged> Incoming<T> {
@@ -173,7 +201,8 @@ impl<T: Tagged> Incoming<T> {
 impl<'de, T: Tagged> Deserialize<'de> for Incoming<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Map::deserialize(deserializer)?;
-        if tag::<T>(&raw).is_some_and(|(_, name, known)| !known.contains(&name)) {
+        let (_, name, known) = tag::<T>(&raw).ok_or_else(|| D::Error::custom("no type"))?;
+        if !known.contains(&name) {
             return Ok(Self::Unknown(raw));
         }
         T::deserialize(Value::Object(raw))
@@ -227,7 +256,7 @@ pub enum ControlHello {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
     pub id: u64,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "by_name")]
     pub op: ControlOp,
 }
 
@@ -275,10 +304,12 @@ pub enum ControlOp {
 #[serde(untagged)]
 pub enum ControlMessage {
     /// Has `type`.
+    #[serde(deserialize_with = "by_name")]
     Link(ControlLink),
     /// Has `result`, and the `id` of the request.
     Reply(ControlReply),
     /// Has `event`.
+    #[serde(deserialize_with = "by_name")]
     Event(ControlEvent),
 }
 
@@ -319,7 +350,7 @@ pub enum ControlEvent {
 pub struct ControlReply {
     /// The request this answers.
     pub id: u64,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "by_name")]
     pub result: ControlResult,
 }
 
@@ -607,6 +638,19 @@ pub enum PilotMessage {
     /// Jack no longer runs. `requested` is false when it ended by itself.
     #[serde(rename = "pilot_session_stopped")]
     SessionStopped { requested: bool },
+    /// Jack wrote a line that cannot be passed on, and its text is gone. A client shows that something
+    /// is missing here.
+    #[serde(rename = "pilot_line_dropped")]
+    LineDropped {
+        /// See [`drop_reason`].
+        why: String,
+        /// The length of the line.
+        bytes: u64,
+        /// What the line was, if that says where a turn begins or ends: see [`dropped_type`]. Absent
+        /// for any other line, and when the daemon could not tell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was: Option<String>,
+    },
 }
 
 impl Tagged for PilotMessage {
@@ -617,6 +661,7 @@ impl Tagged for PilotMessage {
             "pilot_turn_lost",
             "pilot_session_started",
             "pilot_session_stopped",
+            "pilot_line_dropped",
         ],
     )];
 }
@@ -624,7 +669,7 @@ impl Tagged for PilotMessage {
 impl PilotMessage {
     /// The value for `msg` in a frame.
     pub fn to_msg(&self) -> Value {
-        serde_json::to_value(self).expect("strings and booleans always encode")
+        serde_json::to_value(self).expect("plain fields always encode")
     }
 
     /// Reads `msg` from a frame. `None` means that the message is Jack's own.
@@ -673,8 +718,142 @@ mod tests {
         fails::<ClientFrame>(r#"{"type":7}"#);
         fails::<ClientFrame>("[]");
 
-        let bad = serde_json::json!({"type": "pilot_prompt", "id": "p1"});
-        assert!(PilotMessage::from_msg(&bad).unwrap().is_err());
+        for bad in [
+            serde_json::json!({"type": "pilot_prompt", "id": "p1"}),
+            serde_json::json!({"type": "pilot_line_dropped", "bytes": 12}),
+            serde_json::json!({"type": "pilot_line_dropped", "why": 1, "bytes": 12}),
+            serde_json::json!({"type": "pilot_line_dropped", "why": "not_utf8", "bytes": -1}),
+        ] {
+            assert!(
+                PilotMessage::from_msg(&bad).unwrap().is_err(),
+                "accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_line_can_have_a_reason_from_the_future() {
+        let msg = serde_json::json!({
+            "type": "pilot_line_dropped", "why": "later", "bytes": 12, "was": "later",
+        });
+        let expected = PilotMessage::LineDropped {
+            why: "later".into(),
+            bytes: 12,
+            was: Some("later".into()),
+        };
+        let read = PilotMessage::from_msg(&msg).unwrap().unwrap();
+        assert_eq!(read, Incoming::Known(expected));
+    }
+
+    /// Puts other values in the field `key` of a valid message, among them the position of every type.
+    fn refuses_a_type_without_a_name<T: DeserializeOwned + fmt::Debug>(key: &str, json: &str) {
+        let mut message: Value = serde_json::from_str(json).unwrap();
+        serde_json::from_str::<T>(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        let name = message[key].take();
+        let mut others: Vec<Value> = (0..20).map(Value::from).collect();
+        others.extend([
+            Value::Null,
+            true.into(),
+            serde_json::json!([name]),
+            serde_json::json!({name.as_str().unwrap(): null}),
+        ]);
+        for other in others {
+            message[key] = other;
+            let text = message.to_string();
+            assert!(serde_json::from_str::<T>(&text).is_err(), "accepted {text}");
+            assert!(
+                serde_json::from_value::<T>(message.clone()).is_err(),
+                "accepted {text} as a value"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_is_a_name_and_not_a_number() {
+        // Has the fields of every type, so that no other missing field can be the reason.
+        const ALL: &str = r#""id":1,"proto":1,"client":"c","daemon_name":"d","reason":"r","project":"p","name":"n","projects":[],"sessions":[],"addrs":[],"code":"busy","message":"m","request_id":"r1","tool":"t","input":{},"timeout_ms":1,"seq":1,"ts":1,"oldest_seq":1,"running":true,"questions":[],"decision":"deny","by":"@mac","declined":true,"answers":{},"ref":"a1","msg":{},"text":"t","resumed":true,"requested":true,"why":"too_long","bytes":1"#;
+        let info =
+            r#"{"session":"s1","name":"n","project":"p","started_at":1,"running":true,"seq":1}"#;
+        // `id` is a number on a control connection and a text elsewhere, and `session` can be either.
+        let with = |tag: &str, session: &str| format!(r#"{{{tag},"session":{session},{ALL}}}"#);
+        let plain = |tag: &str| with(tag, r#""s1""#).replace(r#""id":1"#, r#""id":"p1""#);
+
+        let reply = plain(r#""type":"confirming""#);
+        refuses_a_type_without_a_name::<PairReply>("type", &reply);
+        refuses_a_type_without_a_name::<Incoming<PairReply>>("type", &reply);
+
+        let hello = plain(r#""type":"hello""#);
+        refuses_a_type_without_a_name::<ControlHello>("type", &hello);
+        refuses_a_type_without_a_name::<ClientFrame>("type", &hello);
+        refuses_a_type_without_a_name::<Incoming<ClientFrame>>("type", &hello);
+
+        let request = with(r#""op":"list_projects""#, r#""s1""#);
+        refuses_a_type_without_a_name::<ControlOp>("op", &request);
+        refuses_a_type_without_a_name::<ControlRequest>("op", &request);
+        refuses_a_type_without_a_name::<Incoming<ControlRequest>>("op", &request);
+
+        let link = with(r#""type":"ready""#, info);
+        refuses_a_type_without_a_name::<ControlLink>("type", &link);
+        refuses_a_type_without_a_name::<ControlMessage>("type", &link);
+        refuses_a_type_without_a_name::<Incoming<ControlMessage>>("type", &link);
+        for session in [r#""s1""#, info] {
+            let reply = with(r#""result":"stopped""#, session);
+            refuses_a_type_without_a_name::<ControlResult>("result", &reply);
+            refuses_a_type_without_a_name::<ControlReply>("result", &reply);
+            refuses_a_type_without_a_name::<ControlMessage>("result", &reply);
+            refuses_a_type_without_a_name::<Incoming<ControlMessage>>("result", &reply);
+        }
+        let event = with(r#""event":"addresses""#, info);
+        refuses_a_type_without_a_name::<ControlEvent>("event", &event);
+        refuses_a_type_without_a_name::<ControlMessage>("event", &event);
+        refuses_a_type_without_a_name::<Incoming<ControlMessage>>("event", &event);
+
+        let frame = plain(r#""type":"frame""#);
+        refuses_a_type_without_a_name::<AgentFrame>("type", &frame);
+        refuses_a_type_without_a_name::<Incoming<AgentFrame>>("type", &frame);
+
+        let pending = plain(r#""type":"permission_request""#);
+        refuses_a_type_without_a_name::<PendingRequest>("type", &pending);
+        refuses_a_type_without_a_name::<Incoming<PendingRequest>>("type", &pending);
+
+        let own = plain(r#""type":"pilot_turn_lost""#);
+        refuses_a_type_without_a_name::<PilotMessage>("type", &own);
+        refuses_a_type_without_a_name::<Incoming<PilotMessage>>("type", &own);
+    }
+
+    #[test]
+    fn a_nested_type_is_a_name_and_not_a_number() {
+        let ready = |kind: &str| {
+            let json = format!(
+                r#"{{"type":"ready","proto":1,"session":"s1","seq":1,"oldest_seq":1,"running":true,"pending":[{{"type":{kind},"request_id":"r1","timeout_ms":1,"seq":1,"questions":[]}}]}}"#
+            );
+            serde_json::from_str::<Incoming<AgentFrame>>(&json)
+        };
+        assert!(ready(r#""question_request""#).is_ok());
+        for kind in ["0", "1", "null"] {
+            assert!(ready(kind).is_err(), "accepted {kind}");
+        }
+    }
+
+    #[test]
+    fn the_first_field_that_can_name_a_control_message_has_to() {
+        for json in [
+            r#"{"type":0,"result":"stopped","id":1}"#,
+            r#"{"type":null,"result":"later","id":1}"#,
+            r#"{"result":5,"event":"addresses","addrs":[],"id":1}"#,
+            r#"{"type":"ready","result":5,"id":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Incoming<ControlMessage>>(json).is_err(),
+                "accepted {json}"
+            );
+        }
+        // After it, such a field is like any other that this build does not know.
+        let json = r#"{"type":"ready","proto":1,"result":5}"#;
+        assert_eq!(
+            serde_json::from_str::<Incoming<ControlMessage>>(json).unwrap(),
+            Incoming::Known(ControlMessage::Link(ControlLink::Ready { proto: 1 }))
+        );
     }
 
     #[test]

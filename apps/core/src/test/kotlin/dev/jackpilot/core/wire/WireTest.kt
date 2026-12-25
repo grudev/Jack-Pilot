@@ -70,8 +70,41 @@ class WireTest {
         assertRefused(ready(pending = """[{"type":"permission_request","request_id":"r1"}]"""), AgentFrame::decode)
         assertRefused(ready(pending = "[7]"), AgentFrame::decode)
         assertRefused(ready(pending = "null"), AgentFrame::decode)
-        val prompt = parseObject("""{"type":"pilot_prompt","id":"p1"}""")
-        assertFailsWith<WireException> { PilotMessage.fromMsg(prompt) }
+        val own = listOf(
+            """{"type":"pilot_prompt","id":"p1"}""",
+            """{"type":"pilot_line_dropped","bytes":12}""",
+            """{"type":"pilot_line_dropped","why":1,"bytes":12}""",
+            """{"type":"pilot_line_dropped","why":"not_utf8","bytes":-1}""",
+        )
+        for (text in own) assertRefused(text) { PilotMessage.fromMsg(parseObject(it)) }
+    }
+
+    @Test
+    fun `a dropped line can have a reason from the future`() {
+        val msg = parseObject("""{"type":"pilot_line_dropped","why":"later","bytes":12,"was":"later"}""")
+        assertEquals(Known(PilotMessage.LineDropped("later", 12, "later")), PilotMessage.fromMsg(msg))
+    }
+
+    @Test
+    fun `a type that is not a string is an error`() {
+        for (type in listOf("0", "1", "null", "true", "[\"hello\"]", "{\"hello\":null}")) {
+            assertRefused("""{"type":$type}""", PairReply::decode)
+            assertRefused("""{"type":$type,"proto":1,"client":"My Android"}""", ControlHello::decode)
+            assertRefused("""{"op":$type,"id":1}""", ControlRequest::decode)
+            assertRefused("""{"type":$type,"proto":1}""", ControlMessage::decode)
+            assertRefused("""{"result":$type,"id":1,"projects":[]}""", ControlMessage::decode)
+            assertRefused("""{"event":$type,"addrs":[]}""", ControlMessage::decode)
+            assertRefused("""{"type":$type,"proto":1,"client":"My Android"}""", ClientFrame::decode)
+            assertRefused("""{"type":$type,"seq":1,"ts":1,"msg":{}}""", AgentFrame::decode)
+            val question = """{"type":$type,"request_id":"r1","timeout_ms":1,"seq":1,"questions":[]}"""
+            assertRefused(ready(pending = "[$question]"), AgentFrame::decode)
+        }
+        // The first field that can name a control message has to.
+        assertRefused("""{"type":0,"result":"stopped","id":1}""", ControlMessage::decode)
+        assertRefused("""{"type":null,"result":"later","id":1}""", ControlMessage::decode)
+        assertRefused("""{"result":5,"event":"addresses","addrs":[],"id":1}""", ControlMessage::decode)
+        val link = ControlMessage.decode("""{"type":"ready","proto":1,"result":5}""")
+        assertEquals(Known(ControlLink.Ready(1)), link)
     }
 
     private fun ready(seq: String = "1", running: String = "true", pending: String = "[]") =
