@@ -1,0 +1,41 @@
+package dev.jackpilot.core.wire
+
+/** Paths of the WebSocket request. */
+object WirePath {
+    /** On the pairing port. The other paths are on the main port. */
+    const val PAIR = "/pair"
+    const val CONTROL = "/control"
+
+    /** Null if no session can have this id, so that nothing in a path is ever escaped. */
+    fun session(id: String): String? {
+        val plain = id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "-_" }
+        return if (plain && id.isNotEmpty()) "/session/$id" else null
+    }
+}
+
+/**
+ * Values of `code` in an error. The list is open: treat an unknown code as a plain failure and show
+ * the message. What each one means is in `fixtures/README.md`.
+ */
+object ErrorCode {
+    const val PROTO_MISMATCH = "proto_mismatch"
+    const val BAD_FRAME = "bad_frame"
+    const val TOO_LARGE = "too_large"
+    const val UNKNOWN_OP = "unknown_op"
+    const val NO_SUCH_PROJECT = "no_such_project"
+    const val NO_SUCH_SESSION = "no_such_session"
+    const val NOT_RUNNING = "not_running"
+    const val BUSY = "busy"
+
+    /** Show it as "already answered", not as a failure. */
+    const val NOT_PENDING = "not_pending"
+}
+
+/** Values of `by` that are not the name of a device. No device name starts with `@`. */
+object ResolvedBy {
+    /** The person at the Mac. */
+    const val MAC = "@mac"
+
+    /** The daemon itself, because nobody could answer any more. Always a `deny` or `declined`. */
+    const val DAEMON = "@daemon"
+}

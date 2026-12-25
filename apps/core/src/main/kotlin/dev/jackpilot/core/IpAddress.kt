@@ -59,3 +59,20 @@ private fun ipv6Groups(text: String, ipv4AtEnd: Boolean): ByteArray? {
     }
     return bytes
 }
+
+/** The form the daemon writes. Java's own form of an IPv6 address has every zero in it. */
+internal fun formatIpAddress(address: InetAddress): String {
+    val bytes = address.address.map { it.toInt() and 0xff }
+    if (bytes.size == 4) return bytes.joinToString(".")
+    val groups = bytes.chunked(2) { (a, b) -> (a shl 8) or b }
+    if (groups.take(5).all { it == 0 } && groups[5] == 0xffff) {
+        return "::ffff:" + bytes.takeLast(4).joinToString(".")
+    }
+    fun hex(part: List<Int>) = part.joinToString(":") { it.toString(16) }
+    // The longest run of zeros becomes "::", the first one if two are equal. A single zero stays.
+    fun zerosFrom(start: Int) = groups.drop(start).takeWhile { it == 0 }.size
+    val start = groups.indices.maxBy(::zerosFrom)
+    val length = zerosFrom(start)
+    if (length < 2) return hex(groups)
+    return hex(groups.take(start)) + "::" + hex(groups.drop(start + length))
+}

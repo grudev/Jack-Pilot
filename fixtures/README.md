@@ -1,6 +1,6 @@
 # Sample messages
 
-One file for each message type of the Jack Pilot protocol. The Rust tests read them. The app's tests will read the same files, so that both sides agree on the format. The types, and the order of messages on each connection, are in [`crates/proto/src/wire.rs`](../crates/proto/src/wire.rs).
+One file for each message type of the Jack Pilot protocol. The Rust tests and the app's tests read the same files, so that both sides agree on the format. The types, and the order of messages on each connection, are in [`crates/proto/src/wire.rs`](../crates/proto/src/wire.rs).
 
 All content is invented. The keys and secrets are repeated bytes and open nothing. The addresses are from the ranges reserved for documentation.
 
@@ -86,6 +86,7 @@ The pairing connection has no error message. The daemon sends `refused` and clos
 A newer app or daemon can send a type that the other side does not know. This must never break the connection. The files with `unknown` in the name are samples of this.
 
 - **Unknown type:** ignore the message and keep the connection open.
+- **`seq` of an unknown type:** a client counts the `seq` of a message with an unknown type as received, if it has one.
 - **Unknown `op` in a control request:** the daemon reads the `id` and answers with an error, code `unknown_op`.
 - **Unknown `result` in a control reply:** the phone reads the `id` and treats that request as failed.
 - **An `id` anywhere else:** only an unknown `op` or `result` has the `id` of a request. An unknown `event` or `type` can have an `id` that means something else. Ignore the whole message, and do not touch the request with that number. The sample is `control_event.unknown.with_id.json`.
@@ -114,4 +115,4 @@ More codes can come later. Treat an unknown code as a plain failure and show `me
 
 ## Changing a file
 
-The expected values are written out in [`crates/proto/tests/fixtures.rs`](../crates/proto/tests/fixtures.rs). That test fails when a file and its value differ, when a message type has no file, and when a file here is not read by the test. Change the file and the test together.
+The expected values are written out twice: for the daemon in [`crates/proto/tests/fixtures.rs`](../crates/proto/tests/fixtures.rs), and for the app in [`SamplesTest.kt`](../apps/core/src/test/kotlin/dev/jackpilot/core/wire/SamplesTest.kt). Each test fails when a file and its value differ, when a message type has no file, and when a file here is not read by the test. Change the file and both tests together.
