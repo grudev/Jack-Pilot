@@ -130,6 +130,23 @@ async fn turn_is_over(session: &Session) {
     tokio::time::timeout(LIMIT, over).await.unwrap().unwrap();
 }
 
+/// Waits until the stand-in has said `text`.
+async fn has_said(session: &Session, text: &str) {
+    let (_, mut follower) = session.follow(0).unwrap();
+    let said = async {
+        loop {
+            assert!(follower.wait().await, "the session ended early");
+            for frame in follower.read().unwrap() {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                if frame["msg"]["message"]["content"][0]["text"] == text {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(LIMIT, said).await.unwrap();
+}
+
 /// The daemon part of `test`, in a new folder with all it needs.
 fn command(test: &str, dir: &Path, script: &Value) -> Command {
     let root = dir.canonicalize().unwrap();
@@ -192,6 +209,8 @@ async fn awake_only_during_a_turn() {
 
 /// What the daemon part prints before the number of its Jack.
 const JACK: &str = "jack runs as ";
+/// What the stand-in says before it waits in its turn.
+const WAITING: &str = "waiting";
 
 /// Ends a process with everything the test left of it, also when the test fails.
 struct Ends(Child, Option<i32>);
@@ -214,11 +233,16 @@ async fn awake_ends_with_the_process() {
         let daemon = Daemon::here(test, &json!([])).unwrap();
         let session = daemon.start().await;
         daemon.prompt(&session).await;
+        // The turn counts from the prompt on, but the stand-in may still be starting. If the daemon
+        // ended now, the stand-in would end too, at its first message into a closed pipe.
+        has_said(&session, WAITING).await;
         println!("{JACK}{}", session.pid().unwrap());
         return std::future::pending().await;
     }
     let dir = tempfile::tempdir().unwrap();
-    let mut daemon = command(test, dir.path(), &json!([[{ "wait": 120 }]]));
+    // After this message the stand-in writes nothing until the wait is over.
+    let script = json!([[{ "say": WAITING }, { "wait": 120 }]]);
+    let mut daemon = command(test, dir.path(), &script);
     let mut daemon = Ends(daemon.stdout(Stdio::piped()).spawn().unwrap(), None);
     let mut lines = BufReader::new(daemon.0.stdout.take().unwrap()).lines();
     let jack = lines.find_map(|l| l.unwrap().split_once(JACK)?.1.parse().ok());

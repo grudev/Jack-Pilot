@@ -6,7 +6,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -31,23 +31,35 @@ pub(super) const TIMES: Times = Times {
     look: Duration::from_millis(50),
 };
 
-/// Jack's settings folder for all tests of this process. The daemon finds it like Jack does, in the
-/// environment, and that is one for all threads.
-fn jack_config() -> PathBuf {
-    static ENVIRONMENT: Once = Once::new();
-    let own = std::env::var_os(CHILD_DIR).map(PathBuf::from);
-    // Beside this program, because nothing removes it at the end.
-    let program = std::env::current_exe().unwrap();
-    let parent = own.unwrap_or_else(|| program.parent().unwrap().into());
-    let config = parent.join("session-jack-config");
-    ENVIRONMENT.call_once(|| {
-        std::fs::create_dir_all(&config).unwrap();
+/// Jack's settings folder for all tests of this process, and for no other process: a second run at the
+/// same time would write the same list. The daemon finds it like Jack does, in the environment, and
+/// that is one for all threads.
+fn jack_config() -> &'static Path {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    /// Nothing drops what is in a `static`.
+    extern "C" fn remove() {
+        if let Some(config) = CONFIG.get() {
+            let _ = std::fs::remove_dir_all(config);
+        }
+    }
+    CONFIG.get_or_init(|| {
+        let config = if let Some(own) = std::env::var_os(CHILD_DIR) {
+            let config = Path::new(&own).join("session-jack-config");
+            std::fs::create_dir_all(&config).unwrap();
+            config
+        } else {
+            let config = tempfile::TempDir::with_prefix("session-jack-config-");
+            let config = config.unwrap().keep();
+            // SAFETY: the function takes nothing, does not unwind and lives as long as the program.
+            assert_eq!(unsafe { libc::atexit(remove) }, 0);
+            config
+        };
         std::fs::write(config.join("trusted-workspaces.json"), "[]").unwrap();
         std::env::set_var("JACK_CONFIG_DIR", &config);
         std::env::set_var("JACK_BASE_URL", "http://192.0.2.10");
         std::env::set_var("JACK_MODEL", "example");
-    });
-    config
+        config
+    })
 }
 
 fn trust(folder: &Path) {
@@ -55,8 +67,7 @@ fn trust(folder: &Path) {
     let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let file = jack_config().join("trusted-workspaces.json");
     let mut list: Vec<PathBuf> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    // The folders of earlier tests are gone.
-    list.retain(|entry| entry.exists());
+    // Entries of folders that do not exist stay: another test may have moved its own away for a moment.
     list.push(folder.into());
     let new = file.with_extension("new");
     std::fs::write(&new, serde_json::to_vec(&list).unwrap()).unwrap();
