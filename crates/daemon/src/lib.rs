@@ -8,6 +8,7 @@ mod control;
 pub mod devices;
 pub mod jack;
 pub mod net;
+mod pair;
 pub mod push;
 pub mod session;
 pub mod state;

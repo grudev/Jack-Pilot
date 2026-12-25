@@ -261,6 +261,11 @@ pub(crate) fn escape_unseen(json: &str, out: &mut String) {
     }
 }
 
+/// Whether a character shows nothing at all.
+pub(crate) fn is_blank(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || is_unseen(c)
+}
+
 /// Whether a character is invisible or directs how others are shown.
 ///
 /// The set is everything that Unicode 18.0 gives the general category `Cf` (format characters: the

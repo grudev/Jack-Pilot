@@ -1,18 +1,21 @@
 //! Which addresses to listen on, and keeping up with them while they change.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-use super::conn::Server;
+use super::live::{Slot, Slots};
+use super::strangers::Strangers;
+use super::Log;
 use crate::state::{may_listen_on, Listen, OWN_INTERFACES};
 
 /// An address that this machine has now.
@@ -76,11 +79,20 @@ async fn bind(addr: IpAddr, port: u16) -> Result<(TcpListener, SocketAddr)> {
     Ok((listener, bound))
 }
 
-pub(super) struct Listeners {
+/// What is behind a port: the main entrance, or pairing.
+pub(super) trait Door: Send + Sync + 'static {
+    fn slots(&self) -> &Arc<Slots>;
+    fn strangers(&self) -> &Strangers;
+    fn log(&self) -> &Log;
+    /// Nothing is known about the client yet. It keeps the slot for as long as that is so.
+    fn client(self: Arc<Self>, tcp: TcpStream, slot: Slot) -> impl Future<Output = ()> + Send;
+}
+
+pub(super) struct Listeners<D> {
     pub listen: Listen,
     pub port: u16,
     pub source: Source,
-    pub server: Arc<Server>,
+    pub server: Arc<D>,
     /// What the daemon listens on now, for everybody who wants to know.
     pub listening: watch::Sender<Vec<SocketAddr>>,
     pub open: BTreeMap<IpAddr, (SocketAddr, JoinHandle<()>)>,
@@ -88,7 +100,7 @@ pub(super) struct Listeners {
     pub failing: BTreeMap<Option<IpAddr>, String>,
 }
 
-impl Listeners {
+impl<D: Door> Listeners<D> {
     /// Look at the addresses again, and listen on exactly the ones that are wanted now.
     pub async fn follow(&mut self) {
         let present = (self.source)().context("cannot list the network addresses");
@@ -120,7 +132,7 @@ impl Listeners {
                     self.failing.remove(&Some(addr));
                     let task = tokio::spawn(accept_all(self.server.clone(), listener));
                     self.open.insert(addr, (bound, task));
-                    (self.server.log)(&format!("listening on {bound}"));
+                    (self.server.log())(&format!("listening on {bound}"));
                 }
                 // The next round tries again. The other addresses do not wait for this one.
                 Err(e) => {
@@ -144,7 +156,7 @@ impl Listeners {
             task.abort();
             // The socket is closed only when the task is really gone.
             let _ = task.await;
-            (self.server.log)(&format!("no longer listening on {bound}"));
+            (self.server.log())(&format!("no longer listening on {bound}"));
         }
     }
 
@@ -161,22 +173,22 @@ impl Listeners {
     fn failed(&mut self, what: Option<IpAddr>, e: &anyhow::Error) {
         let e = format!("{e:#}");
         if self.failing.get(&what) != Some(&e) {
-            (self.server.log)(&e);
+            (self.server.log())(&e);
             self.failing.insert(what, e);
         }
     }
 }
 
-async fn accept_all(server: Arc<Server>, listener: TcpListener) {
+async fn accept_all(server: Arc<impl Door>, listener: TcpListener) {
     loop {
         match listener.accept().await {
             // Counted before the handshake, which already costs time and memory.
-            Ok((tcp, from)) => match server.slots.take(from.ip()) {
+            Ok((tcp, from)) => match server.slots().take(from.ip()) {
                 Some(slot) => drop(tokio::spawn(server.clone().client(tcp, slot))),
-                None => server.strangers.other("too many unfinished ones"),
+                None => server.strangers().other("too many unfinished ones"),
             },
             Err(_) => {
-                server.strangers.other("the system cannot accept it");
+                server.strangers().other("the system cannot accept it");
                 // Running out of file descriptors would otherwise spin here.
                 sleep(Duration::from_millis(100)).await;
             }

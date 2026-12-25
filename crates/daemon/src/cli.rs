@@ -5,17 +5,23 @@ use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use jack_pilot_proto::Fingerprint;
+use qrcode::render::unicode::Dense1x2;
+use qrcode::{EcLevel, QrCode};
 use tokio::signal::unix::{signal, SignalKind};
 
-use crate::admin::{self, printable, Admin, Listed, Reply, Request, Socket};
+use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Socket};
 use crate::control;
 use crate::jack::guard;
 use crate::net::{Entrance, Options};
+use crate::pair;
 use crate::session::{Manager, Settings, Times};
 use crate::state::State;
 
@@ -58,6 +64,14 @@ enum Command {
         #[command(flatten)]
         state: StateDir,
     },
+    /// Pair a phone: show a code for it, and ask before it is trusted.
+    ///
+    /// The code works once, for 5 minutes. This needs the running daemon, and only runs in a terminal,
+    /// also over SSH, and not from Jack.
+    Pair {
+        #[command(flatten)]
+        state: StateDir,
+    },
     /// Jack runs this before every tool call; people never do.
     #[command(hide = true)]
     Guard {
@@ -85,6 +99,7 @@ pub fn main() -> ExitCode {
         Command::Run { state } => state.dir().and_then(|dir| run(&dir)),
         Command::Devices { state } => state.dir().and_then(|dir| devices(&dir)),
         Command::Revoke { device, state } => revoke(state, device),
+        Command::Pair { state } => pair(state),
         Command::Guard { git } => return guard::run(&git),
     };
     match result {
@@ -223,8 +238,160 @@ fn revoke(state: StateDir, wanted: String) -> Result<()> {
             bail!("no paired device matches \"{shown}\". See: jack-pilot devices")
         }
         Reply::Failed { reason } => bail!(reason),
-        Reply::Devices { .. } => bail!("the daemon gave an answer that does not fit"),
+        _ => bail!("the daemon gave an answer that does not fit"),
     }
+}
+
+/// Ctrl-C and closing the window just end this process. The daemon notices it, refuses and closes the
+/// port.
+fn pair(state: StateDir) -> Result<()> {
+    check_person()?;
+    // Whoever started this may have both ignored, as `nohup` does and a shell for its background jobs.
+    // Then the port would stay open to the end of its time.
+    for end in [libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: it only takes numbers, and the default action runs no code of ours.
+        unsafe { libc::signal(end, libc::SIG_DFL) };
+    }
+    let named = state.dir.is_some();
+    let dir = state.dir()?;
+    let Some(mut pairing) = Pairing::open(&dir)? else {
+        let option = if named { " with the same --state" } else { "" };
+        bail!(
+            "no daemon is running for {}, and only a running one can pair a phone. Start it in another \
+             terminal window with `jack-pilot run`{option}, and then run this again",
+            dir.display()
+        );
+    };
+    // Whether the cursor is still behind the question.
+    let mid_line = Arc::new(AtomicBool::new(false));
+    loop {
+        let reply = pairing.next();
+        if mid_line.swap(false, Ordering::SeqCst) {
+            say("");
+        }
+        match reply? {
+            Reply::PairingOpen { code, fingerprint } => show_code(&code, &fingerprint)?,
+            Reply::MayPair { name, fingerprint } => {
+                let answer = pairing.answerer()?;
+                ask_person(&name, &fingerprint)?;
+                mid_line.store(true, Ordering::SeqCst);
+                let mid_line = mid_line.clone();
+                // In a thread of its own, because the question can end without an answer.
+                thread::spawn(move || {
+                    let mut line = String::new();
+                    let read = io::stdin().read_line(&mut line);
+                    mid_line.store(!line.ends_with('\n'), Ordering::SeqCst);
+                    answer(read.is_ok() && is_yes(&line));
+                });
+            }
+            Reply::Paired {
+                name,
+                fingerprint,
+                told,
+            } => {
+                let (name, key) = (printable(&name), fingerprint.short());
+                say(&format!("Paired {name} ({key})."));
+                if !told {
+                    say(
+                        "It went away before it could hear that. It is paired all the same and can \
+                         connect. If you do not want that, remove it with `jack-pilot revoke`.",
+                    );
+                }
+                return Ok(());
+            }
+            Reply::AlreadyPaired { name, fingerprint } => {
+                let (name, key) = (printable(&name), fingerprint.short());
+                say(&format!(
+                    "This device is already paired, as {name} ({key}). Nothing was changed."
+                ));
+                return Ok(());
+            }
+            Reply::NotPaired { reason } => bail!("no device was added: {reason}"),
+            Reply::Failed { reason } => bail!(reason),
+            _ => bail!("the daemon gave an answer that does not fit"),
+        }
+    }
+}
+
+/// The code goes to this terminal and nowhere else. The picture comes last, so that it is on the screen
+/// as a whole.
+fn show_code(code: &str, mac: &Fingerprint) -> Result<()> {
+    say(&format!(
+        "Scan the code below with the Jack Pilot app, or paste this text into it:\n\n{code}\n\n\
+         The fingerprint of this Mac is {}. The app must show the same one.\n\
+         The code works once, for {} minutes. Show it to nobody. Ctrl-C ends the pairing.\n",
+        mac.short(),
+        pair::LIFETIME.as_secs() / 60
+    ));
+    // On a screen nothing gets dirty or torn, so the smallest picture is the best one.
+    let picture = QrCode::with_error_correction_level(code, EcLevel::L)
+        .map_err(anyhow::Error::msg)?
+        .render::<Dense1x2>()
+        .build();
+    let columns = picture.lines().map(|l| l.chars().count()).max();
+    // With the line below it and the one of the cursor.
+    let needed = (columns.unwrap_or(0), picture.lines().count() + 2);
+    match terminal_size() {
+        Some(size) if size.0 < needed.0 || size.1 < needed.1 => say(&format!(
+            "This terminal window is too small for a picture of the code: it has {} columns and {} \
+             lines, and the picture needs {} and {}. Paste the text, or make the window larger and \
+             start again.",
+            size.0, size.1, needed.0, needed.1
+        )),
+        _ => {
+            // Fixed black on white: with the colours of a dark terminal, many scanners cannot read it.
+            for line in picture.lines() {
+                say(&format!("\x1b[38;5;16;48;5;231m{line}\x1b[0m"));
+            }
+        }
+    }
+    say("Waiting for the phone ...");
+    Ok(())
+}
+
+/// Columns and lines. `None` if the terminal does not tell.
+fn terminal_size() -> Option<(usize, usize)> {
+    // SAFETY: the struct has only numbers, for which zero is valid.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: the place is valid during the call.
+    let result = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    let known = result == 0 && size.ws_col > 0 && size.ws_row > 0;
+    known.then_some((size.ws_col.into(), size.ws_row.into()))
+}
+
+fn ask_person(name: &str, key: &Fingerprint) -> Result<()> {
+    let mut out = io::stdout();
+    let (name, key) = (quoted(name), key.short());
+    write!(
+        out,
+        "{name} wants to pair. Its key {key}. Allow this phone? "
+    )?;
+    out.flush()?;
+    // What was typed before anybody could read this is not an answer to it.
+    // SAFETY: it only takes numbers.
+    let dropped = unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+    ensure!(dropped == 0, "cannot ask in this terminal");
+    write!(out, "[y/N] ")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Only this one letter. `Y` and `yes` are a no, like everything else: whoever meant it can start again,
+/// and whoever did not has lost nothing.
+fn is_yes(line: &str) -> bool {
+    line.strip_suffix('\n') == Some("y")
+}
+
+/// A name that a device chose, short enough to leave the rest of the line on the screen, and without a
+/// quotation mark that could end it early.
+fn quoted(name: &str) -> String {
+    const LONGEST: usize = 40;
+    let name = printable(name.trim()).replace('"', "\\\"");
+    let mut short: String = name.chars().take(LONGEST).collect();
+    if short.len() < name.len() {
+        short.push('…');
+    }
+    format!("\"{short}\"")
 }
 
 fn table(devices: &[Listed]) -> String {
@@ -361,6 +528,28 @@ fn text(chars: &[c_char]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_only_a_small_y_is_a_yes() {
+        assert!(is_yes("y\n"));
+        for no in [
+            "", "\n", "y", "Y\n", "yes\n", "n\n", " y\n", "y \n", "yy\n", "ye\n",
+        ] {
+            assert!(!is_yes(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn pair_a_name_cannot_disguise_the_question() {
+        assert_eq!(quoted("My Android"), "\"My Android\"");
+        assert_eq!(
+            quoted("A\r\u{1b}[2K\u{202e}"),
+            "\"A\\u000d\\u001b[2K\\u202e\""
+        );
+        assert_eq!(quoted("A\" wants"), "\"A\\\" wants\"");
+        let long = quoted(&"a".repeat(64));
+        assert_eq!(long, format!("\"{}…\"", "a".repeat(40)));
+    }
 
     #[test]
     fn admin_trust_commands_refuse_if_the_parents_are_not_known() {

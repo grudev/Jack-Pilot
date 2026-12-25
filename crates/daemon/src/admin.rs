@@ -3,7 +3,7 @@
 //!
 //! Every message is one line of JSON. The command line sends a [`Request`], and the daemon answers with
 //! a [`Reply`]. The connection stays open until the last answer, so a command that has to ask the person
-//! something first can get more messages in both directions before that.
+//! something first can get more messages in both directions before that. Only [`Request::Pair`] does.
 //!
 //! The lock of the state folder decides who carries out a request, and not the socket, which a killed
 //! daemon leaves behind. Whoever holds the lock is the only one that knows and changes the list. So if
@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ use tokio::time::{sleep, timeout};
 use crate::audit::{self, Action, Audit, Recorded, Who};
 use crate::devices::{self, Device, Devices};
 use crate::net::Live;
+use crate::pair::{self, Pairs};
 use crate::state::State;
 
 const SOCKET: &str = "admin.sock";
@@ -63,8 +65,18 @@ pub(crate) enum Request {
         /// A name, or a fingerprint in its short or its full form.
         device: String,
     },
+    /// Open the port for a new device. The daemon answers with [`Reply::PairingOpen`], maybe with
+    /// [`Reply::MayPair`], which waits for an [`Answer`], and then with how it ended.
+    Pair,
 }
 
+/// What the person at the Mac says to [`Reply::MayPair`].
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Answer {
+    pub allow: bool,
+}
+
+/// No `Debug`: one of them has the secret.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Reply {
@@ -82,6 +94,33 @@ pub(crate) enum Reply {
     },
     /// No device matches.
     Unknown,
+    PairingOpen {
+        /// With the secret, so only for the terminal.
+        code: String,
+        /// Of this Mac.
+        fingerprint: Fingerprint,
+    },
+    /// The secret was right. Nothing more happens without an [`Answer`].
+    MayPair {
+        /// As the device sent it, so not safe to print.
+        name: String,
+        fingerprint: Fingerprint,
+    },
+    Paired {
+        name: String,
+        fingerprint: Fingerprint,
+        /// False if the device had gone away before it could hear that it is paired.
+        told: bool,
+    },
+    /// Nothing was changed.
+    AlreadyPaired {
+        /// The one it has in the list.
+        name: String,
+        fingerprint: Fingerprint,
+    },
+    NotPaired {
+        reason: String,
+    },
     /// For the person at the Mac: it can name files.
     Failed {
         reason: String,
@@ -131,6 +170,9 @@ impl Desk {
                 devices: self.listed(self.devices.list()),
             },
             Request::Revoke { device } => self.revoke(device),
+            Request::Pair => Reply::Failed {
+                reason: "only a running daemon can pair a device".into(),
+            },
         }
     }
 
@@ -284,8 +326,9 @@ impl Admin {
             .listen(MAX_TALKS as u32)
             .with_context(|| format!("cannot listen on {}", file.0.display()))?;
         let desk = Desk::new(state, Some(live));
+        let pairs = Arc::new(Pairs::new(state)?);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(serve(listener, file, desk, user, stopped));
+        let task = tokio::spawn(serve(listener, file, desk, pairs, user, stopped));
         Ok(Self { stop, task })
     }
 
@@ -299,6 +342,7 @@ async fn serve(
     listener: UnixListener,
     file: SocketFile,
     desk: Desk,
+    pairs: Arc<Pairs>,
     user: u32,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -310,7 +354,7 @@ async fn serve(
             Some(_) = talks.join_next() => {}
             accepted = listener.accept(), if talks.len() < MAX_TALKS => match accepted {
                 Ok((stream, _)) => {
-                    talks.spawn(talk(desk.clone(), user, stream));
+                    talks.spawn(talk(desk.clone(), pairs.clone(), user, stream));
                 }
                 Err(e) => {
                     // Not `eprintln`, which panics when nobody reads it any more.
@@ -328,12 +372,13 @@ async fn serve(
     let _ = timeout(STOP_TIME, rest).await;
 }
 
-async fn talk(desk: Desk, user: u32, stream: tokio::net::UnixStream) {
+async fn talk(desk: Desk, pairs: Arc<Pairs>, user: u32, stream: tokio::net::UnixStream) {
     if !is_user(&stream, user) {
         return;
     }
     let mut link = Link::new(stream);
     let reply = match link.receive().await {
+        Ok(Request::Pair) => return pairs.converse(link).await,
         // It goes on to its end, even if nobody waits for the answer any more.
         Ok(request) => match spawn_blocking(move || desk.answer(&request)).await {
             Ok(reply) => reply,
@@ -348,35 +393,46 @@ async fn talk(desk: Desk, user: u32, stream: tokio::net::UnixStream) {
     let _ = link.send(&reply).await;
 }
 
+pub(crate) type Reader = tokio::io::BufReader<OwnedReadHalf>;
+pub(crate) type Writer = OwnedWriteHalf;
+
 /// The daemon's side of one conversation.
-struct Link {
-    read: tokio::io::BufReader<OwnedReadHalf>,
-    write: OwnedWriteHalf,
+pub(crate) struct Link {
+    pub read: Reader,
+    pub write: Writer,
 }
 
 impl Link {
-    fn new(stream: tokio::net::UnixStream) -> Self {
+    pub fn new(stream: tokio::net::UnixStream) -> Self {
         let (read, write) = stream.into_split();
         let read = tokio::io::BufReader::new(read);
         Self { read, write }
     }
 
     async fn receive<T: DeserializeOwned>(&mut self) -> Result<T> {
-        let mut line = Vec::new();
-        let mut limited = (&mut self.read).take(MAX_REQUEST as u64);
-        let read = limited.read_until(b'\n', &mut line);
-        timeout(MESSAGE_TIME, read)
+        timeout(MESSAGE_TIME, read_message(&mut self.read))
             .await
-            .context("the request did not arrive in time")??;
-        ensure!(line.ends_with(b"\n"), "the request is cut off or too long");
-        serde_json::from_slice(&line).context("the daemon does not know this request")
+            .context("the request did not arrive in time")?
     }
 
     async fn send(&mut self, message: &impl Serialize) -> Result<()> {
-        let line = encode(message)?;
-        timeout(MESSAGE_TIME, self.write.write_all(&line)).await??;
-        Ok(())
+        send_message(&mut self.write, message).await
     }
+}
+
+/// Waits without a time limit. An error if the command has gone away.
+pub(crate) async fn read_message<T: DeserializeOwned>(read: &mut Reader) -> Result<T> {
+    let mut line = Vec::new();
+    let mut limited = read.take(MAX_REQUEST as u64);
+    limited.read_until(b'\n', &mut line).await?;
+    ensure!(line.ends_with(b"\n"), "the request is cut off or too long");
+    serde_json::from_slice(&line).context("the daemon does not know this request")
+}
+
+pub(crate) async fn send_message(write: &mut Writer, message: &impl Serialize) -> Result<()> {
+    let line = encode(message)?;
+    timeout(MESSAGE_TIME, write.write_all(&line)).await??;
+    Ok(())
 }
 
 fn encode(message: &impl Serialize) -> Result<Vec<u8>> {
@@ -409,8 +465,7 @@ fn peer(socket: &impl AsRawFd) -> io::Result<u32> {
 
 /// Has a request carried out: by the daemon if one runs, and otherwise here.
 pub(crate) fn ask(dir: &Path, request: &Request) -> Result<Reply> {
-    // As `State` does it, so that both find the same socket.
-    let dir: PathBuf = std::path::absolute(dir)?.components().collect();
+    let dir = same_path(dir)?;
     let deadline = Instant::now() + LOCKED_TIME;
     loop {
         // Opening the state would create what is missing, in any folder that somebody names by mistake.
@@ -424,18 +479,82 @@ pub(crate) fn ask(dir: &Path, request: &Request) -> Result<Reply> {
         if let Some(state) = try_open(&dir)? {
             return Ok(Desk::new(&state, None).answer(request));
         }
-        match UnixStream::connect(socket_path(&dir)?) {
-            Ok(stream) => return converse(stream, request),
-            // The daemon is just starting or stopping, or this is another command like this one.
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
-            Err(e) => return Err(e).context("cannot reach the daemon"),
+        if let Some(stream) = connect(&dir, deadline)? {
+            return converse(stream, request);
         }
+    }
+}
+
+/// As `State` does it, so that both find the same socket.
+fn same_path(dir: &Path) -> Result<PathBuf> {
+    Ok(std::path::absolute(dir)?.components().collect())
+}
+
+/// One try, for a folder that is locked. `None` after a short wait if nobody answers yet.
+fn connect(dir: &Path, deadline: Instant) -> Result<Option<UnixStream>> {
+    match UnixStream::connect(socket_path(dir)?) {
+        Ok(stream) => {
+            ensure!(
+                is_user(&stream, this_user()),
+                "the daemon belongs to another user. Nothing was changed"
+            );
+            return Ok(Some(stream));
+        }
+        // The daemon is just starting or stopping, or this is another command like this one.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
+        Err(e) => return Err(e).context("cannot reach the daemon"),
+    }
+    ensure!(
+        Instant::now() < deadline,
+        "a daemon uses {}, but it does not answer. Nothing was changed",
+        dir.display()
+    );
+    thread::sleep(Duration::from_millis(50));
+    Ok(None)
+}
+
+/// The command's side of a pairing.
+pub(crate) struct Pairing(BufReader<UnixStream>);
+
+impl Pairing {
+    /// `None` if no daemon runs. This never creates a folder.
+    pub fn open(dir: &Path) -> Result<Option<Self>> {
+        let dir = same_path(dir)?;
+        let deadline = Instant::now() + LOCKED_TIME;
+        while is_locked(&dir) {
+            if let Some(mut stream) = connect(&dir, deadline)? {
+                stream.set_write_timeout(Some(MESSAGE_TIME))?;
+                // The daemon ends each wait by itself. This is for one that hangs.
+                let longest = pair::LIFETIME + pair::QUESTION_TIME + ANSWER_TIME;
+                stream.set_read_timeout(Some(longest))?;
+                stream.write_all(&encode(&Request::Pair)?)?;
+                return Ok(Some(Self(BufReader::new(stream))));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn next(&mut self) -> Result<Reply> {
+        let mut line = Vec::new();
+        let read = (&mut self.0).take(MAX_REPLY).read_until(b'\n', &mut line);
         ensure!(
-            Instant::now() < deadline,
-            "a daemon uses {}, but it does not answer. Nothing was changed",
-            dir.display()
+            read.is_ok() && line.ends_with(b"\n"),
+            "the daemon does not answer any more. See if the device was added: jack-pilot devices"
         );
-        thread::sleep(Duration::from_millis(50));
+        // Without the reason, which can quote the secret.
+        let reply = serde_json::from_slice(&line).ok();
+        reply.context("the daemon gave an answer that does not fit")
+    }
+
+    /// To answer from another thread.
+    pub fn answerer(&self) -> Result<impl FnOnce(bool) + Send + 'static> {
+        let mut stream = self.0.get_ref().try_clone()?;
+        Ok(move |allow| {
+            // If it fails, the daemon is gone, and `next` says so.
+            if let Ok(line) = encode(&Answer { allow }) {
+                let _ = stream.write_all(&line);
+            }
+        })
     }
 }
 
@@ -459,10 +578,6 @@ fn is_locked(dir: &Path) -> bool {
 }
 
 fn converse(mut stream: UnixStream, request: &Request) -> Result<Reply> {
-    ensure!(
-        is_user(&stream, this_user()),
-        "the daemon belongs to another user. Nothing was changed"
-    );
     let line = encode(request)?;
     ensure!(line.len() <= MAX_REQUEST, "this is too long for a name");
     stream.set_write_timeout(Some(MESSAGE_TIME))?;
@@ -475,7 +590,7 @@ fn converse(mut stream: UnixStream, request: &Request) -> Result<Reply> {
         Ok(serde_json::from_slice(&line_back)?)
     };
     exchange().context(match request {
-        Request::Devices => "no answer from the daemon",
+        Request::Devices | Request::Pair => "no answer from the daemon",
         Request::Revoke { .. } => {
             "no answer from the daemon, so the device may still be paired. See: jack-pilot devices"
         }
@@ -599,7 +714,7 @@ mod tests {
         // The last one is not finished, and the daemon does not wait for ever.
         let bad: [(&[u8], &str); 4] = [
             (b"not JSON\n", "does not know"),
-            (b"{\"type\":\"pair\"}\n", "does not know"),
+            (b"{\"type\":\"unpair\"}\n", "does not know"),
             (&long, "too long"),
             (b"{\"type\":", "in time"),
         ];

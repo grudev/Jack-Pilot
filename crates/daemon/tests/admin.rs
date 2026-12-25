@@ -725,6 +725,10 @@ fn admin_help_lists_the_commands() {
         .take_while(|line| !line.is_empty())
         .map(|line| line.split_whitespace().next().unwrap())
         .collect();
-    assert_eq!(commands, ["run", "devices", "revoke", "help"], "{said}");
+    assert_eq!(
+        commands,
+        ["run", "devices", "revoke", "pair", "help"],
+        "{said}"
+    );
     assert!(help(&["revoke", "--help"]).contains("--state"));
 }

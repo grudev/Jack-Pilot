@@ -85,7 +85,7 @@ mod tests {
         let code = PairingCode {
             fingerprint: Fingerprint([7; 32]),
             secret: [9; 16],
-            addrs: vec!["10.80.0.10".parse().unwrap(), "fd00::1".parse().unwrap()],
+            addrs: vec!["10.0.0.10".parse().unwrap(), "fd00::1".parse().unwrap()],
             port: 47600,
             pair_port: 47601,
             name: "Работен Mac & co".into(),
