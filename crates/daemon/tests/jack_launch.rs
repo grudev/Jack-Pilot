@@ -716,6 +716,85 @@ fn guard_finds_a_hooks_path_of_another_branch() {
     assert!(reason.contains("git gives no answer"), "{reason}");
 }
 
+/// Another branch, or the end of an environment variable, brings an overridden value back.
+#[test]
+fn guard_protects_hooks_that_are_overridden_now() {
+    let setup = configured(
+        "[include]\n\tpath = ../base.cfg\n\
+         [includeIf \"onbranch:main\"]\n\tpath = ../main.cfg\n",
+    );
+    let folder = &setup.folder;
+    write(
+        &folder.join("base.cfg"),
+        "[core]\n\thooksPath = base/hooks\n",
+    );
+    write(
+        &folder.join("main.cfg"),
+        "[core]\n\thooksPath = main/hooks\n",
+    );
+    for (branch, in_use) in [("main", "main/hooks"), ("release", "base/hooks")] {
+        write(
+            &folder.join(".git/HEAD"),
+            &format!("ref: refs/heads/{branch}\n"),
+        );
+        let mut git = Command::new("git");
+        git.args(["rev-parse", "--git-path", "hooks"])
+            .current_dir(folder);
+        let answer = String::from_utf8(git.output().unwrap().stdout).unwrap();
+        assert_eq!(answer.trim(), in_use, "{branch}");
+        for path in ["base/hooks/x", "main/hooks/x"] {
+            let reason = write_verdict(&setup, folder.join(path)).unwrap_or_default();
+            assert!(reason.contains(CHANGE), "{branch} {path}: {reason}");
+        }
+        for path in ["base/build.sh", "main/build.sh"] {
+            assert_eq!(write_verdict(&setup, folder.join(path)), None, "{path}");
+        }
+    }
+
+    // Written so that only git understands it.
+    let setup = configured("[core]\n\thooksPath = tools/\\\nhooks\n");
+    let with = |path: &str| {
+        let mut hook = hook(&setup);
+        hook.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "other/hooks");
+        verdict_of(hook, &write_of(&setup, setup.folder.join(path)))
+    };
+    for path in ["tools/hooks/pre-commit", "other/hooks/pre-commit"] {
+        let reason = with(path).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    assert_eq!(with("tools/build.sh"), None);
+}
+
+#[test]
+fn guard_protects_programs_that_are_overridden_now() {
+    let programs = |dir: &str| {
+        format!(
+            "[core]\n\tfsmonitor = {dir}/watch.sh\n\tsshCommand = {dir}/ssh.sh\n\
+             \teditor = {dir}/edit.sh\n\tpager = {dir}/page.sh\n\
+             [diff]\n\texternal = {dir}/diff.sh\n"
+        )
+    };
+    let setup = configured(&(programs("base") + "[include]\n\tpath = ../main.cfg\n"));
+    write(&setup.folder.join("main.cfg"), &programs("main"));
+    for dir in ["base", "main"] {
+        for name in ["watch.sh", "ssh.sh", "edit.sh", "page.sh", "diff.sh"] {
+            let path = setup.folder.join(dir).join(name);
+            let reason = write_verdict(&setup, path).unwrap_or_default();
+            assert!(reason.contains(CHANGE), "{dir}/{name}: {reason}");
+        }
+        let other = setup.folder.join(dir).join("build.sh");
+        assert_eq!(write_verdict(&setup, other), None, "{dir}");
+    }
+}
+
+/// Git ignores this one. Refusing it is more than needed, and stays that way on purpose.
+#[test]
+fn guard_protects_a_hooks_path_in_any_section() {
+    hooks_are_in_tools(&configured("[team]\n\thooksPath = tools/hooks\n"));
+}
+
 /// The session's folder is `shop-api` in a repository with this configuration.
 fn part_of_a_repository(config: &str) -> Setup {
     let setup = guarded();
@@ -1090,6 +1169,38 @@ fn guard_reads_a_conditional_file_where_its_link_is() {
         assert!(reason.contains(CHANGE), "{path}: {reason}");
     }
     assert_eq!(write_verdict(&setup, folder.join("shared/a.txt")), None);
+}
+
+#[test]
+fn guard_reads_the_real_file_of_a_link_in_its_own_folder_too() {
+    let setup = configured("[includeIf \"onbranch:release\"]\n\tpath = ../team.gitconfig\n");
+    let folder = &setup.folder;
+    write(
+        &folder.join("shared/team.gitconfig"),
+        "[include]\n\tpath = more.gitconfig\n",
+    );
+    symlink("shared/team.gitconfig", folder.join("team.gitconfig")).unwrap();
+    for path in ["more.gitconfig", "shared/more.gitconfig"] {
+        let reason = write_verdict(&setup, folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{path}: {reason}");
+    }
+    assert_eq!(write_verdict(&setup, folder.join("shared/a.txt")), None);
+}
+
+#[test]
+fn guard_protects_what_an_include_path_leads_to() {
+    for section in ["include", "includeIf \"onbranch:release\""] {
+        let setup = configured(&format!("[{section}]\n\tpath = ../team.gitconfig\n"));
+        let folder = &setup.folder;
+        std::fs::create_dir(folder.join("shared")).unwrap();
+        // The link leads nowhere yet, so git does not name the file it reads later.
+        symlink("shared/team.gitconfig", folder.join("team.gitconfig")).unwrap();
+        for path in ["team.gitconfig", "shared/team.gitconfig"] {
+            let reason = write_verdict(&setup, folder.join(path)).unwrap_or_default();
+            assert!(reason.contains(CHANGE), "{section} {path}: {reason}");
+        }
+        assert_eq!(write_verdict(&setup, folder.join("shared/a.txt")), None);
+    }
 }
 
 #[test]

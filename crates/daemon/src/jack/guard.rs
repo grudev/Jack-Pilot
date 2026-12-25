@@ -370,8 +370,8 @@ fn follow_git(dir: &Path, found: &mut Vec<Place>) -> std::io::Result<()> {
     }
     follow(&git.join("config"), 0, found)?;
     follow(&git.join("hooks"), 1, found)?;
-    // Git names only the hooks folder that is in force. This one can come into force later, when a
-    // setting that wins over it now is gone, such as one from the environment.
+    // `settings` finds all that git counts. This reader also takes one that git ignores, such as in
+    // another section, which can only refuse more.
     for line in read(&git.join("config"))?.unwrap_or_default().lines() {
         if let Some((key, value)) = line.split_once('=') {
             if key.trim().eq_ignore_ascii_case("hookspath") {
@@ -429,9 +429,9 @@ fn hooks_in_use(git: &Git, dir: &Path, found: &mut Vec<Place>) -> std::io::Resul
     Ok(())
 }
 
-/// Collects the files that git's configuration consists of and the scripts that settings in it
-/// start. `only` is one file that does not count now; without it, all that count are read. Adds
-/// what was read to `read`, and returns the files that a condition may keep out.
+/// Collects the files that git's configuration consists of, and the hooks folders and scripts that
+/// settings in it name. `only` is one file that does not count now; without it, all that count are
+/// read. Adds what was read to `read`, and returns the files that a condition may keep out.
 fn settings(
     git: &Git,
     dir: &Path,
@@ -471,8 +471,9 @@ fn settings(
                 conditional.push(as_named(&path)?);
             }
             found.push(resolve(&path, 0)?.into());
-        } else if only.is_some() && key == "core.hookspath" {
-            // For the files that count, `hooks_in_use` has git's own answer.
+        } else if key == "core.hookspath" {
+            // Also when a later value wins now: on another branch, or without a variable that is
+            // set here, this one can be in force.
             let value =
                 value.ok_or_else(|| std::io::Error::other("core.hooksPath has no value"))?;
             if !value.is_empty() {
