@@ -584,6 +584,22 @@ dependencies = [
 [[package]]
 name = "jack-pilot-client"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "futures-util",
+ "jack-pilot-proto",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "uuid",
+]
 
 [[package]]
 name = "jack-pilot-proto"

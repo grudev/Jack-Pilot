@@ -1,0 +1,235 @@
+//! The command line.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use jack_pilot_proto::wire::{path, ControlOp, ControlResult, SessionInfo};
+use serde_json::{json, Value};
+
+use crate::client::Client;
+use crate::control::Control;
+use crate::failure::Failure;
+use crate::folder::Folder;
+use crate::screen::{printable, Screen};
+use crate::{chat, pair};
+
+/// The daemon refuses a longer one.
+const MAX_SESSION_ID: usize = 64;
+
+#[derive(Parser)]
+#[command(
+    name = "jack-pilot-client",
+    version,
+    about = "Follows and steers the Jack sessions on a paired Mac, as the phone does",
+    after_help = "Exit codes: 0 good, 1 failed or refused, 2 wrong command line, 3 machine offline, \
+                  4 this device isn't paired, 5 wrong key"
+)]
+struct Cli {
+    #[command(flatten)]
+    options: Options,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Options {
+    /// Folder for the key of this device and what it has seen [default: ~/.jack-pilot-client]
+    #[arg(long, global = true, value_name = "FOLDER")]
+    dir: Option<PathBuf>,
+    /// Print one JSON object per line, and nothing else
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Pair this device with the code that `jack-pilot pair` shows on the Mac.
+    ///
+    /// Leave the code out, or give `-`, to paste it or to send it through a pipe. On the command line
+    /// other programs can see it.
+    Pair {
+        // A list, so that a code in the wrong place is not quoted in an error.
+        #[arg(value_name = "CODE", hide_default_value = true, num_args = 0..)]
+        code: Vec<String>,
+        /// What the Mac calls this device [default: the name of this machine]
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List the projects in which a session can start.
+    Projects,
+    /// List the sessions.
+    Sessions,
+    /// Start a session.
+    Start {
+        project: String,
+        /// Shown on lock screens. Without it, the Mac picks one that says nothing
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Start Jack again in a session that has ended.
+    Resume { session: String },
+    /// End a session.
+    Stop { session: String },
+    /// Give a session another name.
+    Rename { session: String, name: String },
+    /// Follow a session. Each line of standard input is a prompt.
+    ///
+    /// It connects again by itself, and goes on after the last message that it has shown. When the
+    /// input ends, it waits for the answers and ends too. Ctrl-C ends it at once.
+    Chat { session: String },
+}
+
+pub fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        // An error quotes what it does not understand, and that could be the code with its secret.
+        Err(e) if e.use_stderr() && args.iter().any(is_code) => {
+            let _ = writeln!(
+                io::stderr(),
+                "error: wrong command line. Use `jack-pilot-client pair` and paste the code then"
+            );
+            return ExitCode::from(2);
+        }
+        Err(e) => e.exit(),
+    };
+    let screen = Screen {
+        json: cli.options.json,
+    };
+    match run(cli, screen) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let failure = e.downcast_ref::<Failure>();
+            let code = failure.map_or("failed", Failure::code);
+            if screen.json {
+                let json = json!({ "client": "error", "code": code, "message": format!("{e:#}") });
+                let _ = screen.show_json(&json);
+            }
+            // Not `eprintln`, which panics when nobody reads it any more.
+            let _ = writeln!(io::stderr(), "error: {e:#}");
+            ExitCode::from(failure.map_or(1, Failure::exit_code))
+        }
+    }
+}
+
+fn is_code(arg: &OsString) -> bool {
+    arg.to_string_lossy().contains("jackpilot:")
+}
+
+fn run(cli: Cli, screen: Screen) -> Result<()> {
+    let dir = cli.options.dir.map_or_else(Folder::default_dir, Ok)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the runtime")?;
+    runtime.block_on(async {
+        let op = match cli.command {
+            Command::Pair { mut code, name } => {
+                ensure!(code.len() < 2, "give one pairing code, in quotes");
+                let code = code.pop().filter(|code| code != "-");
+                return pair::run(screen, &dir, code, name).await;
+            }
+            Command::Chat { session } => {
+                let session = session_id(session)?;
+                return chat::run(screen, &Client::open(&dir)?, session).await;
+            }
+            Command::Projects => ControlOp::ListProjects,
+            Command::Sessions => ControlOp::ListSessions,
+            Command::Start { project, name } => ControlOp::StartSession { project, name },
+            Command::Resume { session } => ControlOp::ResumeSession {
+                session: session_id(session)?,
+            },
+            Command::Stop { session } => ControlOp::StopSession {
+                session: session_id(session)?,
+            },
+            Command::Rename { session, name } => ControlOp::RenameSession {
+                session: session_id(session)?,
+                name,
+            },
+        };
+        let client = Client::open(&dir)?;
+        let mut control = Control::open(&client).await?;
+        let (result, raw) = control.ask(op).await?;
+        control.close().await;
+        print(screen, &result, &raw)
+    })
+}
+
+/// It becomes a part of a path and the name of a file, so nothing else may be in it.
+fn session_id(id: String) -> Result<String> {
+    if path::session_id(&path::session(&id)).is_none() || id.len() > MAX_SESSION_ID {
+        bail!("this is not the id of a session. See: jack-pilot-client sessions");
+    }
+    Ok(id)
+}
+
+fn print(screen: Screen, result: &ControlResult, raw: &Value) -> Result<()> {
+    let text = match result {
+        ControlResult::Projects { projects } if projects.is_empty() => "No projects.".into(),
+        ControlResult::Projects { projects } => {
+            let names: Vec<_> = projects.iter().map(|p| printable(p)).collect();
+            names.join("\n")
+        }
+        ControlResult::Sessions { sessions } if sessions.is_empty() => "No sessions.".into(),
+        ControlResult::Sessions { sessions } => table(sessions),
+        ControlResult::Started { session } => about("Started", session),
+        ControlResult::Resumed { session } => about("Resumed", session),
+        ControlResult::Renamed { session } => about("Renamed", session),
+        ControlResult::Stopped => "Stopped.".into(),
+        _ => bail!("the daemon gave an answer that does not fit"),
+    };
+    screen.show(raw, &text)
+}
+
+fn about(what: &str, session: &SessionInfo) -> String {
+    let [name, project, id] =
+        [&session.name, &session.project, &session.session].map(|text| printable(text));
+    format!("{what}: {name} in {project}\n{id}")
+}
+
+fn table(sessions: &[SessionInfo]) -> String {
+    let title = ["SESSION", "NAME", "PROJECT", "STATE"].map(String::from);
+    let mut rows = vec![title];
+    rows.extend(sessions.iter().map(|s| {
+        [
+            printable(&s.session),
+            printable(&s.name),
+            printable(&s.project),
+            if s.running { "running" } else { "ended" }.into(),
+        ]
+    }));
+    let width = |column: usize| rows.iter().map(|r| r[column].chars().count()).max();
+    let widths = [0, 1, 2, 3].map(|column| width(column).unwrap_or(0));
+    let lines = rows.iter().map(|row| {
+        let cells = row.iter().zip(widths);
+        let cells: Vec<_> = cells.map(|(text, w)| format!("{text:<w$}")).collect();
+        cells.join("  ").trim_end().to_string()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_only_ids_get_into_a_path() {
+        for good in ["00000000-0000-4000-8000-000000000001", "s_1"] {
+            assert_eq!(session_id(good.into()).unwrap(), good);
+        }
+        let long = "x".repeat(65);
+        for bad in ["", "..", "../daemon", "a/b", "a?b", "login fix", &long] {
+            assert!(session_id(bad.into()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn client_the_command_line_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

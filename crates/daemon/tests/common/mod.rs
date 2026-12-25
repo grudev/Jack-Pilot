@@ -1,0 +1,647 @@
+//! For tests with the real daemon and the real terminal client: a daemon with a stand-in for Jack, a door
+//! in front of it, terminals, and the client's program.
+
+#![allow(dead_code)] // No test uses all of it.
+
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::ptr::null_mut;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use futures_util::future::BoxFuture;
+use jack_pilot::state::{State, NO_BACKUP_MARK};
+use jack_pilot_proto::tls::server_config;
+use jack_pilot_proto::{Identity, PairingCode};
+use serde_json::{json, Value};
+use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
+
+pub const DAEMON: &str = env!("CARGO_BIN_EXE_jack-pilot");
+const FAKE_JACK: &str = include_str!("../fake_jack/jack.py");
+/// What the client calls itself.
+pub const DEVICE: &str = "Test terminal";
+/// Only reached when something is broken.
+pub const PATIENCE: Duration = Duration::from_secs(60);
+/// The first build of the client on a slow machine.
+const BUILD_TIME: Duration = Duration::from_secs(15 * 60);
+/// So many times in a row a port is in use only if the program itself is the reason.
+const STARTS: usize = 20;
+
+/// Collected output of a process.
+pub type Said = Arc<Mutex<Vec<u8>>>;
+
+/// Held while a process starts. `openpty` cannot mark its two ends as not for children, so for a moment
+/// a child of another test would get them, and a terminal would not end with its own command.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn start(command: &mut Command) -> Child {
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
+
+fn wait_for(child: &mut Child, time: Duration) -> ExitStatus {
+    let deadline = Instant::now() + time;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("it does not end");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Collects what comes, until the other end is closed.
+fn collect(mut from: impl Read + Send + 'static) -> Said {
+    let said = Said::default();
+    let all = said.clone();
+    thread::spawn(move || {
+        let mut some = [0; 4096];
+        while let Ok(n @ 1..) = from.read(&mut some) {
+            all.lock().unwrap().extend_from_slice(&some[..n]);
+        }
+    });
+    said
+}
+
+/// Under load, a terminal of macOS sometimes sends more than one `\r` in front of a `\n`.
+pub fn text(said: &Said) -> String {
+    let mut text = String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
+    while text.contains("\r\n") {
+        text = text.replace("\r\n", "\n");
+    }
+    text
+}
+
+pub fn until(said: &Said, what: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    while !text(said).contains(what) {
+        assert!(
+            Instant::now() < deadline,
+            "never said: {what}: {}",
+            text(said)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The program of the terminal client, built from the current sources.
+///
+/// Cargo builds the programs of a package only for the tests of that package. So this asks cargo for the
+/// client alone, with the same profile and in the same target folder. That leaves the daemon's program
+/// as it is, and running daemons need it. Cargo puts the client in place anew each time, and another test
+/// program may be starting it right then, so all of them use a copy that only changes with its content.
+pub fn client_program() -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(build_client)
+}
+
+pub fn build_client() -> PathBuf {
+    let profile_dir = Path::new(DAEMON).parent().unwrap();
+    let target = profile_dir.parent().unwrap();
+    let profile = match profile_dir.file_name().unwrap().to_str().unwrap() {
+        "debug" => "dev",
+        other => other,
+    };
+    let copies = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let copy = copies.join("jack-pilot-client");
+    std::fs::create_dir_all(copies).unwrap();
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    let lock = options.open(copies.join("jack-pilot-client.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let mut build = Command::new(cargo);
+    build.current_dir(env!("CARGO_MANIFEST_DIR"));
+    build.args(["build", "--locked", "--quiet", "-p", "jack-pilot-client"]);
+    build
+        .args(["--profile", profile, "--target-dir"])
+        .arg(target);
+    // What cargo tells a test about its package. A build script that looks at it would run again, here and
+    // then in the next build outside.
+    for (name, _) in std::env::vars_os() {
+        let about_package = [
+            "CARGO_PKG_",
+            "CARGO_MANIFEST_",
+            "CARGO_BIN_",
+            "CARGO_CRATE_",
+        ];
+        let name = name.to_string_lossy();
+        if about_package.iter().any(|start| name.starts_with(start)) {
+            build.env_remove(&*name);
+        }
+    }
+    build.stdin(Stdio::null()).stdout(Stdio::null());
+    let mut build = start(build.stderr(Stdio::piped()));
+    let errors = collect(build.stderr.take().unwrap());
+    let status = wait_for(&mut build, BUILD_TIME);
+    assert!(status.success(), "no client: {}", text(&errors));
+
+    let new = std::fs::read(profile_dir.join("jack-pilot-client")).unwrap();
+    if std::fs::read(&copy).ok().as_ref() != Some(&new) {
+        let fresh = copies.join("jack-pilot-client.new");
+        std::fs::write(&fresh, new).unwrap();
+        std::fs::set_permissions(&fresh, Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&fresh, &copy).unwrap();
+    }
+    copy
+}
+
+/// A command in a terminal window of its own.
+pub struct Window {
+    child: Child,
+    keys: File,
+    pub said: Said,
+}
+
+impl Window {
+    pub fn open(mut command: Command) -> Self {
+        let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut master, mut slave) = (0, 0);
+        let mut size = libc::winsize {
+            ws_row: 60,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the places are valid for their types, and the other two may be null.
+        let opened =
+            unsafe { libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), &mut size) };
+        assert_eq!(opened, 0);
+        for fd in [master, slave] {
+            // SAFETY: it only sets a flag of a descriptor that was just opened.
+            let marked = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(marked, 0);
+        }
+        // SAFETY: both were just opened, and nothing else owns them.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let end = || Stdio::from(slave.try_clone().unwrap());
+        command.stdin(end()).stdout(end()).stderr(end());
+        // SAFETY: both may be called between fork and exec, and take only numbers.
+        unsafe {
+            command.pre_exec(|| {
+                let ours = libc::setsid() >= 0 && libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == 0;
+                ours.then_some(()).ok_or_else(std::io::Error::last_os_error)
+            });
+        }
+        let child = command.spawn().unwrap();
+        // With it go the copies of the terminal that it holds.
+        drop(command);
+        Self {
+            child,
+            keys: master.try_clone().unwrap(),
+            said: collect(master),
+        }
+    }
+
+    pub fn types(&mut self, keys: &str) {
+        self.keys.write_all(keys.as_bytes()).unwrap();
+    }
+
+    pub fn end(mut self) -> (ExitStatus, String) {
+        let status = wait_for(&mut self.child, PATIENCE);
+        // What is still in the terminal arrives a moment later.
+        thread::sleep(Duration::from_millis(100));
+        (status, text(&self.said))
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Daemon {
+    child: Child,
+    port: u16,
+    pair_port: u16,
+    errors: Said,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // The stand-ins for Jack end by themselves when their input closes.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if thread::panicking() {
+            eprintln!("the daemon's log: {}", text(&self.errors));
+        }
+    }
+}
+
+/// Folders, and the daemon that runs with them behind a [`Door`].
+pub struct Setup {
+    pub root: PathBuf,
+    pub door: Door,
+    running: Option<Daemon>,
+    _dir: tempfile::TempDir,
+}
+
+impl Setup {
+    /// With the projects `shop-api` and `work/docs`. Needs a Tokio runtime with several threads.
+    pub async fn new(script: Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in [
+            "alex/shop-api",
+            "alex/work/docs",
+            "alex/.jack",
+            "bin",
+            "state",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let private = |path: &str| {
+            std::fs::set_permissions(root.join(path), Permissions::from_mode(0o700)).unwrap();
+        };
+        private("state");
+        std::fs::write(root.join("bin/jack"), FAKE_JACK).unwrap();
+        private("bin/jack");
+        std::fs::write(root.join("bin/script.json"), script.to_string()).unwrap();
+        let projects = [root.join("alex/shop-api"), root.join("alex/work/docs")];
+        let trusted = root.join("alex/.jack/trusted-workspaces.json");
+        std::fs::write(trusted, json!(projects).to_string()).unwrap();
+        // The mark that `tmutil` would leave, so that nothing starts it here.
+        let mut mark = Command::new("/usr/bin/xattr");
+        mark.args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"]);
+        let marked = wait_for(&mut start(mark.arg(root.join("state"))), PATIENCE);
+        assert!(marked.success());
+
+        let mut state = State::open(&root.join("state")).unwrap();
+        let mut config = state.config().clone();
+        config.listen.interfaces.clear();
+        config.listen.addresses = vec![Ipv4Addr::LOCALHOST.into()];
+        config.projects = projects.into();
+        state.set_config(config).unwrap();
+        drop(state);
+        let mut setup = Self {
+            root,
+            door: Door::open().await,
+            running: None,
+            _dir: dir,
+        };
+        setup.start_daemon();
+        setup
+    }
+
+    /// Starts the daemon and puts it behind the door. The one before is killed.
+    pub fn start_daemon(&mut self) {
+        self.kill_daemon();
+        // The system may give a free port to anybody at any time. So this takes them from below those that
+        // it gives away, and what counts is that the daemon says that it got one.
+        for _ in 0..STARTS {
+            let [a, b, c, d, ..] = *uuid::Uuid::new_v4().as_bytes();
+            let port = |a, b| 20_000 + u16::from_be_bytes([a, b]) % 25_000;
+            if let Some(daemon) = self.try_start(port(a, b), port(c, d)) {
+                let addr = (Ipv4Addr::LOCALHOST, daemon.port).into();
+                self.running = Some(daemon);
+                return self.door.leads_to(Behind::Address(addr));
+            }
+        }
+        panic!("no port is free");
+    }
+
+    fn try_start(&self, port: u16, pair_port: u16) -> Option<Daemon> {
+        if port == pair_port {
+            return None;
+        }
+        let file = self.root.join("state/config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        config["port"] = port.into();
+        config["pair_port"] = pair_port.into();
+        std::fs::write(&file, config.to_string()).unwrap();
+        let mut command = self.daemon_command("run", &[]);
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = start(&mut command);
+        let said = collect(child.stdout.take().unwrap());
+        let daemon = Daemon {
+            errors: collect(child.stderr.take().unwrap()),
+            child,
+            port,
+            pair_port,
+        };
+        until(&said, "\n");
+        (text(&said) == format!("listening on 127.0.0.1:{port}\n")).then_some(daemon)
+    }
+
+    /// With the `jack` of this setup in `PATH`, and a home folder of its own.
+    pub fn daemon_command(&self, command: &str, args: &[&str]) -> Command {
+        let mut started = Command::new(DAEMON);
+        started.arg(command).args(args);
+        started.arg("--state").arg(self.root.join("state"));
+        let path = [self.root.join("bin"), "/usr/bin".into(), "/bin".into()];
+        started
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("HOME", self.root.join("alex"))
+            .env_remove("JACK_CONFIG_DIR")
+            .env("JACK_BASE_URL", "http://192.0.2.10")
+            .env("JACK_MODEL", "example");
+        started
+    }
+
+    /// As a crash would end it. Nobody is behind the door then.
+    pub fn kill_daemon(&mut self) {
+        self.door.leads_to(Behind::Nobody);
+        self.running = None;
+    }
+
+    pub fn daemon_addr(&self) -> SocketAddr {
+        (Ipv4Addr::LOCALHOST, self.running.as_ref().unwrap().port).into()
+    }
+
+    pub fn daemon_log(&self) -> String {
+        text(&self.running.as_ref().unwrap().errors)
+    }
+
+    /// The same key as the daemon has, for a stand-in.
+    pub fn daemon_identity(&self) -> Identity {
+        Identity::load_or_create(&self.root.join("state")).unwrap()
+    }
+
+    /// What Jack got, in all sessions.
+    pub fn received(&self) -> Vec<String> {
+        let received = std::fs::read_to_string(self.root.join("bin/received"));
+        let received = received.unwrap_or_default();
+        let prompts = received.lines().map(|l| serde_json::from_str(l).unwrap());
+        prompts.collect()
+    }
+
+    /// Opens a pairing on the Mac. The code leads to the door, except for the pairing itself.
+    pub fn pairing(&mut self) -> (Window, PairingCode) {
+        const WAITING: &str = "Waiting for the phone ...\n";
+        for _ in 0..STARTS {
+            let mut window = Window::open(self.daemon_command("pair", &[]));
+            let deadline = Instant::now() + PATIENCE;
+            while !text(&window.said).contains(WAITING) {
+                assert!(Instant::now() < deadline, "it shows no code");
+                if window.child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let said = text(&window.said);
+            let uri = said.lines().find(|l| l.starts_with("jackpilot://"));
+            if let (true, Some(uri)) = (said.contains(WAITING), uri) {
+                let mut code = PairingCode::parse(uri).unwrap();
+                code.port = self.door.port;
+                return (window, code);
+            }
+            // Between two pairings anybody can take that port, but nothing else may go wrong.
+            let (_, said) = window.end();
+            let pair_port = self.running.as_ref().unwrap().pair_port;
+            let in_use = format!("cannot listen on 127.0.0.1 port {pair_port}");
+            assert!(said.contains(&in_use), "{said}");
+            self.start_daemon();
+        }
+        panic!("no port is free for pairing");
+    }
+
+    /// A client command with its folder in this setup.
+    pub fn client(&self, args: &[&str]) -> Client {
+        Client::start(self.client_command(args))
+    }
+
+    pub fn client_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(client_program());
+        command.arg("--dir").arg(self.client_dir()).args(args);
+        // So that a mistake here cannot reach the real folder either.
+        command.env("HOME", self.root.join("alex"));
+        command
+    }
+
+    pub fn client_dir(&self) -> PathBuf {
+        self.root.join("client")
+    }
+
+    /// Pairs the client, with a yes from the person at the Mac.
+    pub fn pair(&mut self) {
+        let (mut window, code) = self.pairing();
+        let mut client = self.client(&["--json", "pair", "-", "--name", DEVICE]);
+        client.types(&code.to_uri());
+        until(&window.said, "Allow this phone? [y/N] ");
+        window.types("y\n");
+        let (status, said) = window.end();
+        assert!(status.success(), "{said}");
+        assert_eq!(client.end(), 0);
+    }
+
+    /// Runs a command that has to work, and returns the one object that it prints.
+    pub fn ask(&self, args: &[&str]) -> Value {
+        let mut client = self.client(&[&["--json"], args].concat());
+        assert_eq!(client.end(), 0, "{args:?}: {}", text(&client.said));
+        let mut said = client.messages();
+        assert_eq!(said.len(), 1, "{args:?}: {said:?}");
+        said.remove(0)
+    }
+
+    /// Starts a session and returns its id.
+    pub fn start_session(&self, name: &str) -> String {
+        let started = self.ask(&["start", "shop-api", "--name", name]);
+        started["session"]["session"].as_str().unwrap().into()
+    }
+
+    pub fn chat(&self, session: &str) -> Client {
+        self.client(&["--json", "chat", session])
+    }
+}
+
+/// A running client. With `--json`, what it prints are messages.
+pub struct Client {
+    child: Child,
+    input: Option<ChildStdin>,
+    pub said: Said,
+    pub errors: Said,
+}
+
+impl Client {
+    pub fn start(mut command: Command) -> Self {
+        command.stdin(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = start(&mut command);
+        Self {
+            input: child.stdin.take(),
+            said: collect(child.stdout.take().unwrap()),
+            errors: collect(child.stderr.take().unwrap()),
+            child,
+        }
+    }
+
+    pub fn types(&mut self, line: &str) {
+        let input = self.input.as_mut().unwrap();
+        input.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    pub fn close_input(&mut self) {
+        self.input = None;
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    pub fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    /// Its exit code, when it has ended by itself and all of its output is there.
+    pub fn end(&mut self) -> i32 {
+        let status = wait_for(&mut self.child, PATIENCE);
+        // The threads that collect hold the other half until the pipes are at their end.
+        let deadline = Instant::now() + PATIENCE;
+        while Arc::strong_count(&self.said) + Arc::strong_count(&self.errors) > 2 {
+            assert!(Instant::now() < deadline, "its output does not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        status.code().expect("a signal ended it")
+    }
+
+    /// All whole lines so far. Each has to be one JSON object.
+    pub fn messages(&self) -> Vec<Value> {
+        let said = text(&self.said);
+        let whole = said.rfind('\n').map_or("", |end| &said[..end]);
+        let messages = whole.lines().map(|line| {
+            let message: Value = serde_json::from_str(line).expect(line);
+            assert!(message.is_object(), "{line}");
+            message
+        });
+        messages.collect()
+    }
+
+    /// Waits until so many messages are like this, and returns the last of them.
+    pub fn until(&self, count: usize, what: &str, is: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let mut found = self.messages().into_iter().filter(|m| is(m));
+            if let Some(message) = found.nth(count - 1) {
+                return message;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never {count} times {what}: {:#?} {}",
+                self.messages(),
+                text(&self.errors)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The numbers of the messages in the session, as they were shown.
+    pub fn numbers(&self) -> Vec<u64> {
+        let messages = self.messages().into_iter();
+        let numbered = messages.filter(|m| m["type"] != "ready");
+        numbered.filter_map(|m| m["seq"].as_u64()).collect()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if thread::panicking() {
+            eprintln!(
+                "the client said: {}{}",
+                text(&self.said),
+                text(&self.errors)
+            );
+        }
+    }
+}
+
+pub type Socket = WebSocketStream<TlsStream<TcpStream>>;
+/// Gets each connection with its path.
+pub type Host = Arc<dyn Fn(String, Socket) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Who answers at a [`Door`].
+#[derive(Clone)]
+pub enum Behind {
+    /// Connections end at once, without a word.
+    Nobody,
+    Address(SocketAddr),
+    /// Somebody without any key, who answers the first message with these bytes.
+    Bytes(&'static [u8]),
+    /// A stand-in for the daemon with this key, which takes any device.
+    Host(Arc<Identity>, Host),
+}
+
+/// A port that stays the same while what is behind it changes, so that no test has to get a port back
+/// that it has given up.
+pub struct Door {
+    pub port: u16,
+    behind: Arc<Mutex<Behind>>,
+}
+
+impl Door {
+    pub async fn open() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let behind = Arc::new(Mutex::new(Behind::Nobody));
+        let now = behind.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let behind = now.lock().unwrap().clone();
+                tokio::spawn(pass(tcp, behind));
+            }
+        });
+        Self { port, behind }
+    }
+
+    /// From the next connection on.
+    pub fn leads_to(&self, behind: Behind) {
+        *self.behind.lock().unwrap() = behind;
+    }
+}
+
+async fn pass(mut tcp: TcpStream, behind: Behind) {
+    match behind {
+        Behind::Nobody => {}
+        Behind::Address(addr) => {
+            if let Ok(mut to) = TcpStream::connect(addr).await {
+                let _ = copy_bidirectional(&mut tcp, &mut to).await;
+                let _ = to.shutdown().await;
+            }
+        }
+        Behind::Bytes(answer) => {
+            let _ = tcp.read(&mut [0; 4096]).await;
+            let _ = tcp.write_all(answer).await;
+        }
+        Behind::Host(identity, host) => {
+            let tls = TlsAcceptor::from(server_config(&identity, |_| true).unwrap());
+            let Ok(tls) = tls.accept(tcp).await else {
+                return;
+            };
+            let mut path = String::new();
+            #[allow(clippy::result_large_err)] // The library wants it like this.
+            let look = |request: &Request, response: Response| -> Result<_, ErrorResponse> {
+                path = request.uri().to_string();
+                Ok(response)
+            };
+            if let Ok(ws) = accept_hdr_async(tls, look).await {
+                host(path, ws).await;
+            }
+            return;
+        }
+    }
+    // Explicitly: a process that another test starts can have a copy of it for a moment, and then
+    // dropping it would not end the connection.
+    let _ = tcp.shutdown().await;
+}
