@@ -4,6 +4,7 @@
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
@@ -49,6 +50,15 @@ impl Drop for Daemon {
         // The stand-ins end by themselves when their input closes.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Only its log has the reason why a start failed: the answer to the phone leaves it out.
+        if std::thread::panicking() {
+            let mut log = Vec::new();
+            // SAFETY: it only changes a flag of a descriptor that is open. Another process may still
+            // hold the other end, so this cannot wait for its end.
+            unsafe { libc::fcntl(self.errors.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let _ = self.errors.read_to_end(&mut log);
+            eprintln!("the daemon's log: {}", String::from_utf8_lossy(&log));
+        }
     }
 }
 
@@ -452,9 +462,10 @@ async fn control_bad_names_are_refused() {
     let start = json!({ "op": "start_session", "project": "shop-api", "name": "tests" });
     phone.request(start.clone()).await;
     phone.request(start).await;
-    let mut results = [phone.next().await, phone.next().await].map(|r| r["result"].clone());
-    results.sort_by_key(Value::to_string);
-    assert_eq!(results, ["error", "started"]);
+    let replies = [phone.next().await, phone.next().await];
+    let mut results = replies.each_ref().map(|r| &r["result"]);
+    results.sort_by_key(|r| r.to_string());
+    assert_eq!(results, ["error", "started"], "{replies:?}");
     // The name of an ended session is free.
     let stop = json!({ "op": "stop_session", "session": other["session"] });
     assert_eq!(phone.ask(stop).await["result"], "stopped");
@@ -607,6 +618,40 @@ async fn control_a_slow_start_holds_up_nobody() {
     answered.sort_unstable();
     assert_eq!(answered, open);
     assert_eq!(phone.sessions().await.len(), 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_a_failed_start_gives_its_name_back() {
+    let mut setup = Setup::new(json!([]));
+    let held = hold(&setup);
+    let mut phone = setup.control().await;
+    let start = json!({ "op": "start_session", "project": "shop-api", "name": "tests" });
+    let ids = [
+        phone.request(start.clone()).await,
+        phone.request(start).await,
+    ];
+    // Either of them can be the first to get the name. The other is refused while Jack still waits.
+    let refused = phone.next().await;
+    let message = "another open session has this name";
+    assert_eq!(refused["message"], message, "{refused}");
+
+    // Now the one with the name fails too, for a reason of its own.
+    let jack = setup.root.join("bin/jack.py");
+    let works = setup.root.join("bin/works.py");
+    std::fs::rename(&jack, &works).unwrap();
+    std::fs::remove_file(held).unwrap();
+    let failed = phone.next().await;
+    let message = "Jack could not be started";
+    assert_eq!(failed["message"], message, "{failed}");
+    let mut answered = [&refused, &failed].map(|reply| reply["id"].as_u64().unwrap());
+    answered.sort_unstable();
+    assert_eq!(answered, ids);
+    assert_eq!(phone.sessions().await, [Value::Null; 0]);
+
+    std::fs::rename(&works, &jack).unwrap();
+    phone.start("shop-api", Some("tests")).await;
+    let errors = setup.stop();
+    assert!(errors.contains("jack --version failed"), "{errors}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
