@@ -1,0 +1,6 @@
+{
+  "type": "error",
+  "code": "not_pending",
+  "ref": "a-0001",
+  "message": "This request was already answered."
+}

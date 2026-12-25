@@ -12,8 +12,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -26,8 +26,13 @@ const ALLOWED: &str = "jack-pilot-guard: allowed";
 pub const REFUSED: u8 = 2;
 /// Far below the hook's own time limit, after which Jack would let the call run.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
+/// For all questions to git together. It ends before [`TIME_LIMIT`], because a git that still runs
+/// has to be ended by the guard and would outlive it otherwise.
+const ALL_GIT_TIME_LIMIT: Duration = Duration::from_secs(9);
 /// For one question to git, which normally answers in a few hundredths of a second.
 const GIT_TIME_LIMIT: Duration = Duration::from_secs(3);
+/// Part of the reason when git is the cause of a refusal.
+pub(super) const NO_ANSWER: &str = "git gives no answer";
 
 /// Protected at any depth, in any spelling the file system accepts.
 const PROTECTED: [&str; 3] = [".jack", ".mcp.json", ".git"];
@@ -96,6 +101,10 @@ pub fn command(program: &str, git: &str) -> String {
 
 /// Reads one hook call from standard input and answers it.
 pub fn run(git: &Path) -> ExitCode {
+    let git = Git {
+        program: git,
+        deadline: Instant::now() + ALL_GIT_TIME_LIMIT,
+    };
     std::thread::spawn(|| {
         std::thread::sleep(TIME_LIMIT);
         // Not `eprintln!`: a panic here would end only this thread.
@@ -104,7 +113,7 @@ pub fn run(git: &Path) -> ExitCode {
     });
     let mut call = Vec::new();
     let answer = match std::io::stdin().read_to_end(&mut call) {
-        Ok(_) => check(&call, git),
+        Ok(_) => check(&call, &git),
         Err(e) => Err(format!("The call could not be read: {e}.")),
     };
     match answer.and_then(|()| {
@@ -127,7 +136,7 @@ struct Call {
 }
 
 /// `Err` holds the reason, which the model gets to read.
-fn check(call: &[u8], git: &Path) -> Result<(), String> {
+fn check(call: &[u8], git: &Git) -> Result<(), String> {
     let call: Call =
         serde_json::from_slice(call).map_err(|_| "The call has an unknown shape.".to_string())?;
     if call.hook_event_name != "PreToolUse" {
@@ -166,7 +175,7 @@ fn check(call: &[u8], git: &Path) -> Result<(), String> {
     }
 }
 
-fn check_path(folder: &Path, spelled: &str, git: &Path) -> Result<(), String> {
+fn check_path(folder: &Path, spelled: &str, git: &Git) -> Result<(), String> {
     let path = Path::new(spelled);
     // A sub-agent can work in another folder than the one this hook is told about, and Jack expands
     // `~` itself. The tools ask for absolute paths anyway.
@@ -185,11 +194,15 @@ fn check_path(folder: &Path, spelled: &str, git: &Path) -> Result<(), String> {
         return refused();
     }
     let folder = std::fs::canonicalize(folder).map_err(unclear)?;
-    if led_to(&folder, &target, git)
-        .map_err(unclear)?
-        .iter()
-        .any(|p| is_inside(&target, p))
-    {
+    let mut places = led_to(&folder, &target, git).map_err(unclear)?;
+    places.retain(|place| is_inside(&target, &place.path));
+    if let Some(setting) = places.iter().find_map(|place| place.setting.as_ref()) {
+        return Err(format!(
+            "{spelled} can start commands: its name is in the git setting {setting}. \
+             It cannot be changed from this session."
+        ));
+    }
+    if !places.is_empty() {
         return refused();
     }
     match std::fs::metadata(&target) {
@@ -250,9 +263,25 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
         .all(|c| parts.next() == Some(fold(c.as_os_str())))
 }
 
+/// A file or folder that is protected although its name is an ordinary one.
+struct Place {
+    path: PathBuf,
+    /// The git setting that names it, for the reason: `clean` alone would explain nothing.
+    setting: Option<String>,
+}
+
+impl From<PathBuf> for Place {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            setting: None,
+        }
+    }
+}
+
 /// Places with ordinary names that the protected files lead to: a git hook that is a link to
 /// `scripts/`, a hooks folder set in git's configuration, a script that Jack's settings start.
-fn led_to(folder: &Path, target: &Path, git: &Path) -> std::io::Result<Vec<PathBuf>> {
+fn led_to(folder: &Path, target: &Path, git: &Git) -> std::io::Result<Vec<Place>> {
     let mut found = Vec::new();
     for dir in target.ancestors().skip(1) {
         if !dir.starts_with(folder) {
@@ -261,18 +290,12 @@ fn led_to(folder: &Path, target: &Path, git: &Path) -> std::io::Result<Vec<PathB
         follow(&dir.join(".mcp.json"), 0, &mut found)?;
         // Deep enough for `.jack/plugin/hooks/hooks.json`.
         follow(&dir.join(".jack"), 3, &mut found)?;
-        follow_git(dir, &mut found)?;
-        ask_git(git, dir, &mut found)?;
+        repository(git, dir, &mut found)?;
     }
-    // The session's folder can be a part of a repository whose hooks lie inside that part. A folder
-    // with its own `.git` was asked about above.
-    let repository = folder.ancestors().find(|dir| {
-        let meta = std::fs::symlink_metadata(dir.join(".git"));
-        !matches!(meta, Err(e) if e.kind() == ErrorKind::NotFound)
-    });
-    if let Some(outer) = repository.filter(|dir| *dir != folder) {
-        follow_git(outer, &mut found)?;
-        ask_git(git, outer, &mut found)?;
+    // The session's folder can be a part of a repository whose hooks lie inside that part, and that
+    // repository a part of another one.
+    for dir in folder.ancestors().skip(1) {
+        repository(git, dir, &mut found)?;
     }
     for config in [
         ".jack/settings.json",
@@ -285,14 +308,14 @@ fn led_to(folder: &Path, target: &Path, git: &Path) -> std::io::Result<Vec<PathB
         };
         let config: Value = serde_json::from_str(&text).unwrap_or_default();
         for key in ["hooks", "mcpServers"] {
-            scripts(folder, &config[key], &mut found);
+            scripts(folder, &config[key], None, &mut found);
         }
     }
     Ok(found)
 }
 
 /// Collects where `path`, and the entries up to `depth` levels below it, really are.
-fn follow(path: &Path, depth: u8, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn follow(path: &Path, depth: u8, found: &mut Vec<Place>) -> std::io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         meta => meta?,
@@ -304,12 +327,32 @@ fn follow(path: &Path, depth: u8, found: &mut Vec<PathBuf>) -> std::io::Result<(
         }
     }
     if meta.is_symlink() {
-        found.push(real);
+        found.push(real.into());
     }
     Ok(())
 }
 
-fn follow_git(dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// Collects what the repository in `dir` leads to, if there is one.
+fn repository(git: &Git, dir: &Path, found: &mut Vec<Place>) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir.join(".git")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        // Any other error comes back below.
+        _ => {}
+    }
+    let mut all = || {
+        follow_git(dir, found)?;
+        hooks_in_use(git, dir, found)?;
+        let mut read = Vec::new();
+        let conditional = settings(git, dir, None, &mut read, found)?;
+        conditional_files(git, dir, conditional, read, found)
+    };
+    all().map_err(|e| {
+        let dir = dir.display();
+        std::io::Error::other(format!("{NO_ANSWER} about the repository in {dir}: {e}"))
+    })
+}
+
+fn follow_git(dir: &Path, found: &mut Vec<Place>) -> std::io::Result<()> {
     let mut git = dir.join(".git");
     follow(&git, 0, found)?;
     if git.is_file() {
@@ -319,41 +362,42 @@ fn follow_git(dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
             return Ok(());
         };
         git = resolve(&dir.join(real.trim()), 0)?;
-        found.push(git.clone());
+        found.push(git.clone().into());
         if let Some(common) = read(&git.join("commondir"))? {
             git = resolve(&git.join(common.trim()), 0)?;
-            found.push(git.clone());
+            found.push(git.clone().into());
         }
     }
     follow(&git.join("config"), 0, found)?;
     follow(&git.join("hooks"), 1, found)?;
+    // `settings` finds all that git counts. This reader also takes one that git ignores, such as in
+    // another section, which can only refuse more.
     for line in read(&git.join("config"))?.unwrap_or_default().lines() {
         if let Some((key, value)) = line.split_once('=') {
             if key.trim().eq_ignore_ascii_case("hookspath") {
                 let hooks = resolve(&dir.join(value.trim().trim_matches('"')), 0)?;
                 follow(&hooks, 1, found)?;
-                found.push(hooks);
+                found.push(hooks.into());
             }
         }
     }
     Ok(())
 }
 
-/// Collects what git itself says about the repository in `dir`: where its hooks are, the
-/// configuration files it reads, and the scripts that settings in them start. [`follow_git`] knows
-/// neither included files nor the user's own configuration, and only the simplest spelling.
-fn ask_git(git: &Path, dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    let repository = dir.join(".git");
-    match std::fs::symlink_metadata(&repository) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        meta => meta?,
-    };
-    const GET_ALL: &str = "--get-all";
-    // None of the questions makes git start a program, whatever the configuration says.
-    let ask = |question: &[&OsStr]| {
-        let mut command = Command::new(git);
+struct Git<'a> {
+    program: &'a Path,
+    /// When the last question has to be answered.
+    deadline: Instant,
+}
+
+impl Git<'_> {
+    /// Asks one question about the repository in `dir`. The questions here make git start no
+    /// program, whatever the configuration says.
+    fn ask(&self, dir: &Path, question: &[&OsStr]) -> std::io::Result<Vec<u8>> {
+        let mut command = Command::new(self.program);
         // Named, because git would answer for an outer repository when this one is damaged.
-        command.arg("--no-pager").arg("--git-dir").arg(&repository);
+        command.args(["--no-pager", "--git-dir"]);
+        command.arg(dir.join(".git"));
         command.args(question).current_dir(dir);
         for (name, _) in std::env::vars_os() {
             let bytes = name.as_bytes();
@@ -363,30 +407,48 @@ fn ask_git(git: &Path, dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<
             }
         }
         command.env("GIT_TERMINAL_PROMPT", "0");
-        match launch::run(command, b"", GIT_TIME_LIMIT) {
-            Ok((status, answer)) if status.success() => Ok(answer),
-            // Not a failure: the key is not set.
-            Ok((status, _)) if status.code() == Some(1) && question.contains(&GET_ALL.as_ref()) => {
-                Ok(Vec::new())
-            }
-            _ => Err(std::io::Error::other(format!(
-                "git gives no answer about the repository in {}",
-                dir.display()
-            ))),
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        let output = launch::run(command, b"", GIT_TIME_LIMIT.min(left), Stdio::null())
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(std::io::Error::other(output.status.to_string()))
         }
-    };
+    }
+}
 
-    let hooks =
-        ask(&["rev-parse", "--path-format=absolute", "--git-path", "hooks"].map(OsStr::new))?;
+/// Collects the hooks folder that git uses for the repository in `dir`.
+fn hooks_in_use(git: &Git, dir: &Path, found: &mut Vec<Place>) -> std::io::Result<()> {
+    let question = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
+    let hooks = git.ask(dir, &question.map(OsStr::new))?;
     let hooks = hooks.strip_suffix(b"\n").unwrap_or(&hooks);
     let hooks = resolve(&dir.join(OsStr::from_bytes(hooks)), 0)?;
     follow(&hooks, 1, found)?;
-    found.push(hooks);
+    found.push(hooks.into());
+    Ok(())
+}
 
-    let config = ask(&["config", "--list", "--show-origin", "-z", "--includes"].map(OsStr::new))?;
+/// Collects the files that git's configuration consists of, and the hooks folders and scripts that
+/// settings in it name. `only` is one file that does not count now; without it, all that count are
+/// read. Adds what was read to `read`, and returns the files that a condition may keep out.
+fn settings(
+    git: &Git,
+    dir: &Path,
+    only: Option<&Path>,
+    read: &mut Vec<PathBuf>,
+    found: &mut Vec<Place>,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut question = ["config", "--list", "--show-origin", "-z", "--includes"]
+        .map(OsStr::new)
+        .to_vec();
+    if let Some(file) = only {
+        question.extend([OsStr::new("--file"), file.as_os_str()]);
+    }
+    let config = git.ask(dir, &question)?;
     let mut parts = config.split(|b| *b == 0);
     let mut last = None;
-    let (mut in_use, mut conditional) = (Vec::new(), Vec::new());
+    let mut conditional = Vec::new();
     while let (Some(origin), Some(entry)) = (parts.next(), parts.next()) {
         // Settings from the environment have no file.
         let file = origin.strip_prefix(b"file:");
@@ -394,49 +456,94 @@ fn ask_git(git: &Path, dir: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<
         if last != Some(origin) {
             last = Some(origin);
             if let Some(file) = &file {
-                in_use.push(resolve(file, 0)?);
+                found.push(resolve(file, 0)?.into());
+                read.push(as_named(file)?);
             }
         }
-        let entry = String::from_utf8_lossy(entry);
-        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        let mut entry = entry.splitn(2, |b| *b == b'\n');
+        let key = String::from_utf8_lossy(entry.next().unwrap_or_default());
+        let value = entry.next();
         if key.starts_with("include") && key.ends_with(".path") {
             // It may be missing, or count only on some branches, so it need not be an origin.
-            let path = match (value.strip_prefix("~/"), std::env::var_os("HOME")) {
-                (Some(rest), Some(home)) => Path::new(&home).join(rest),
-                _ => {
-                    let from = file.as_deref().and_then(Path::parent);
-                    from.unwrap_or(dir).join(value)
-                }
-            };
-            let path = resolve(&path, 0)?;
+            let from = file.as_deref().and_then(Path::parent).unwrap_or(dir);
+            let path = from.join(expand(value.unwrap_or_default())?);
             if key.starts_with("includeif.") {
-                conditional.push(path.clone());
+                conditional.push(as_named(&path)?);
             }
-            found.push(path);
-        } else if starts_a_program(key, value) {
-            // `!` only tells git that this is a shell command.
-            let command = value.trim_start_matches('!');
-            scripts(dir, &Value::String(command.into()), found);
+            found.push(resolve(&path, 0)?.into());
+        } else if key == "core.hookspath" {
+            // Also when a later value wins now: on another branch, or without a variable that is
+            // set here, this one can be in force.
+            let value =
+                value.ok_or_else(|| std::io::Error::other("core.hooksPath has no value"))?;
+            if !value.is_empty() {
+                let hooks = resolve(&dir.join(expand(value)?), 0)?;
+                follow(&hooks, 1, found)?;
+                found.push(hooks.into());
+            }
+        } else {
+            let value = String::from_utf8_lossy(value.unwrap_or_default());
+            if starts_a_program(&key, &value) {
+                // `!` only tells git that this is a shell command.
+                let command = value.trim_start_matches('!');
+                scripts(dir, &Value::String(command.into()), Some(&key), found);
+            }
         }
     }
-    // Another branch can make these count, and then the hooks they name run.
-    conditional.retain(|file| !in_use.contains(file));
-    for file in conditional {
-        let question = ["config", "--includes", "--type=path", "-z", GET_ALL].map(OsStr::new);
-        let key = [
-            "--file".as_ref(),
-            file.as_os_str(),
-            "core.hooksPath".as_ref(),
-        ];
-        let answer = ask(&[&question[..], &key[..]].concat())?;
-        for hooks in answer.split(|b| *b == 0).filter(|h| !h.is_empty()) {
-            let hooks = resolve(&dir.join(OsStr::from_bytes(hooks)), 0)?;
-            follow(&hooks, 1, found)?;
-            found.push(hooks);
+    Ok(conditional)
+}
+
+/// Collects the same from files that do not count now. Another branch can make them count, and then
+/// the programs they name run.
+fn conditional_files(
+    git: &Git,
+    dir: &Path,
+    mut files: Vec<PathBuf>,
+    mut read: Vec<PathBuf>,
+    found: &mut Vec<Place>,
+) -> std::io::Result<()> {
+    while let Some(file) = files.pop() {
+        // One that is missing says nothing yet, and nobody can write it from here.
+        if read.contains(&file) || !file.try_exists()? {
+            continue;
         }
+        // An empty file is no origin of anything.
+        read.push(file.clone());
+        files.extend(settings(git, dir, Some(&file), &mut read, found)?);
+        // For a link, git does not read the real file in its own folder. Doing it as well can only
+        // refuse more.
+        files.push(resolve(&file, 0)?);
     }
-    found.extend(in_use);
     Ok(())
+}
+
+/// The one spelling of `path` that git reads the same way. A link at its end stays, because git
+/// takes the paths in a linked file from the folder of the link. Everything before it is resolved,
+/// so that files which lead to each other do not get a longer path every time.
+fn as_named(path: &Path) -> std::io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(resolve(parent, 0)?.join(name)),
+        _ => resolve(path, 0),
+    }
+}
+
+/// A path as git's configuration spells it. Only git knows what `~name/`, `%(prefix)/` and
+/// `:(optional)` stand for.
+fn expand(value: &[u8]) -> std::io::Result<PathBuf> {
+    if let Some(rest) = value.strip_prefix(b"~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            let start = rest.iter().take_while(|b| **b == b'/').count();
+            return Ok(Path::new(&home).join(OsStr::from_bytes(&rest[start..])));
+        }
+    }
+    if [&b"~"[..], b"%(", b":("]
+        .iter()
+        .any(|p| value.starts_with(p))
+    {
+        let value = String::from_utf8_lossy(value);
+        return Err(std::io::Error::other(format!("{value} is not clear")));
+    }
+    Ok(OsStr::from_bytes(value).into())
 }
 
 /// Whether git runs `value` as a command. Git prints the last part of a key in lower case.
@@ -467,11 +574,15 @@ fn starts_a_program(key: &str, value: &str) -> bool {
     }
 }
 
-/// Collects the files in `folder` that the commands in `config` name.
-fn scripts(folder: &Path, config: &Value, found: &mut Vec<PathBuf>) {
+/// Collects the files in `folder` that the commands in `config` name. `setting` is git's name for it.
+fn scripts(folder: &Path, config: &Value, setting: Option<&str>, found: &mut Vec<Place>) {
     match config {
-        Value::Array(items) => items.iter().for_each(|v| scripts(folder, v, found)),
-        Value::Object(items) => items.values().for_each(|v| scripts(folder, v, found)),
+        Value::Array(items) => items
+            .iter()
+            .for_each(|v| scripts(folder, v, setting, found)),
+        Value::Object(items) => items
+            .values()
+            .for_each(|v| scripts(folder, v, setting, found)),
         Value::String(text) => {
             for word in text.split(|c: char| c.is_whitespace() || "'\"`;&|()<>=".contains(c)) {
                 // `$PROJECT/scripts/check.sh`
@@ -483,7 +594,10 @@ fn scripts(folder: &Path, config: &Value, found: &mut Vec<PathBuf>) {
                 // A script that is missing now would run as soon as somebody writes it.
                 if !path.is_dir() && (word.contains('/') || path.exists()) {
                     // A word that cannot be a path is no script either.
-                    found.extend(resolve(&path, 0));
+                    found.extend(resolve(&path, 0).map(|path| Place {
+                        path,
+                        setting: setting.map(Into::into),
+                    }));
                 }
             }
         }

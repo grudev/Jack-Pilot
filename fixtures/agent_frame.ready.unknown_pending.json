@@ -1,0 +1,14 @@
+{
+  "type": "ready",
+  "proto": 1,
+  "session": "s-0001",
+  "seq": 42,
+  "oldest_seq": 1,
+  "running": true,
+  "pending": [
+    {
+      "type": "from_the_future",
+      "detail": "example"
+    }
+  ]
+}

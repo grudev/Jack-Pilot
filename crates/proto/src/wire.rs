@@ -20,11 +20,27 @@
 //! **Session**, one for each session the client follows:
 //! 1. client: [`ClientFrame::Hello`];
 //! 2. daemon: [`AgentFrame::Ready`];
-//! 3. daemon: [`AgentFrame::Frame`]s, first the replayed ones, then live. Meanwhile the client can
-//!    send [`ClientFrame::Say`] and [`ClientFrame::Interrupt`].
+//! 3. daemon: the numbered messages, first the replayed ones, then live. These are
+//!    [`AgentFrame::Frame`], the requests [`AgentFrame::PermissionRequest`] and
+//!    [`AgentFrame::QuestionRequest`], and [`AgentFrame::PermissionResolved`] and
+//!    [`AgentFrame::QuestionResolved`], which close them. They share one sequence of `seq`;
+//! 4. client, at any time after `Ready`: [`ClientFrame::Say`], [`ClientFrame::Interrupt`],
+//!    [`ClientFrame::PermissionReply`] and [`ClientFrame::QuestionReply`]. The daemon answers each
+//!    with one [`AgentFrame::Accepted`] or one [`AgentFrame::Error`] that has its `id` in `ref`, not
+//!    always in order.
 //!
 //! The path names the session, not a message. If there is no such session, the daemon still completes
 //! the handshake and reads the hello, so that the client gets a reason and not just a failed connect.
+//!
+//! **Requests.** Jack waits for an answer to a request, without limit. The first answer that the
+//! daemon takes counts, from whichever client. Then every client gets the `*_resolved` message, also
+//! the one that answered, before or after its `Accepted`. A reply that comes too late gets
+//! [`error_code::NOT_PENDING`] and changes nothing.
+//! - A replayed request can be closed already. Open are only those in `pending` of `Ready`, and those
+//!   with a `seq` above the one in `Ready`, until their `*_resolved` comes.
+//! - A lost connection, an error or a countdown at zero is never an answer.
+//! - A request also closes without a person: when its turn is interrupted, or when its session ends.
+//!   Then the daemon says `deny` or `declined`, by [`resolved_by::DAEMON`].
 //!
 //! **Errors that close the connection.** On control and session connections the daemon sends these in
 //! place of `Ready`, and closes:
@@ -37,15 +53,18 @@
 //!
 //! **Any other error leaves the connection open**, also `BAD_FRAME` for a later message. On control,
 //! an error that belongs to a request is a [`ControlResult::Error`] with its `id`, whatever the code.
-//! If no `id` could be read, it is a [`ControlLink::Error`].
+//! If no `id` could be read, it is a [`ControlLink::Error`]. On a session connection, `ref` has the
+//! `id` whenever one could be read, also for `BAD_FRAME`.
 //!
 //! **Rules for all messages:**
 //! - Receivers read messages as [`Incoming`], and ignore types and fields they do not know.
-//! - `id` numbers, `seq` and `ts` stay below 2^53, so that every JSON reader can hold them exactly.
+//! - `id` numbers, `seq`, `ts` and `timeout_ms` stay below 2^53, so that every JSON reader can hold
+//!   them exactly.
 //! - Senders never repeat a key in an object. A receiver takes the last one or refuses the message.
 //! - The size limits, [`crate::MAX_CLIENT_FRAME`] and [`crate::MAX_DAEMON_FRAME`], apply to the raw
 //!   message, before it is decoded.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -92,6 +111,19 @@ pub mod error_code {
     pub const NOT_RUNNING: &str = "not_running";
     /// The session cannot do this now, for example because it is still stopping. Try again later.
     pub const BUSY: &str = "busy";
+    /// A reply to a request that is not open: it was already answered, its turn was interrupted, its
+    /// session ended, or there never was one of that kind with this `request_id`. A reply gets this
+    /// and not [`NOT_RUNNING`], so that a second phone can say "already answered" and not "failed".
+    pub const NOT_PENDING: &str = "not_pending";
+}
+
+/// Values of `by` that are not the name of a device. No device can take them: a device name never
+/// starts with `@`, and the daemon refuses to pair one that does.
+pub mod resolved_by {
+    /// The person at the Mac.
+    pub const MAC: &str = "@mac";
+    /// The daemon itself, because nobody could answer any more. Always a `deny` or `declined`.
+    pub const DAEMON: &str = "@daemon";
 }
 
 /// The fields that can name a message's type, each with the names this build knows.
@@ -156,6 +188,7 @@ pub struct PairRequest {
     pub proto: u8,
     /// Base64url of the secret in the pairing code.
     pub secret: String,
+    /// Must not start with `@`: see [`resolved_by`].
     pub device_name: String,
 }
 
@@ -345,12 +378,134 @@ pub enum ClientFrame {
     },
     /// A prompt. Sending the same `id` again is safe: it runs once.
     Say { id: String, text: String },
-    /// Stop the current turn.
+    /// Stop the current turn. Open requests of that turn close with it. If Jack runs but no turn
+    /// does, there is nothing to do and the answer is still [`AgentFrame::Accepted`]. In a stopped
+    /// session it is [`error_code::NOT_RUNNING`].
     Interrupt { id: String },
+    /// The answer to a [`PermissionRequest`]. It has no `author`: the daemon knows the device by the
+    /// key of its connection, and ignores a name in the message.
+    ///
+    /// Sending it again is safe, because a request takes one answer. The second one gets
+    /// [`error_code::NOT_PENDING`], and [`AgentFrame::PermissionResolved`] says what was decided.
+    PermissionReply {
+        request_id: String,
+        decision: Decision,
+        id: String,
+    },
+    /// The answer to a [`QuestionRequest`]. What [`ClientFrame::PermissionReply`] says about `author`
+    /// and about sending again is true here too.
+    QuestionReply {
+        request_id: String,
+        /// The person does not want to answer. Then `answers` is empty, and ignored if it is not.
+        declined: bool,
+        /// From the `id` of a [`Question`] to the labels chosen for it, or the person's own words.
+        /// Always a list, also for a single choice. A question without an answer is left out.
+        answers: BTreeMap<String, Vec<String>>,
+        id: String,
+    },
 }
 
 impl Tagged for ClientFrame {
-    const TAGS: Tags = &[("type", &["hello", "say", "interrupt"])];
+    const TAGS: Tags = &[(
+        "type",
+        &[
+            "hello",
+            "say",
+            "interrupt",
+            "permission_reply",
+            "question_reply",
+        ],
+    )];
+}
+
+/// The answer to a permission request. Only the exact strings `allow` and `deny` decode. Anything
+/// else is a wrong field, and so an error. Jack knows two more, and neither gets through here:
+/// - it takes `always` for a plain allow, although the word promises more;
+/// - it sends `cancelled` when a request closes without an answer. The daemon turns that into a
+///   `deny` by [`resolved_by::DAEMON`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+// Through a string, because a derived enum would also read `{"allow":null}` as an allow.
+impl TryFrom<String> for Decision {
+    type Error = &'static str;
+
+    fn try_from(decision: String) -> Result<Self, Self::Error> {
+        match decision.as_str() {
+            "allow" => Ok(Self::Allow),
+            "deny" => Ok(Self::Deny),
+            _ => Err("a decision is `allow` or `deny`"),
+        }
+    }
+}
+
+/// Jack asks if it may use a tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    /// Names one request in the whole history of the session. Jack counts from 1 again each time it
+    /// starts, so the daemon must not pass Jack's own id on: a late reply could then allow another
+    /// command than the one the person saw.
+    pub request_id: String,
+    pub tool: String,
+    /// What the tool gets, as Jack sent it. Its shape depends on the tool.
+    pub input: Value,
+    /// Why Jack has to ask.
+    pub reason: String,
+    /// Advice for a countdown, and nothing more. Jack still waits when the time is over, so the
+    /// request stays open and can still be answered.
+    pub timeout_ms: u64,
+    pub seq: u64,
+    pub ts: u64,
+}
+
+/// Jack asks the person one or more questions, answered together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    /// As in [`PermissionRequest`]. The two kinds never share an id.
+    pub request_id: String,
+    /// As in [`PermissionRequest`].
+    pub timeout_ms: u64,
+    pub seq: u64,
+    pub questions: Vec<Question>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// Unique only inside its request.
+    pub id: String,
+    /// A short label for the question.
+    pub header: String,
+    pub question: String,
+    /// More than one option can be chosen. The name in JSON is Jack's.
+    #[serde(rename = "multiSelect")]
+    pub multi_select: bool,
+    pub options: Vec<QuestionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    /// This is what goes into `answers`.
+    pub label: String,
+    pub description: String,
+    /// A longer text to show for this option. Jack sends `null` for none; the daemon leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// A request that is still open: the same message that [`AgentFrame`] has under the same name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PendingRequest {
+    PermissionRequest(PermissionRequest),
+    QuestionRequest(QuestionRequest),
+}
+
+impl Tagged for PendingRequest {
+    const TAGS: Tags = &[("type", &["permission_request", "question_request"])];
 }
 
 /// Daemon to client, on a session connection.
@@ -365,17 +520,47 @@ pub enum AgentFrame {
         /// Oldest frame still held. If it is past the client's cursor + 1, history was dropped.
         oldest_seq: u64,
         running: bool,
+        /// The requests that are open at `seq`, oldest first, so that a client that comes back knows
+        /// them at once, even if the history no longer has them. The replay can bring the same ones
+        /// again. An older daemon does not send this field; that means none. A kind of request that
+        /// this build does not know is ignored, like any unknown message.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending: Vec<Incoming<PendingRequest>>,
     },
     Frame {
         seq: u64,
         ts: u64,
-        /// The device that sent a prompt; absent for Jack's own output.
+        /// The device that sent a prompt; absent for Jack's own output. The daemon takes it from the
+        /// key of the connection, never from a message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         author: Option<String>,
         /// One whole `stream-json` message from Jack, or a [`PilotMessage`].
         msg: Value,
     },
-    /// The prompt with this id was handed to Jack, now or earlier.
+    PermissionRequest(PermissionRequest),
+    /// The request is closed, for every client.
+    PermissionResolved {
+        request_id: String,
+        decision: Decision,
+        /// Who decided: the name of the device, or one of [`resolved_by`]. The daemon takes the name
+        /// from the key of the connection, never from a message.
+        by: String,
+        seq: u64,
+    },
+    QuestionRequest(QuestionRequest),
+    /// The request is closed, for every client.
+    QuestionResolved {
+        request_id: String,
+        /// As in `PermissionResolved`.
+        by: String,
+        /// Nobody answered the questions: a person declined, or nobody could answer.
+        declined: bool,
+        seq: u64,
+    },
+    /// The daemon did what the message with this id asks:
+    /// - a prompt was handed to Jack, now or earlier;
+    /// - an interrupt was handed to Jack, or no turn was running;
+    /// - a reply was the one that answered its request.
     Accepted {
         #[serde(rename = "ref")]
         reference: String,
@@ -390,7 +575,19 @@ pub enum AgentFrame {
 }
 
 impl Tagged for AgentFrame {
-    const TAGS: Tags = &[("type", &["ready", "frame", "accepted", "error"])];
+    const TAGS: Tags = &[(
+        "type",
+        &[
+            "ready",
+            "frame",
+            "permission_request",
+            "permission_resolved",
+            "question_request",
+            "question_resolved",
+            "accepted",
+            "error",
+        ],
+    )];
 }
 
 /// The daemon's own messages in a session's history. They travel as `msg` in [`AgentFrame::Frame`],
@@ -478,6 +675,95 @@ mod tests {
 
         let bad = serde_json::json!({"type": "pilot_prompt", "id": "p1"});
         assert!(PilotMessage::from_msg(&bad).unwrap().is_err());
+    }
+
+    #[test]
+    fn only_allow_and_deny_are_decisions() {
+        let reply = |decision: &str| {
+            let json = format!(
+                r#"{{"type":"permission_reply","request_id":"r1","decision":{decision},"id":"a1"}}"#
+            );
+            serde_json::from_str::<Incoming<ClientFrame>>(&json)
+        };
+        let resolved = |decision: &str| {
+            let json = format!(
+                r#"{{"type":"permission_resolved","request_id":"r1","decision":{decision},"by":"@mac","seq":1}}"#
+            );
+            serde_json::from_str::<Incoming<AgentFrame>>(&json)
+        };
+        for (text, expected) in [
+            (r#""allow""#, Decision::Allow),
+            (r#""deny""#, Decision::Deny),
+        ] {
+            assert!(matches!(
+                reply(text).unwrap(),
+                Incoming::Known(ClientFrame::PermissionReply { decision, .. }) if decision == expected
+            ));
+            assert!(matches!(
+                resolved(text).unwrap(),
+                Incoming::Known(AgentFrame::PermissionResolved { decision, .. }) if decision == expected
+            ));
+        }
+        // An error, and not `Unknown`: a receiver ignores those, and nobody would hear of the reply.
+        for text in [
+            r#""always""#,
+            r#""cancelled""#,
+            r#""later""#,
+            r#""Allow""#,
+            r#""ALLOW""#,
+            r#"" allow""#,
+            r#""""#,
+            "null",
+            "true",
+            "1",
+            r#"["allow"]"#,
+            r#"{"allow":null}"#,
+        ] {
+            assert!(reply(text).is_err(), "accepted {text} in a reply");
+            assert!(resolved(text).is_err(), "accepted {text} in a resolution");
+        }
+    }
+
+    #[test]
+    fn replies_with_wrong_fields_are_errors() {
+        for json in [
+            r#"{"type":"permission_reply","request_id":"r1","id":"a1"}"#,
+            r#"{"type":"permission_reply","request_id":"r1","decision":"allow"}"#,
+            r#"{"type":"permission_reply","decision":"allow","id":"a1"}"#,
+            r#"{"type":"question_reply","request_id":"r1","answers":{},"id":"a1"}"#,
+            r#"{"type":"question_reply","request_id":"r1","declined":false,"id":"a1"}"#,
+            r#"{"type":"question_reply","request_id":"r1","declined":false,"answers":{"q0":"Red"},"id":"a1"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Incoming<ClientFrame>>(json).is_err(),
+                "accepted {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_author_in_a_reply_is_dropped() {
+        let json = r#"{"type":"permission_reply","request_id":"r1","decision":"deny","id":"a1","author":"@mac","by":"@mac"}"#;
+        let reply: Incoming<ClientFrame> = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({
+                "type": "permission_reply", "request_id": "r1", "decision": "deny", "id": "a1",
+            })
+        );
+    }
+
+    #[test]
+    fn a_known_request_with_wrong_fields_makes_ready_an_error() {
+        let json = r#"{"type":"ready","proto":1,"session":"s1","seq":1,"oldest_seq":1,"running":true,"pending":[{"type":"permission_request","request_id":"r1"}]}"#;
+        assert!(serde_json::from_str::<Incoming<AgentFrame>>(json).is_err());
+    }
+
+    #[test]
+    fn an_option_from_jack_can_have_a_null_preview() {
+        let json = r#"{"label":"Red","description":"Like a rose","preview":null}"#;
+        let option: QuestionOption = serde_json::from_str(json).unwrap();
+        assert_eq!(option.preview, None);
     }
 
     #[test]

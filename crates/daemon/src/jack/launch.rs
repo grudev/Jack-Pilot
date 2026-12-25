@@ -3,11 +3,12 @@
 //! Jack allows every tool that has no rule, shell commands included. A wrong option here gives a
 //! phone full access to this Mac, so [`prepare`] refuses to launch when anything is unclear.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -152,19 +153,23 @@ pub fn prepare(
     env.retain(|(name, _)| !removed(name));
     env.extend(env_set.iter().map(|(k, v)| (k.into(), v.into())));
 
-    let run_here = |program: &OsStr, args: &[&OsStr], input: &[u8]| {
+    let run_here = |program: &OsStr, args: &[&OsStr], input: &[u8], stderr: Stdio| {
         let mut command = Command::new(program);
         command
             .args(args)
             .current_dir(&folder)
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k, v)));
-        run(command, input, CHECK_TIME_LIMIT)
+        run(command, input, CHECK_TIME_LIMIT, stderr)
     };
-    let jack = |args: &[&OsStr]| run_here(request.jack.as_os_str(), args, b"");
+    let jack = |args: &[&OsStr]| {
+        let output = run_here(request.jack.as_os_str(), args, b"", Stdio::null())?;
+        anyhow::Ok((output.status, output.stdout))
+    };
 
     check_guard(&folder, |input| {
-        run_here("/bin/sh".as_ref(), &["-c".as_ref(), hook.as_ref()], input)
+        let args = ["-c".as_ref(), hook.as_ref()];
+        run_here("/bin/sh".as_ref(), &args, input, Stdio::piped())
     })?;
     let (status, version) = jack(&["--version".as_ref()])?;
     ensure!(status.success(), "jack --version failed ({status})");
@@ -229,11 +234,20 @@ fn find_git(path: Option<&OsString>, folder: &Path) -> PathBuf {
         .filter_map(|dir| Some(std::fs::canonicalize(dir).ok()?.join("git")))
         .find(|git| {
             let real = std::fs::canonicalize(git);
-            real.is_ok_and(|real| real.is_file() && !real.starts_with(folder))
-                && !git.starts_with(folder)
+            real.is_ok_and(|real| {
+                real.is_file() && is_executable(&real) && !real.starts_with(folder)
+            }) && !git.starts_with(folder)
         })
         // The guard needs it only where there is a repository, and refuses if it is missing.
         .unwrap_or_else(|| "/usr/bin/git".into())
+}
+
+/// A shell passes over a file that this user may not run.
+fn is_executable(file: &Path) -> bool {
+    CString::new(file.as_os_str().as_bytes()).is_ok_and(|file| {
+        // SAFETY: `file` is a valid string and lives during the call.
+        unsafe { libc::access(file.as_ptr(), libc::X_OK) == 0 }
+    })
 }
 
 /// Writes the plugin that adds the guard to a session, and returns the hook's command.
@@ -264,7 +278,7 @@ fn write_plugin(plugin: &Path, guard: &Path, git: &Path) -> Result<String> {
 
 /// Runs the hook the way Jack does. A guard that refuses everything is as broken as one that allows
 /// everything, so both answers are checked.
-fn check_guard(folder: &Path, run: impl Fn(&[u8]) -> Result<(ExitStatus, Vec<u8>)>) -> Result<()> {
+fn check_guard(folder: &Path, run: impl Fn(&[u8]) -> Result<Output>) -> Result<()> {
     for (file, allowed) in [
         (".git/hooks/pre-commit", false),
         (".jack/settings.json", false),
@@ -277,10 +291,16 @@ fn check_guard(folder: &Path, run: impl Fn(&[u8]) -> Result<(ExitStatus, Vec<u8>
             "tool_name": "Write",
             "tool_input": { "file_path": folder.join(file), "content": "" },
         });
-        let (status, output) = run(call.to_string().as_bytes())?;
+        let output = run(call.to_string().as_bytes())?;
+        let status = output.status;
         let expected = if allowed { 0 } else { guard::REFUSED.into() };
         // Jack could read any output as an answer of its own.
-        if status.code() != Some(expected) || !output.is_empty() {
+        if status.code() != Some(expected) || !output.stdout.is_empty() {
+            let reason = String::from_utf8_lossy(&output.stderr);
+            // The guard works then, and somebody has to mend the repository.
+            if let Some(reason) = reason.lines().find(|line| line.contains(guard::NO_ANSWER)) {
+                bail!("Jack is not started, because git cannot read a repository here. {reason}");
+            }
             bail!("the guard gives a wrong answer for {file} ({status}), so Jack is not started");
         }
     }
@@ -317,31 +337,31 @@ fn unstartable(servers: &[Value], path: Option<&OsString>, folder: &Path) -> Vec
         .collect()
 }
 
-/// Runs a short command in its own process group, which is gone when this returns.
+/// Runs a short command in its own process group, which is gone when this returns. What it writes to
+/// `stderr` is in the output if that is a pipe.
 pub(super) fn run(
     mut command: Command,
     input: &[u8],
     limit: Duration,
-) -> Result<(ExitStatus, Vec<u8>)> {
+    stderr: Stdio,
+) -> Result<Output> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .process_group(0)
         .spawn()
         .with_context(|| format!("cannot run {program}"))?;
-    let (mut stdin, mut stdout) = (child.stdin.take(), child.stdout.take());
+    let (mut stdin, stdout, stderr) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take());
     std::thread::scope(|scope| {
         scope.spawn(move || {
             // It may exit without reading.
             let _ = stdin.take().map(|mut s| s.write_all(input));
         });
-        let output = scope.spawn(move || {
-            let mut output = Vec::new();
-            let _ = stdout.as_mut().map(|s| s.read_to_end(&mut output));
-            output
-        });
+        let stdout = scope.spawn(move || read_all(stdout));
+        let stderr = scope.spawn(move || read_all(stderr));
         let deadline = Instant::now() + limit;
         let status = loop {
             match child.try_wait() {
@@ -353,13 +373,24 @@ pub(super) fn run(
         };
         // SAFETY: only sends a signal. Anything left in the group would keep the pipes open.
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-        let output = output.join().unwrap_or_default();
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
         match status? {
-            Some(status) => Ok((status, output)),
+            Some(status) => Ok(Output {
+                status,
+                stdout,
+                stderr,
+            }),
             None => {
                 let _ = child.wait();
                 bail!("{program} did not answer in time")
             }
         }
     })
+}
+
+fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut all = Vec::new();
+    let _ = pipe.map(|mut p| p.read_to_end(&mut all));
+    all
 }

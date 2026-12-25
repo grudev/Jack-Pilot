@@ -1,16 +1,19 @@
-//! The state folder: the daemon's settings, its paired devices and its identity.
+//! The state folder: the daemon's settings, its paired devices, its identity and its audit log.
 //!
 //! Only the owner may use the folder or anything in it. A file that is damaged, open to others or a
 //! symlink stops the start, with its path in the error. The contents never get into an error or a log,
 //! and that is also why [`Config`] and [`State`] have no `Debug`.
 
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::net::IpAddr;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::identity::{check_private, create_private_dir, write_private};
@@ -18,6 +21,7 @@ use jack_pilot_proto::Identity;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::Audit;
 use crate::devices::{self, Devices};
 
 /// The state folder, inside the home folder.
@@ -26,6 +30,9 @@ pub const STATE_DIR: &str = ".jack-pilot";
 const CONFIG: &str = "config.json";
 const IDENTITY: [&str; 2] = ["identity.key", "identity.crt"];
 const TMUTIL: &str = "/usr/bin/tmutil";
+
+/// The extended attribute that `tmutil addexclusion` leaves on a folder.
+pub const NO_BACKUP_MARK: &CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
 
 /// Format of the JSON files. Any other version is refused.
 pub(crate) const VERSION: u32 = 1;
@@ -44,19 +51,57 @@ pub struct Config {
     pub projects: Vec<PathBuf>,
 }
 
+/// Where to listen. The two lists work together, and either may name what is not there yet.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Listen {
-    /// The daemon picks from the private addresses of this machine.
-    Auto,
-    Addresses(Vec<IpAddr>),
+#[serde(deny_unknown_fields, default)]
+pub struct Listen {
+    /// Names of network interfaces. The daemon follows their addresses, because a router can hand out
+    /// a new one at any time. [`OWN_INTERFACES`] is the only pattern; every other entry is one name.
+    pub interfaces: Vec<String>,
+    /// Fixed addresses, for example the one of a VPN.
+    pub addresses: Vec<IpAddr>,
+}
+
+/// The network ports of the Mac itself: `en0`, `en1` and so on. Tunnels, bridges and containers have
+/// other names. They have to be named, because behind them can be strangers.
+pub const OWN_INTERFACES: &str = "en*";
+
+impl Default for Listen {
+    fn default() -> Self {
+        Self {
+            interfaces: vec![OWN_INTERFACES.into()],
+            addresses: Vec::new(),
+        }
+    }
+}
+
+impl Listen {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.interfaces.is_empty() || !self.addresses.is_empty(),
+            "both lists of what to listen on are empty"
+        );
+        let name = |n: &String| {
+            n == OWN_INTERFACES || !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric())
+        };
+        ensure!(
+            self.interfaces.iter().all(name),
+            "a listen interface is neither {OWN_INTERFACES} nor the name of one interface"
+        );
+        ensure!(
+            self.addresses.iter().all(may_listen_on),
+            "a listen address is public or stands for all interfaces; only loopback, private, \
+             link-local and 100.64.0.0/10 addresses are allowed"
+        );
+        Ok(())
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             version: VERSION,
-            listen: Listen::Auto,
+            listen: Listen::default(),
             port: 47600,
             pair_port: 47601,
             projects: Vec::new(),
@@ -66,14 +111,7 @@ impl Default for Config {
 
 impl Config {
     fn check(&self) -> Result<()> {
-        if let Listen::Addresses(addrs) = &self.listen {
-            ensure!(!addrs.is_empty(), "the list of listen addresses is empty");
-            ensure!(
-                addrs.iter().all(may_listen_on),
-                "a listen address is public or stands for all interfaces; only loopback, private, \
-                 link-local and 100.64.0.0/10 addresses are allowed"
-            );
-        }
+        self.listen.check()?;
         ensure!(self.port != 0 && self.pair_port != 0, "a port is 0");
         ensure!(
             self.port != self.pair_port,
@@ -102,11 +140,13 @@ pub fn may_listen_on(addr: &IpAddr) -> bool {
     }
 }
 
-/// The open state folder. No other daemon can open it while this, or a [`Devices`] from it, exists.
+/// The open state folder. No other daemon can open it while this, or a [`Devices`] or
+/// [`Audit`] from it, exists.
 pub struct State {
     folder: Arc<Folder>,
     config: Config,
     devices: Devices,
+    audit: Audit,
 }
 
 impl State {
@@ -118,17 +158,14 @@ impl State {
 
     /// Open the state in `dir`, creating it on first use.
     pub fn open(dir: &Path) -> Result<Self> {
-        Self::open_with(dir, Path::new(TMUTIL))
+        Ok(Self::open_with(dir, Path::new(TMUTIL))?.0)
     }
 
-    /// `open` with another program in place of `tmutil`, so that tests leave Time Machine alone.
-    pub(crate) fn open_with(dir: &Path, tmutil: &Path) -> Result<Self> {
+    /// `open` with another program in place of `tmutil`, so that tests leave Time Machine alone. Also
+    /// returns the thread that waits for that program, if it was needed.
+    fn open_with(dir: &Path, tmutil: &Path) -> Result<(Self, Option<JoinHandle<()>>)> {
         let folder = Arc::new(Folder::open(dir)?);
         folder.remove_leftovers()?;
-        // Backups are only a matter of hygiene, so the daemon also runs without this.
-        if let Err(e) = exclude_from_backups(tmutil, &folder.path) {
-            eprintln!("warning: {e:#}");
-        }
 
         let mut has_identity = false;
         for name in IDENTITY {
@@ -139,11 +176,16 @@ impl State {
             .check()
             .with_context(|| format!("{} is not valid", folder.path_of(CONFIG).display()))?;
         let devices = Devices::open(folder.clone(), has_identity)?;
-        Ok(Self {
+        let audit = Audit::open(folder.clone())?;
+        // Last, so that a start that is refused leaves nothing running.
+        let excluding = folder.keep_out_of_backups(tmutil);
+        let state = Self {
             folder,
             config,
             devices,
-        })
+            audit,
+        };
+        Ok((state, excluding))
     }
 
     pub fn dir(&self) -> &Path {
@@ -172,6 +214,11 @@ impl State {
     /// A shared handle: every clone sees each change at once.
     pub fn devices(&self) -> Devices {
         self.devices.clone()
+    }
+
+    /// A shared handle, like the one to the devices.
+    pub fn audit(&self) -> Audit {
+        self.audit.clone()
     }
 }
 
@@ -232,6 +279,51 @@ impl Folder {
         Ok(file)
     }
 
+    /// Open a file to read it and to add to its end, creating it on first use.
+    pub(crate) fn open_to_append(&self, name: &str) -> Result<File> {
+        let path = self.path_of(name);
+        let file = match checked(self.open_here(name, 0), &path)? {
+            Some(file) => file,
+            None => {
+                let new = self.open_here(name, libc::O_CREAT | libc::O_EXCL);
+                let file = checked(new, &path)?
+                    .with_context(|| format!("cannot create {}", path.display()))?;
+                self.sync()?;
+                file
+            }
+        };
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        // Under a second name it could be read or changed where nobody looks for it.
+        ensure!(
+            meta.nlink() == 1,
+            "{} has {} hard links, and only one is allowed",
+            path.display(),
+            meta.nlink()
+        );
+        Ok(file)
+    }
+
+    /// Looks in the folder that is locked, even if another one has taken its path since. The checks
+    /// compare with the path, so then they refuse.
+    fn open_here(&self, name: &str, flags: i32) -> io::Result<File> {
+        let name = CString::new(name)?;
+        let flags = flags
+            | libc::O_RDWR
+            | libc::O_APPEND
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
+        let mode: libc::c_uint = 0o600;
+        // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
+        let fd = unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor was just opened, and nothing else owns it.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
     /// Read a JSON file. `None` if there is no such file.
     pub(crate) fn load<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         #[derive(Deserialize)]
@@ -281,6 +373,35 @@ impl Folder {
             .with_context(|| format!("cannot sync {}", self.path.display()))
     }
 
+    /// Whether the folder has the mark, with any value.
+    fn is_kept_out_of_backups(&self) -> bool {
+        let fd = self.handle.as_raw_fd();
+        // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
+        // Without a buffer it only returns the size.
+        let size =
+            unsafe { libc::fgetxattr(fd, NO_BACKUP_MARK.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+        // After any error `tmutil` is asked, which does no harm if it was not needed.
+        size >= 0
+    }
+
+    /// `tmutil` can take many seconds, so it is only asked if the mark is missing, and nothing waits
+    /// for it. Backups are only a matter of hygiene, so the daemon also runs if this fails.
+    fn keep_out_of_backups(&self, tmutil: &Path) -> Option<JoinHandle<()>> {
+        if self.is_kept_out_of_backups() {
+            return None;
+        }
+        let (tmutil, dir) = (tmutil.to_path_buf(), self.path.clone());
+        let exclude = move || {
+            if let Err(e) = exclude_from_backups(&tmutil, &dir) {
+                eprintln!("warning: {e:#}");
+            }
+        };
+        let started = thread::Builder::new().spawn(exclude);
+        started
+            .inspect_err(|e| eprintln!("warning: cannot start a thread for tmutil: {e}"))
+            .ok()
+    }
+
     /// Remove what a killed daemon left half-written. The lock is held, so nobody is writing now.
     fn remove_leftovers(&self) -> Result<()> {
         let read = || format!("cannot list {}", self.path.display());
@@ -314,12 +435,17 @@ fn is_leftover(name: &str) -> bool {
         && pid.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Open a file or folder of ours, without following a symlink. `None` if it does not exist. The
-/// checks look at what was opened, so it cannot be swapped between the check and its use.
+/// Open a file or folder of ours, without following a symlink. `None` if it does not exist.
 fn open_checked(path: &Path, options: &mut OpenOptions, flags: i32) -> Result<Option<File>> {
     // Non-blocking, because opening a named pipe would wait for its other end.
     options.custom_flags(flags | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = match options.open(path) {
+    checked(options.open(path), path)
+}
+
+/// Refuse what was opened if anyone but this user can use it. `None` if it does not exist. The checks
+/// look at the open file, so it cannot be swapped between the check and its use.
+fn checked(opened: io::Result<File>, path: &Path) -> Result<Option<File>> {
+    let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -375,10 +501,20 @@ pub(crate) mod tests {
     use std::process::Child;
 
     use super::*;
+    use crate::audit;
 
     /// Opens a state folder without touching Time Machine.
     pub(crate) fn open(dir: &Path) -> Result<State> {
-        State::open_with(dir, Path::new("/usr/bin/true"))
+        open_and_wait(dir, Path::new("/usr/bin/true"))
+    }
+
+    /// Also waits for the stand-in for `tmutil`, so that it does not outlive the test.
+    fn open_and_wait(dir: &Path, tmutil: &Path) -> Result<State> {
+        let (state, excluding) = State::open_with(dir, tmutil)?;
+        if let Some(thread) = excluding {
+            thread.join().unwrap();
+        }
+        Ok(state)
     }
 
     /// The usual temporary folder is open to others, and so refused as a state folder.
@@ -477,10 +613,10 @@ pub(crate) mod tests {
         );
 
         let mut config = state.config().clone();
-        config.listen = Listen::Addresses(vec![
-            "10.0.0.10".parse().unwrap(),
-            "fd00::1".parse().unwrap(),
-        ]);
+        config.listen = Listen {
+            interfaces: vec!["en0".into()],
+            addresses: vec!["10.0.0.10".parse().unwrap(), "fd00::1".parse().unwrap()],
+        };
         config.port = 50000;
         config.projects = vec!["/work/shop-api".into()];
         state.set_config(config.clone()).unwrap();
@@ -503,6 +639,7 @@ pub(crate) mod tests {
         assert_eq!(
             names,
             [
+                "audit.log",
                 "config.json",
                 "devices.json",
                 "identity.crt",
@@ -514,10 +651,12 @@ pub(crate) mod tests {
     #[test]
     fn a_short_config_keeps_the_other_defaults() {
         let tmp = private_tempdir();
-        let config = r#"{"version": 1, "listen": "auto", "projects": ["/work/shop-api"]}"#;
+        let config = r#"{"version": 1, "listen": {"addresses": ["10.0.0.10"]},
+            "projects": ["/work/shop-api"]}"#;
         write_private(&tmp.path().join(CONFIG), config.as_bytes()).unwrap();
         let state = open(tmp.path()).unwrap();
         assert_eq!(state.config().port, 47600);
+        assert_eq!(state.config().listen.interfaces, [OWN_INTERFACES]);
         assert_eq!(state.config().projects, [Path::new("/work/shop-api")]);
     }
 
@@ -537,7 +676,24 @@ pub(crate) mod tests {
                 "damaged",
             ),
             (r#"{"version": 2, "SECRET": 1}"#, "format version"),
-            (r#"{"version": 1, "listen": {"addresses": []}}"#, "empty"),
+            (r#"{"version": 1, "listen": "SECRET"}"#, "damaged"),
+            (r#"{"version": 1, "listen": {"SECRET": []}}"#, "damaged"),
+            (
+                r#"{"version": 1, "listen": {"interfaces": [], "addresses": []}}"#,
+                "empty",
+            ),
+            (
+                r#"{"version": 1, "listen": {"interfaces": ["*"]}}"#,
+                "the name of one interface",
+            ),
+            (
+                r#"{"version": 1, "listen": {"interfaces": ["en0", "SECRET*"]}}"#,
+                "the name of one interface",
+            ),
+            (
+                r#"{"version": 1, "listen": {"interfaces": [""]}}"#,
+                "the name of one interface",
+            ),
             (
                 r#"{"version": 1, "listen": {"addresses": ["0.0.0.0"]}}"#,
                 "all interfaces",
@@ -583,7 +739,7 @@ pub(crate) mod tests {
         assert!(state.set_config(config).is_err());
         for addr in ["203.0.113.9", "::ffff:8.8.8.8", "::"] {
             let mut config = state.config().clone();
-            config.listen = Listen::Addresses(vec![addr.parse().unwrap()]);
+            config.listen.addresses = vec![addr.parse().unwrap()];
             assert!(state.set_config(config).is_err(), "{addr}");
         }
         assert!(*state.config() == Config::default());
@@ -649,7 +805,7 @@ pub(crate) mod tests {
         state.identity().unwrap();
         drop(state);
 
-        let files = [CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]];
+        let files = [CONFIG, devices::FILE, audit::FILE, IDENTITY[0], IDENTITY[1]];
         let mut paths = vec![dir.clone()];
         paths.extend(files.map(|name| dir.join(name)));
         for path in paths {
@@ -698,7 +854,14 @@ pub(crate) mod tests {
         state.set_config(Config::default()).unwrap();
         state.identity().unwrap();
         drop(state);
-        for name in ["", CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]] {
+        for name in [
+            "",
+            CONFIG,
+            devices::FILE,
+            audit::FILE,
+            IDENTITY[0],
+            IDENTITY[1],
+        ] {
             // `join("")` would add a slash.
             let path = if name.is_empty() {
                 dir.into()
@@ -743,7 +906,7 @@ pub(crate) mod tests {
             );
         }
 
-        for name in [CONFIG, devices::FILE, IDENTITY[0], IDENTITY[1]] {
+        for name in [CONFIG, devices::FILE, audit::FILE, IDENTITY[0], IDENTITY[1]] {
             let (path, moved) = (dir.join(name), tmp.path().join(name));
             std::fs::rename(&path, &moved).unwrap();
             for target in [moved.as_path(), Path::new("nowhere")] {
@@ -859,16 +1022,61 @@ pub(crate) mod tests {
         open(tmp.path()).unwrap();
     }
 
-    #[test]
-    fn the_folder_is_excluded_from_backups() {
-        let tmp = private_tempdir();
-        let (tool, dir) = (tmp.path().join("tmutil"), tmp.path().join("pilot"));
-        std::fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+    /// A stand-in for `tmutil`: a shell script in `dir`.
+    fn stand_in(dir: &Path, script: &str) -> PathBuf {
+        let tool = dir.join("tmutil");
+        std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
         chmod(&tool, 0o700);
-        State::open_with(&dir, &tool).unwrap();
-        let args = std::fs::read_to_string(tmp.path().join("tmutil.args")).unwrap();
-        assert_eq!(args, format!("addexclusion\n{}\n", dir.display()));
+        tool
+    }
+
+    #[test]
+    fn state_start_does_not_wait_for_tmutil() {
+        let tmp = private_tempdir();
+        // It ends when the test says so, or after a while if the test cannot.
+        let script = r#"for _ in $(seq 200); do [ -e "$0.go" ] && break; sleep 0.05; done
+            : > "$0.done""#;
+        let tool = stand_in(tmp.path(), script);
+        let (go, done) = (tmp.path().join("tmutil.go"), tmp.path().join("tmutil.done"));
+        let (_state, excluding) = State::open_with(&tmp.path().join("pilot"), &tool).unwrap();
+        assert!(!done.exists(), "the start waited for it");
+        std::fs::write(go, "").unwrap();
+        excluding.expect("tmutil was not asked").join().unwrap();
+        assert!(done.exists());
+    }
+
+    #[test]
+    fn state_asks_tmutil_only_if_the_mark_is_missing() {
         assert_eq!(TMUTIL, "/usr/bin/tmutil");
+        let mark = "com.apple.metadata:com_apple_backup_excludeItem";
+        assert_eq!(NO_BACKUP_MARK.to_str(), Ok(mark));
+
+        let tmp = private_tempdir();
+        let tool = stand_in(tmp.path(), r#"printf '%s\n' "$@" >> "$0.args""#);
+        let (args, dir) = (tmp.path().join("tmutil.args"), tmp.path().join("pilot"));
+        let asked = || {
+            open_and_wait(&dir, &tool).unwrap();
+            let asked = std::fs::read_to_string(&args).unwrap_or_default();
+            let _ = std::fs::remove_file(&args);
+            asked
+        };
+        let xattr = |change: &[&str]| {
+            let done = Command::new("/usr/bin/xattr")
+                .args(change)
+                .arg(&dir)
+                .status();
+            assert!(done.unwrap().success());
+        };
+        let once = format!("addexclusion\n{}\n", dir.display());
+        assert_eq!(asked(), once);
+        // The stand-in leaves no mark, so the next start tries again.
+        assert_eq!(asked(), once);
+        for value in ["anything", ""] {
+            xattr(&["-w", mark, value]);
+            assert_eq!(asked(), "", "with the value {value:?}");
+        }
+        xattr(&["-d", mark]);
+        assert_eq!(asked(), once);
     }
 
     #[test]
@@ -878,7 +1086,7 @@ pub(crate) mod tests {
             let tool = Path::new(tool);
             let error = refusal(exclude_from_backups(tool, tmp.path()));
             assert!(error.contains(tmp.path().to_str().unwrap()), "{error}");
-            State::open_with(tmp.path(), tool).unwrap();
+            open_and_wait(tmp.path(), tool).unwrap();
         }
     }
 }

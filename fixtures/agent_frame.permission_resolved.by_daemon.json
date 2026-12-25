@@ -1,0 +1,7 @@
+{
+  "type": "permission_resolved",
+  "request_id": "r-0001",
+  "decision": "deny",
+  "by": "@daemon",
+  "seq": 43
+}

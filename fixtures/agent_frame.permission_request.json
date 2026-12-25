@@ -1,0 +1,13 @@
+{
+  "type": "permission_request",
+  "request_id": "r-0001",
+  "tool": "Bash",
+  "input": {
+    "command": "cargo test --workspace",
+    "description": "Run all tests"
+  },
+  "reason": "Bash commands need approval.",
+  "timeout_ms": 120000,
+  "seq": 41,
+  "ts": 1700000000041
+}

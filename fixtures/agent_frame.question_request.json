@@ -1,0 +1,41 @@
+{
+  "type": "question_request",
+  "request_id": "r-0002",
+  "timeout_ms": 120000,
+  "seq": 42,
+  "questions": [
+    {
+      "id": "q0",
+      "header": "Database",
+      "question": "Which database should the tests use?",
+      "multiSelect": false,
+      "options": [
+        {
+          "label": "SQLite",
+          "description": "No server needed",
+          "preview": "DATABASE_URL=sqlite::memory:"
+        },
+        {
+          "label": "Postgres",
+          "description": "The same as in production"
+        }
+      ]
+    },
+    {
+      "id": "q1",
+      "header": "Checks",
+      "question": "Which checks should run first?",
+      "multiSelect": true,
+      "options": [
+        {
+          "label": "Format",
+          "description": "cargo fmt"
+        },
+        {
+          "label": "Lint",
+          "description": "cargo clippy"
+        }
+      ]
+    }
+  ]
+}

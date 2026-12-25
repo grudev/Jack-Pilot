@@ -1,0 +1,633 @@
+//! Sessions with a stand-in for Jack. No test here has a client: a session needs only the daemon.
+
+use std::io::{BufRead, BufReader};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::audit::{self, Action, Recorded, Who};
+use crate::state::{self, tests::private_tempdir};
+
+const FAKE_JACK: &str = include_str!("../../tests/fake_jack/jack.py");
+/// Gives the launcher the answers it wants. The real guard has tests of its own.
+const GUARD: &str = "#!/bin/sh
+grep -Eq '[.]git/|[.]jack/|[.]mcp' && exit 2
+echo 'jack-pilot-guard: allowed'
+";
+/// Names the folder for a test that runs as a process of its own.
+const CHILD_DIR: &str = "JACK_PILOT_SESSION_TEST_DIR";
+
+const TIMES: Times = Times {
+    close: Duration::from_secs(10),
+    term: Duration::from_secs(5),
+    settle: Duration::from_millis(300),
+    look: Duration::from_millis(50),
+};
+
+/// Jack's settings folder for all tests of this process. The daemon finds it like Jack does, in the
+/// environment, and that is one for all threads.
+fn jack_config() -> PathBuf {
+    static ENVIRONMENT: Once = Once::new();
+    let own = std::env::var_os(CHILD_DIR).map(PathBuf::from);
+    // Beside this program, because nothing removes it at the end.
+    let program = std::env::current_exe().unwrap();
+    let parent = own.unwrap_or_else(|| program.parent().unwrap().into());
+    let config = parent.join("session-jack-config");
+    ENVIRONMENT.call_once(|| {
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("trusted-workspaces.json"), "[]").unwrap();
+        std::env::set_var("JACK_CONFIG_DIR", &config);
+        std::env::set_var("JACK_BASE_URL", "http://192.0.2.10");
+        std::env::set_var("JACK_MODEL", "example");
+    });
+    config
+}
+
+fn trust(folder: &Path) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = jack_config().join("trusted-workspaces.json");
+    let mut list: Vec<PathBuf> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    // The folders of earlier tests are gone.
+    list.retain(|entry| entry.exists());
+    list.push(folder.into());
+    let new = file.with_extension("new");
+    std::fs::write(&new, serde_json::to_vec(&list).unwrap()).unwrap();
+    std::fs::rename(&new, &file).unwrap();
+}
+
+struct Setup {
+    root: PathBuf,
+    shop: PathBuf,
+    state: state::State,
+    manager: Manager,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl Setup {
+    /// `script` is what the stand-in plays; see there.
+    fn new(script: Value, times: Times) -> Self {
+        let dir = private_tempdir();
+        let mut setup = Self::in_folder(dir.path(), script, times);
+        setup._dir = Some(dir);
+        setup
+    }
+
+    fn in_folder(dir: &Path, script: Value, times: Times) -> Self {
+        jack_config();
+        let root = dir.canonicalize().unwrap();
+        let shop = root.join("shop-api");
+        std::fs::create_dir(&shop).unwrap();
+        trust(&shop);
+        for (name, text) in [("jack", FAKE_JACK), ("guard", GUARD)] {
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::write(root.join(name), text).unwrap();
+            std::fs::set_permissions(root.join(name), private).unwrap();
+        }
+        std::fs::write(root.join("script.json"), script.to_string()).unwrap();
+        let state_dir = root.join("state");
+        let state = state::tests::open(&state_dir).unwrap();
+        let manager = Manager::new(Settings {
+            jack: root.join("jack"),
+            guard: root.join("guard"),
+            state_dir,
+            times,
+        });
+        Self {
+            root,
+            shop,
+            state,
+            manager,
+            _dir: None,
+        }
+    }
+
+    fn record(&self, action: Action<'_>) -> Recorded {
+        self.state.audit().record(Who::ThisMachine, action).unwrap()
+    }
+
+    async fn start_in(&self, folder: &Path) -> Result<Arc<Session>, Error> {
+        let new = NewSession::new("login-fix", folder);
+        let id = new.id().to_string();
+        let session = named(&id);
+        let recorded = self.record(Action::Started { session });
+        let projects = [self.shop.clone()];
+        within(self.manager.start(recorded, new, &projects)).await
+    }
+
+    async fn start(&self) -> Arc<Session> {
+        let started = self.start_in(&self.shop).await;
+        started.unwrap_or_else(|e| panic!("{e}: {}", e.detail()))
+    }
+
+    fn prompt(&self, session: &Session, text: &str) -> Result<(), Error> {
+        let id = session.id().to_string();
+        let recorded = self.record(Action::Prompt {
+            session: named(&id),
+            text,
+        });
+        session.prompt(recorded, text)
+    }
+
+    async fn stop(&self, session: &Session) -> Result<Arc<End>, Error> {
+        let id = session.id().to_string();
+        let recorded = self.record(Action::Stopped {
+            session: named(&id),
+        });
+        within(session.stop(recorded)).await
+    }
+}
+
+fn named(id: &str) -> audit::Session<'_> {
+    let name = "login-fix";
+    audit::Session { id, name }
+}
+
+async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
+    let limit = Duration::from_secs(60);
+    let done = tokio::time::timeout(limit, what).await;
+    done.expect("this took too long")
+}
+
+async fn turn_is_over(session: &Session) {
+    within(session.in_turn().wait_for(|running| !running))
+        .await
+        .unwrap();
+}
+
+/// All messages so far.
+fn messages(session: &Session) -> Vec<Value> {
+    let page = session.log(0);
+    assert_eq!(page.missed, 0);
+    let text = |line: &Line| match line {
+        Line::Message(text) => Some(serde_json::from_str(text).unwrap()),
+        Line::Dropped { .. } => None,
+    };
+    page.lines.iter().filter_map(text).collect()
+}
+
+fn of_type<'a>(messages: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    messages.iter().filter(|m| m["type"] == kind).collect()
+}
+
+fn said(session: &Session) -> Vec<String> {
+    of_type(&messages(session), "assistant")
+        .iter()
+        .map(|m| m["message"]["content"][0]["text"].as_str().unwrap().into())
+        .collect()
+}
+
+/// Waits until `count` messages of this type have come.
+async fn wait_for(session: &Session, kind: &str, count: usize) {
+    let mut logged = session.logged();
+    let enough = |_: &u64| of_type(&messages(session), kind).len() >= count;
+    within(logged.wait_for(enough)).await.unwrap();
+}
+
+fn runs(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+fn kill(pid: u32, signal: i32) {
+    // SAFETY: only sends a signal.
+    assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+}
+
+async fn is_gone(pid: u32) {
+    within(async {
+        while runs(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn session_starts_answers_and_stops() {
+    let setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    assert_eq!(session.state(), State::Running);
+    assert_eq!(session.folder(), setup.shop);
+    assert_eq!(session.jack_version(), "jack 1.2.3");
+    assert!(!*session.in_turn().borrow());
+    assert_eq!(setup.manager.list().len(), 1);
+
+    let text = "Say \"hi\"\nand 'bye' \u{2028} ü";
+    setup.prompt(&session, text).unwrap();
+    assert!(*session.in_turn().borrow());
+    turn_is_over(&session).await;
+    assert_eq!(said(&session), [format!("You said: {text}")]);
+    let all = messages(&session);
+    let init = of_type(&all, "system")[0];
+    assert_eq!(init["session_id"], session.id().to_string());
+    assert_eq!(init["cwd"], setup.shop.to_str().unwrap());
+
+    for empty in ["", " \n"] {
+        let refused = setup.prompt(&session, empty).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::EmptyPrompt);
+    }
+
+    let end = setup.stop(&session).await.unwrap();
+    assert!(end.asked && !end.in_turn);
+    assert!(end.status.unwrap().success());
+    assert_eq!(end.leftovers, []);
+    assert!(!runs(session.pid()));
+
+    // An ended session keeps its log and takes nothing more.
+    let session = setup.manager.get(session.id()).unwrap();
+    assert_eq!(session.state(), State::Stopped);
+    assert_eq!(messages(&session), all);
+    let refused = setup.prompt(&session, "more").unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::NotRunning);
+    let refused = setup.stop(&session).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::NotRunning);
+    let unknown = NewSession::new("other", &setup.shop).id();
+    let refused = setup.manager.get(unknown).map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::NoSuchSession);
+}
+
+#[tokio::test]
+async fn session_is_refused_in_other_folders() {
+    let setup = Setup::new(json!([]), TIMES);
+    let outside = setup.root.join("outside");
+    let untrusted = setup.shop.join("web");
+    let link = setup.shop.join("link");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(&untrusted).unwrap();
+    symlink(&outside, &link).unwrap();
+    trust(&outside);
+    for (folder, expected) in [
+        (&outside, ErrorKind::FolderNotAllowed),
+        (&link, ErrorKind::FolderNotAllowed),
+        (&untrusted, ErrorKind::FolderNotTrusted),
+    ] {
+        let refused = setup.start_in(folder).await.map(|_| ()).unwrap_err();
+        assert_eq!(refused.kind, expected, "{}", refused.detail());
+        // The short text is for others, and says nothing about this Mac.
+        assert!(!refused.to_string().contains('/'), "{refused}");
+    }
+    assert!(setup.manager.list().is_empty());
+}
+
+/// Jack's program itself swaps the folder, in the last question before the start. So this always comes
+/// after the check and before the session.
+#[tokio::test]
+async fn session_does_not_start_in_a_folder_that_was_replaced() {
+    let setup = Setup::new(json!([]), TIMES);
+    let web = setup.shop.join("web");
+    let outside = setup.root.join("outside");
+    for folder in [&web, &outside] {
+        std::fs::create_dir(folder).unwrap();
+        // Jack itself would start in both.
+        trust(folder);
+    }
+    let jack = setup.root.join("jack");
+    std::fs::rename(&jack, setup.root.join("jack.py")).unwrap();
+    let program = |swap: &str| {
+        let root = setup.root.display();
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--dump-mcp) {swap} ;;\n--print) pwd -P >> '{root}/ran' ;;\n\
+             esac\nexec /usr/bin/python3 '{root}/jack.py' \"$@\"\n"
+        );
+        std::fs::write(&jack, script).unwrap();
+        std::fs::set_permissions(&jack, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let ran = || std::fs::read_to_string(setup.root.join("ran")).unwrap_or_default();
+
+    // Another real folder in its place is not the checked one either.
+    for new in ["ln -s ../outside web", "mkdir web"] {
+        program(&format!("cd .. && mv web web.old && {new}"));
+        let refused = match setup.start_in(&web).await {
+            Err(refused) => refused,
+            Ok(session) => {
+                wait_for(&session, "system", 1).await;
+                panic!("{new}: Jack ran in {}", ran());
+            }
+        };
+        assert_eq!(ran(), "");
+        assert_eq!(refused.kind, ErrorKind::FolderReplaced, "{new}");
+        assert!(refused.detail().contains("was replaced"));
+        assert!(setup.manager.list().is_empty());
+        // Back to the first folder.
+        std::fs::remove_file(&web)
+            .or_else(|_| std::fs::remove_dir(&web))
+            .unwrap();
+        std::fs::rename(setup.shop.join("web.old"), &web).unwrap();
+    }
+
+    // The same program starts when nothing is swapped.
+    program(":");
+    let session = setup.start_in(&web).await.unwrap();
+    wait_for(&session, "system", 1).await;
+    assert_eq!(ran().trim_end(), web.to_str().unwrap());
+    setup.stop(&session).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_crash_in_a_turn_is_reported() {
+    let crash = json!([[{ "say": "a" }, { "stderr": "out of luck\n" }, { "crash": 9 }]]);
+    let setup = Setup::new(crash, TIMES);
+    let (first, second) = tokio::join!(setup.start(), setup.start());
+    setup.prompt(&first, "go").unwrap();
+    let end = within(first.ended()).await.unwrap();
+    assert!(!end.asked && end.in_turn);
+    assert_eq!(end.status.unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(first.state(), State::Stopped);
+    assert!(!*first.in_turn().borrow());
+    assert_eq!(said(&first), ["a"]);
+    assert_eq!(first.stderr(), "out of luck\n");
+
+    // The daemon and its other sessions go on.
+    assert_eq!(second.state(), State::Running);
+    assert!(setup.stop(&second).await.unwrap().asked);
+    let third = setup.start().await;
+    assert_eq!(setup.manager.list().len(), 3);
+    setup.stop(&third).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_ends_by_itself_between_turns() {
+    let setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    setup.prompt(&session, "go").unwrap();
+    turn_is_over(&session).await;
+    kill(session.pid(), libc::SIGKILL);
+    let end = within(session.ended()).await.unwrap();
+    assert!(!end.asked && !end.in_turn);
+}
+
+#[tokio::test]
+async fn session_runs_a_second_prompt_after_the_first() {
+    let script = json!([
+        [{ "wait": 0.3 }, { "say": "one" }, { "background": "done" }],
+        [{ "wait": 0.5 }, { "say": "two" }],
+    ]);
+    let setup = Setup::new(script, TIMES);
+    let session = setup.start().await;
+    setup.prompt(&session, "first").unwrap();
+    setup.prompt(&session, "second").unwrap();
+    // The first turn's own result, then the one about the background. The second turn is still to come.
+    wait_for(&session, "result", 2).await;
+    assert!(*session.in_turn().borrow());
+    assert_eq!(said(&session), ["one"]);
+    turn_is_over(&session).await;
+    assert_eq!(said(&session), ["one", "two"]);
+    assert_eq!(of_type(&messages(&session), "result").len(), 3);
+    setup.stop(&session).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_survives_bad_and_long_lines_that_nobody_reads() {
+    const MIB: usize = 1024 * 1024;
+    let script = json!([
+        [
+            { "raw": "not json" },
+            { "raw": "{\"type\":\"BAD\"}" },
+            { "long": 17 * MIB },
+            { "long": 5 * MIB },
+        ],
+        [{ "long": 14 * MIB }, { "long": 14 * MIB }, { "say": "last" }],
+    ]);
+    let setup = Setup::new(script, TIMES);
+    // The stand-in writes this as the byte ff. serde_json cannot hold it.
+    let file = setup.root.join("script.json");
+    let script = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, script.replace("BAD", "\\udcff")).unwrap();
+
+    let session = setup.start().await;
+    setup.prompt(&session, "go").unwrap();
+    turn_is_over(&session).await;
+    let page = session.log(0);
+    let dropped: Vec<_> = page
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            Line::Dropped { why, bytes } => Some((*why, *bytes)),
+            Line::Message(_) => None,
+        })
+        .collect();
+    assert_eq!(dropped[0], (Dropped::NotAMessage, 8));
+    assert_eq!(dropped[1], (Dropped::NotUtf8, 12));
+    assert_eq!(dropped[2].0, Dropped::TooLong);
+    assert!(dropped[2].1 > 17 * MIB as u64);
+    assert_eq!(dropped.len(), 3);
+    assert_eq!(said(&session)[0].len(), 5 * MIB);
+
+    // The log has a limit, and says what is gone.
+    setup.prompt(&session, "go").unwrap();
+    turn_is_over(&session).await;
+    let page = session.log(0);
+    assert!(page.missed > 0);
+    let length = |line: &Line| match line {
+        Line::Message(text) => text.len(),
+        Line::Dropped { .. } => 0,
+    };
+    assert!(page.lines.iter().map(length).sum::<usize>() <= 32 * MIB);
+    assert_eq!(page.next, page.missed + page.lines.len() as u64);
+    assert!(session.log(page.next).lines.is_empty());
+    assert_eq!(session.log(page.next - 1).lines.len(), 1);
+    setup.stop(&session).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_does_not_hang_when_jack_stops_reading() {
+    let times = Times {
+        close: Duration::from_millis(200),
+        term: Duration::from_millis(200),
+        ..TIMES
+    };
+    let setup = Setup::new(json!([]), times);
+    let session = setup.start().await;
+    wait_for(&session, "system", 1).await;
+    kill(session.pid(), libc::SIGSTOP);
+    let text = "x".repeat(200_000);
+    let refused = (0..100).find_map(|_| setup.prompt(&session, &text).err());
+    assert_eq!(refused.unwrap().kind, ErrorKind::Busy);
+    // A stopped process gets no SIGTERM, only SIGKILL.
+    let end = setup.stop(&session).await.unwrap();
+    assert!(end.asked && end.in_turn);
+    assert_eq!(end.status.unwrap().signal(), Some(libc::SIGKILL));
+}
+
+#[tokio::test]
+async fn session_stop_waits_then_terminates_then_kills() {
+    let quick = Duration::from_millis(300);
+    let long = Duration::from_secs(50);
+    for (steps, close, term, signal, code) in [
+        // The turn ends in time, and Jack with it.
+        (json!([{ "wait": 0.5 }]), long, long, None, Some(0)),
+        (json!([{ "wait": 60 }]), quick, long, None, Some(143)),
+        (
+            json!([{ "ignore_term": true }, { "say": "a" }, { "wait": 60 }]),
+            quick,
+            quick,
+            Some(libc::SIGKILL),
+            None,
+        ),
+    ] {
+        let times = Times {
+            close,
+            term,
+            ..TIMES
+        };
+        let setup = Setup::new(json!([[{ "say": "begun" }], steps]), times);
+        let session = setup.start().await;
+        setup.prompt(&session, "one").unwrap();
+        turn_is_over(&session).await;
+        setup.prompt(&session, "two").unwrap();
+        wait_for(&session, "system", 2).await;
+        if signal.is_some() {
+            wait_for(&session, "assistant", 2).await;
+        }
+        let begin = Instant::now();
+        let (one, two) = tokio::join!(setup.stop(&session), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(session.state(), State::Stopping);
+            let refused = setup.prompt(&session, "more").unwrap_err();
+            assert_eq!(refused.kind, ErrorKind::Busy);
+            setup.stop(&session).await
+        });
+        let (end, other) = (one.unwrap(), two.unwrap());
+        assert!(Arc::ptr_eq(&end, &other));
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        let status = end.status.unwrap();
+        assert_eq!((status.signal(), status.code()), (signal, code));
+        // On SIGTERM Jack still writes a result.
+        assert_eq!(end.in_turn, signal.is_some());
+    }
+}
+
+/// Ends the commands of a test, also when it fails.
+struct Ends(u32);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        // SAFETY: only sends a signal, to a child of this test that nobody has waited for.
+        unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+    }
+}
+
+#[tokio::test]
+async fn session_reports_the_commands_that_are_left() {
+    let command = json!({ "child": 120 });
+    for (script, crash) in [
+        (json!([[command]]), false),
+        (json!([[command, { "wait": 0.5 }, { "crash": 9 }]]), true),
+    ] {
+        let setup = Setup::new(script, TIMES);
+        let session = setup.start().await;
+        setup.prompt(&session, "go").unwrap();
+        wait_for(&session, "assistant", 1).await;
+        let pid = said(&session)[0].split_once(' ').unwrap().1.parse();
+        let left = Ends(pid.unwrap());
+        let end = if crash {
+            within(session.ended()).await.unwrap()
+        } else {
+            setup.stop(&session).await.unwrap()
+        };
+        assert_eq!(end.asked, !crash);
+        let expected = Leftover {
+            pid: left.0,
+            program: "sleep".into(),
+        };
+        assert_eq!(end.leftovers, [expected]);
+        // Reported, not killed.
+        assert!(runs(left.0));
+    }
+}
+
+#[tokio::test]
+async fn session_gets_no_open_files_of_the_daemon() {
+    let setup = Setup::new(json!([]), TIMES);
+    let file = std::fs::File::open(&setup.root).unwrap();
+    // As if another thread had just opened it and not marked it yet.
+    // SAFETY: changes a flag of a descriptor that this test owns.
+    assert_eq!(
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) },
+        0
+    );
+    let session = setup.start().await;
+    wait_for(&session, "system", 1).await;
+    let open = messages(&session)[0]["open_files"].clone();
+    assert_eq!(open, json!([0, 1, 2]));
+    setup.stop(&session).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_starts_even_if_the_caller_goes_away() {
+    let setup = Setup::new(json!([]), TIMES);
+    let new = NewSession::new("login-fix", &setup.shop);
+    let id = new.id();
+    let text = id.to_string();
+    let session = named(&text);
+    let recorded = setup.record(Action::Started { session });
+    let projects = [setup.shop.clone()];
+    let start = setup.manager.start(recorded, new, &projects);
+    let gone = tokio::time::timeout(Duration::from_millis(1), start).await;
+    assert!(gone.is_err());
+    let session = within(async {
+        loop {
+            match setup.manager.get(id) {
+                Ok(session) => break session,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await;
+    setup.stop(&session).await.unwrap();
+}
+
+/// This test program again, for only the test `name`.
+fn again(name: &str, dir: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .env(CHILD_DIR, dir);
+    command
+}
+
+/// The numbers of Jack and of the command it started, as the daemon's process prints them.
+const PIDS: &str = "session pids: ";
+
+#[tokio::test]
+#[ignore = "only the daemon in the test after this one"]
+async fn session_daemon_for_the_next_test() {
+    let Some(dir) = std::env::var_os(CHILD_DIR) else {
+        return;
+    };
+    let script = json!([[{ "child": 120 }, { "wait": 1 }]]);
+    let setup = Setup::in_folder(dir.as_ref(), script, TIMES);
+    let session = setup.start().await;
+    setup.prompt(&session, "go").unwrap();
+    wait_for(&session, "assistant", 1).await;
+    println!("{PIDS}{} {}", session.pid(), said(&session)[0]);
+    std::future::pending::<()>().await;
+}
+
+#[tokio::test]
+async fn session_ends_when_the_daemon_is_killed() {
+    let dir = private_tempdir();
+    let mut daemon = again(
+        "session::tests::session_daemon_for_the_next_test",
+        dir.path(),
+    );
+    let mut daemon = daemon.stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    let pids = lines.find_map(|l| Some(l.unwrap().split_once(PIDS)?.1.to_string()));
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let pids = pids.expect("the daemon ended early");
+    let (jack, command) = pids.split_once(" child ").unwrap();
+    let command = Ends(command.parse().unwrap());
+    // Jack finds its input closed when the turn is over. Its commands go on.
+    is_gone(jack.parse().unwrap()).await;
+    assert!(runs(command.0));
+}
