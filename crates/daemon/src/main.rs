@@ -18,6 +18,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Let the paired devices connect, until it is told to stop.
+    ///
+    /// The Mac stays awake while Jack works. Closing the lid can still put it to sleep.
     Run {
         /// Folder for the settings, the paired devices and the audit log [default: ~/.jack-pilot]
         #[arg(long, value_name = "FOLDER")]

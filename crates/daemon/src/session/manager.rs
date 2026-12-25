@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::process::{Process, REPLACED};
 use super::{folder, End, Error, ErrorKind, Page, State, Times};
 use crate::audit::Recorded;
+use crate::awake::Awake;
 use crate::devices::now;
 use crate::jack::launch;
 
@@ -59,12 +60,16 @@ pub struct Manager(Arc<Shared>);
 struct Shared {
     settings: Settings,
     sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
+    awake: Awake,
 }
 
 impl Manager {
     pub fn new(settings: Settings) -> Self {
-        let sessions = Mutex::default();
-        Self(Arc::new(Shared { settings, sessions }))
+        Self(Arc::new(Shared {
+            settings,
+            sessions: Mutex::default(),
+            awake: Awake::default(),
+        }))
     }
 
     /// `projects` are the folders from the config. Once begun, the start goes on even if the caller
@@ -113,6 +118,7 @@ impl Manager {
             }
             _ => failed(format!("{}: {e}", launch.program.display())),
         })?;
+        tokio::spawn(self.0.awake.clone().follow(process.in_turn()));
         let session = Arc::new(Session {
             id,
             name,
