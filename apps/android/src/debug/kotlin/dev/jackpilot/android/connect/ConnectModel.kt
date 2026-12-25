@@ -44,6 +44,7 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
     val state get() = Connection.state
     val problem get() = codeProblem ?: describe(state)
     val log = (app as DebugApp).log
+    val push = (app as DebugApp).push
 
     private val main = Handler(Looper.getMainLooper())
 

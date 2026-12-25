@@ -3,10 +3,13 @@ package dev.jackpilot.android.connect
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.os.PersistableBundle
 import android.provider.Settings
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -89,6 +92,7 @@ fun ConnectScreen(model: ConnectModel) {
             }
             PingIntervals(model)
             Permissions(model)
+            PushRegistration(model.push)
             JackButton("Save the log in Downloads", model::exportLog, Modifier.fillMaxWidth())
             model.exported?.let { Note(it) }
             for (line in model.log.lines.asReversed()) Note(line, JackColors.Text)
@@ -184,6 +188,41 @@ private fun Permissions(model: ConnectModel) {
             Modifier.fillMaxWidth(),
         )
     }
+}
+
+@Composable
+private fun PushRegistration(push: PushProbe) {
+    val activity = LocalActivity.current ?: return
+    Note("Push: ${push.status}")
+    val subscription = push.subscription
+    if (subscription == null) {
+        JackButton("Register for push", { push.register(activity) }, Modifier.fillMaxWidth())
+        return
+    }
+    Note("Endpoint")
+    Text(subscription.endpoint, color = JackColors.Text, style = JackType.Code)
+    Note("Public key")
+    Text(subscription.publicKey, color = JackColors.Text, style = JackType.Code)
+    Note("Auth secret")
+    Text(subscription.authSecret, color = JackColors.Text, style = JackType.Code)
+    JackButton(
+        "Copy for push_send",
+        {
+            val clip = ClipData.newPlainText("push subscription", push.asJson)
+            // Keeps it out of Android's preview of the clipboard.
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+            activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+        },
+        Modifier.fillMaxWidth(),
+    )
+    JackButton(
+        "Unregister push",
+        push::unregister,
+        Modifier.fillMaxWidth(),
+        kind = ButtonKind.Deny,
+    )
 }
 
 @Composable

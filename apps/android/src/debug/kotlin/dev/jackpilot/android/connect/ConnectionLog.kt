@@ -12,7 +12,7 @@ import org.json.JSONException
 import org.json.JSONObject
 
 /**
- * Writes connects, drops and notifications to [file], with times in UTC. No addresses, no
+ * Writes connects, drops, pushes and notifications to [file], with times in UTC. No addresses, no
  * fingerprints and no message texts, so the file can be passed on. Main thread only.
  */
 class ConnectionLog(private val file: File) : Connection.Observer {
@@ -64,6 +64,8 @@ class ConnectionLog(private val file: File) : Connection.Observer {
             else -> show("← $text")
         }
     }
+
+    fun push(event: String) = write("push $event")
 
     fun sent(text: String) {
         sentAt = SystemClock.elapsedRealtime()
