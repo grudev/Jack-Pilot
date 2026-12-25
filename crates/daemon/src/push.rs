@@ -996,6 +996,8 @@ mod tests {
         let (slow, slow_port) = listen();
         thread::spawn(move || {
             let (mut stream, _) = slow.accept().unwrap();
+            // An answer that comes before the request is a different error, not a timeout.
+            read_request(&mut stream);
             stream.write_all(b"HTTP/1.1 200 OK\r\nX: ").unwrap();
             while stream.write_all(b"x").is_ok() {
                 thread::sleep(Duration::from_millis(20));
