@@ -1,13 +1,13 @@
 //! How Jack is started, and what its guard refuses.
 //!
-//! The ignored tests start the real Jack against a scripted model on this Mac. They use one fixed
-//! folder below the temporary directory, which they empty first and let Jack trust.
+//! The ignored tests start the real Jack against a scripted model on this Mac. Each has a temporary
+//! folder with a home of its own, so that nothing is read from or written to the user's `~/.jack`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -96,6 +96,16 @@ fn script(path: &Path, text: &str) -> PathBuf {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     path.into()
+}
+
+/// A script that is not new to macOS when somebody starts it who waits only for a limited time: the first
+/// start of a program can take many seconds. It has to end at once when it gets the word `known`.
+fn known_script(path: &Path, text: &str) -> PathBuf {
+    let path = script(path, text);
+    let mut first = Command::new(&path);
+    first.arg("known").stdin(Stdio::null());
+    assert!(first.output().unwrap().status.success());
+    path
 }
 
 fn write(path: &Path, text: &str) {
@@ -340,6 +350,10 @@ fn verdict(setup: &Setup, call: &[u8]) -> Option<String> {
 fn verdict_of(hook: Command, call: &[u8]) -> Option<String> {
     let output = output(hook, call);
     assert!(output.stdout.is_empty());
+    verdict_in(output)
+}
+
+fn verdict_in(output: Output) -> Option<String> {
     match output.status.code() {
         Some(0) => None,
         Some(2) => Some(String::from_utf8(output.stderr).unwrap()),
@@ -978,6 +992,420 @@ fn guard_knows_every_setting_that_names_a_program() {
     }
 }
 
+/// The answer for `path` when `home` is the home folder, so that nobody's own configuration counts.
+fn verdict_at(setup: &Setup, home: &Path, path: &Path) -> Option<String> {
+    patient_verdict(|| hook_at(setup, home), &write_of(setup, path))
+}
+
+/// Asks again when the guard refused only because this Mac was too busy for its time limits.
+fn patient_verdict(hook: impl Fn() -> Command, call: &[u8]) -> Option<String> {
+    patient_answer(|| {
+        let output = output(hook(), call);
+        assert!(output.stdout.is_empty());
+        output
+    })
+}
+
+fn patient_answer(ask: impl Fn() -> Output) -> Option<String> {
+    let too_late = |reason: &String| {
+        reason.contains("did not answer in time") || reason.contains("took too long")
+    };
+    let answers = std::iter::repeat_with(|| verdict_in(ask()));
+    let mut answers = answers.take(20);
+    let in_time = answers.find(|answer| !answer.as_ref().is_some_and(too_late));
+    in_time.expect("the guard never answers in time")
+}
+
+fn hook_at(setup: &Setup, home: &Path) -> Command {
+    let mut hook = hook(setup);
+    at_home(&mut hook, home);
+    hook
+}
+
+fn at_home(command: &mut Command, home: &Path) {
+    command
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_TEMPLATE_DIR");
+}
+
+/// Proves that a shell in the session's folder starts `program` for `command`.
+fn shell_runs(setup: &Setup, home: &Path, command: &str, program: &Path) {
+    // One file for all: macOS looks for a long time at each new program before it starts it.
+    let real = setup.root.join("ran.sh");
+    if !real.exists() {
+        script(&real, "#!/bin/sh\necho ran\n");
+    }
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    symlink(&real, program).unwrap();
+    let mut shell = Command::new("/bin/sh");
+    shell.args(["-c", command]).current_dir(&setup.folder);
+    at_home(&mut shell, home);
+    let answer = shell.output().unwrap().stdout;
+    assert_eq!(answer, b"ran\n", "the shell does not run it: {command}");
+    std::fs::remove_file(program).unwrap();
+}
+
+#[test]
+fn guard_expands_the_home_folder_in_a_command() {
+    let setup = configured("");
+    let (folder, home) = (&setup.folder, &setup.root);
+    let refused = |path: &str, what: &str| {
+        let reason = verdict_at(&setup, home, &folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{what}: {reason}");
+    };
+    for (command, program) in [
+        ("~/shop-api/x.sh", "x.sh"),
+        ("$HOME/shop-api/x.sh -v", "x.sh"),
+        ("${HOME}/shop-api/x.sh", "x.sh"),
+        ("\"$HOME\"//shop-api/tools/x.sh", "tools/x.sh"),
+        ("\"${HOME}/shop-api/h 4/x.sh\"", "h 4/x.sh"),
+        ("~/'shop-api/h 4'/x.sh", "h 4/x.sh"),
+        ("TOOL=~/shop-api/x.sh; $TOOL", "x.sh"),
+        ("sh -c '~/shop-api/x.sh -v'", "x.sh"),
+    ] {
+        shell_runs(&setup, home, command, &folder.join(program));
+        set(&setup, "core.fsmonitor", command);
+        // The program is missing now and would run as soon as somebody writes it.
+        refused(program, command);
+        for path in ["a.txt", "tools/other.sh", "h 4/a.txt"] {
+            let verdict = verdict_at(&setup, home, &folder.join(path));
+            assert_eq!(verdict, None, "{command}: {path}");
+        }
+    }
+    set(&setup, "core.fsmonitor", "~example/shop-api/x.sh");
+    refused("x.sh", "with a name");
+    set(&setup, "core.fsmonitor", "~/shop-api/x.sh");
+    let elsewhere = home.join("elsewhere");
+    let verdict = verdict_at(&setup, &elsewhere, &folder.join("x.sh"));
+    assert_eq!(verdict, None, "another home");
+    set(&setup, "core.fsmonitor", "false");
+    assert_eq!(verdict_at(&setup, home, &folder.join("x.sh")), None);
+
+    // The same words in Jack's own files.
+    let settings = json!({ "hooks": { "Stop": [{ "hooks": [
+        { "type": "command", "command": "~/shop-api/x.sh" }
+    ] }] } });
+    write(&folder.join(".jack/settings.json"), &settings.to_string());
+    refused("x.sh", "a hook of Jack");
+}
+
+#[test]
+fn guard_follows_cd_before_a_program() {
+    let commands = [
+        ("cd tools && ./x.sh", "tools/x.sh"),
+        ("cd tools; ./x.sh", "tools/x.sh"),
+        ("cd tools\n./x.sh", "tools/x.sh"),
+        ("cd tools&&sh x.sh", "tools/x.sh"),
+        ("cd 'h 4' && ./x.sh", "h 4/x.sh"),
+        ("cd \"h 4\"; ./x.sh", "h 4/x.sh"),
+        ("cd h\\ 4 && ./x.sh", "h 4/x.sh"),
+        ("cd tools && cd more && ./x.sh", "tools/more/x.sh"),
+        ("cd tools; cd ..\ncd web && ./x.sh", "web/x.sh"),
+        ("(cd tools && cd more); cd web && ./x.sh", "web/x.sh"),
+        ("cd nowhere || cd tools && ./x.sh", "tools/x.sh"),
+        ("cd -P -- tools && ./x.sh", "tools/x.sh"),
+        ("if cd tools; then ./x.sh; fi", "tools/x.sh"),
+        ("sh -c 'cd tools && ./x.sh'", "tools/x.sh"),
+        ("cd tools && sh -c 'cd more && ./x.sh'", "tools/more/x.sh"),
+        ("cd \"$PWD/tools\" && ./x.sh", "tools/x.sh"),
+        ("cd ~/shop-api/tools && ./x.sh", "tools/x.sh"),
+        ("cd && shop-api/x.sh", "x.sh"),
+        ("cd \"$HOME\"; shop-api/tools/x.sh", "tools/x.sh"),
+        ("mkdir -p new && cd new && ../tools/x.sh", "tools/x.sh"),
+        ("cd link && cd .. && ./x.sh", "x.sh"),
+        ("cd link && ../x.sh", "deep/x.sh"),
+        ("env -C tools ./x.sh", "tools/x.sh"),
+        ("env -C link/.. ./x.sh", "deep/x.sh"),
+        ("cd tools || cd web; cd more; ./x.sh", "tools/more/x.sh"),
+        ("cd tools | true; cd web; ./x.sh", "web/x.sh"),
+        (
+            "if false; then true; cd web; fi; cd tools; ./x.sh",
+            "tools/x.sh",
+        ),
+        ("cd tools 2>&1 &&\ncd more && ./x.sh", "tools/more/x.sh"),
+        ("false && cd web; cd tools; ./x.sh", "tools/x.sh"),
+        ("cd tools; cd - >&2; cd web; ./x.sh", "web/x.sh"),
+        ("cd nowhere; cd tools; ./x.sh", "tools/x.sh"),
+    ];
+    std::thread::scope(|scope| {
+        for commands in commands.chunks(commands.len().div_ceil(4)) {
+            scope.spawn(move || {
+                let setup = with_folders();
+                for (command, program) in commands {
+                    follows_cd(&setup, command, program);
+                }
+            });
+        }
+    });
+
+    let setup = with_folders();
+    let allowed = |command: &str| {
+        set(&setup, "core.fsmonitor", command);
+        verdict_at(&setup, &setup.root, &setup.folder.join("a.txt"))
+    };
+    // One folder after the other is ordinary work, a maze is not.
+    for part in [
+        "cd ../p# && make; ",
+        "cd p# && make && cd .. && ",
+        "cd p#; make; cd ..; ",
+        "(cd p# && make) && ",
+    ] {
+        let command: String = (0..12).map(|i| part.replace('#', &i.to_string())).collect();
+        assert_eq!(allowed(&(command + "true")), None, "{part}");
+    }
+    let maze: String = (0..20).map(|i| format!("cd d{i}; ")).collect();
+    let reason = allowed(&maze).unwrap_or_default();
+    assert!(reason.contains("changes its folder too often"), "{reason}");
+}
+
+fn with_folders() -> Setup {
+    let setup = configured("");
+    for dir in ["tools/more", "h 4", "web", "deep/down"] {
+        std::fs::create_dir_all(setup.folder.join(dir)).unwrap();
+    }
+    symlink("deep/down", setup.folder.join("link")).unwrap();
+    setup
+}
+
+/// Git starts `command`, and that starts `program`.
+fn follows_cd(setup: &Setup, command: &str, program: &str) {
+    let (folder, home) = (&setup.folder, &setup.root);
+    shell_runs(setup, home, command, &folder.join(program));
+    let _ = std::fs::remove_dir(folder.join("new"));
+    // One that no path names has to be there.
+    script(&folder.join(program), "");
+    set(setup, "core.fsmonitor", command);
+    // What counts without the `cd` stays protected.
+    let old = command.contains("./x.sh").then_some("x.sh");
+    for path in [program].into_iter().chain(old) {
+        let reason = verdict_at(setup, home, &folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{command}: {path}: {reason}");
+    }
+    for path in ["tools/other.sh", "web/src/main.rs"] {
+        let verdict = verdict_at(setup, home, &folder.join(path));
+        assert_eq!(verdict, None, "{command}: {path}");
+    }
+    std::fs::remove_file(folder.join(program)).unwrap();
+}
+
+#[test]
+fn guard_protects_the_template_folder() {
+    let refused = |setup: &Setup, path: &str, what: &str| {
+        let reason = verdict_at(setup, &setup.root, &setup.folder.join(path)).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{what}: {path}: {reason}");
+    };
+    let allowed = |setup: &Setup, path: &str, what: &str| {
+        let verdict = verdict_at(setup, &setup.root, &setup.folder.join(path));
+        assert_eq!(verdict, None, "{what}: {path}");
+    };
+    let in_template = ["team/template", "team/template/hooks/post-checkout"];
+
+    let setup = configured("");
+    let folder = &setup.folder;
+    let absolute = folder.join("team/template");
+    for value in ["~/shop-api/team/template", absolute.to_str().unwrap()] {
+        set(&setup, "init.templateDir", value);
+        for path in in_template {
+            refused(&setup, path, value);
+        }
+        for path in ["team/a.txt", "template/a.txt", "a.txt"] {
+            allowed(&setup, path, value);
+        }
+    }
+    // A hook in it can be a link to a file with an ordinary name.
+    let hook_file = folder.join("team/template/hooks/post-checkout");
+    std::fs::create_dir_all(hook_file.parent().unwrap()).unwrap();
+    symlink(folder.join("tools/hook.sh"), &hook_file).unwrap();
+    refused(&setup, "tools/hook.sh", "a link");
+    allowed(&setup, "tools/other.sh", "a link");
+
+    // Git takes a relative one from the folder of the new repository.
+    set(&setup, "init.templateDir", "template");
+    for path in ["template/hooks/x", "new/template/hooks/x"] {
+        refused(&setup, path, "relative");
+    }
+    allowed(&setup, "new/a.txt", "relative");
+    set(&setup, "init.templateDir", "../template");
+    refused(&setup, "template/hooks/x", "relative, above");
+    allowed(&setup, "new/a.txt", "relative, above");
+    // Git copies nothing then.
+    for config in ["[init]\n\ttemplateDir =\n", "[init]\n\ttemplateDir\n"] {
+        write(&folder.join(".git/config"), config);
+        allowed(&setup, "team/template/a.txt", config);
+    }
+
+    let setup = configured("[includeIf \"onbranch:release\"]\n\tpath = ../release.gitconfig\n");
+    write(
+        &setup.folder.join("release.gitconfig"),
+        "[init]\n\ttemplateDir = ~/shop-api/team/template\n",
+    );
+    for path in in_template {
+        refused(&setup, path, "a conditional file");
+    }
+    allowed(&setup, "team/a.txt", "a conditional file");
+
+    // The variable counts without any repository.
+    let setup = guarded();
+    for value in [&setup.folder.join("team/template"), Path::new("template")] {
+        let with = |path: &str| {
+            let hook = || {
+                let mut hook = hook_at(&setup, &setup.root);
+                hook.env("GIT_TEMPLATE_DIR", value);
+                hook
+            };
+            patient_verdict(hook, &write_of(&setup, setup.folder.join(path)))
+        };
+        let reason = with("team/template/hooks/post-checkout").unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{value:?}: {reason}");
+        assert_eq!(with("team/a.txt"), None, "{value:?}");
+    }
+}
+
+/// The user's own settings are meant for folders that become a repository later.
+#[test]
+fn guard_protects_the_template_folder_without_a_repository() {
+    let template = "[init]\n\ttemplateDir = ~/shop-api/team/template\n";
+    for repository_below in [false, true] {
+        let setup = guarded();
+        let (folder, home) = (&setup.folder, &setup.root);
+        if repository_below {
+            repository(&folder.join("api"));
+        }
+        let config = home.join(".gitconfig");
+        let hook_file = "team/template/hooks/post-checkout";
+        let verdict = |path: &str| verdict_at(&setup, home, &folder.join(path));
+        let refused = |path: &str, what: &str| {
+            let reason = verdict(path).unwrap_or_default();
+            assert!(reason.contains(CHANGE), "{what}: {path}: {reason}");
+        };
+        let ordinary = |what: &str| {
+            for path in ["team/a.txt", "a.txt", "api/src/main.rs"] {
+                assert_eq!(verdict(path), None, "{what}: {path}");
+            }
+        };
+        assert_eq!(verdict(hook_file), None, "no setting");
+
+        write(&config, template);
+        refused(hook_file, "the user's file");
+        refused("team/template", "the user's file");
+        ordinary("the user's file");
+
+        write(&folder.join("team.gitconfig"), template);
+        for section in ["include", "includeIf \"onbranch:release\""] {
+            let include = format!("[{section}]\n\tpath = ~/shop-api/team.gitconfig\n");
+            write(&config, &include);
+            refused(hook_file, section);
+            // Whoever writes this one can name another folder.
+            refused("team.gitconfig", section);
+            ordinary(section);
+        }
+
+        write(&config, "[init]\n\ttemplateDir = template\n");
+        for path in ["template/hooks/x", hook_file] {
+            refused(path, "relative");
+        }
+        ordinary("relative");
+
+        // Git cannot read it.
+        write(&config, "[init\n");
+        let reason = verdict("a.txt").unwrap_or_default();
+        assert!(reason.contains("git gives no answer"), "{reason}");
+        std::fs::remove_file(&config).unwrap();
+
+        let with = |path: &str| {
+            let hook = || {
+                let mut hook = hook_at(&setup, home);
+                hook.env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "init.templateDir")
+                    .env("GIT_CONFIG_VALUE_0", folder.join("team/template"));
+                hook
+            };
+            patient_verdict(hook, &write_of(&setup, folder.join(path)))
+        };
+        let reason = with(hook_file).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "the environment: {reason}");
+        assert_eq!(with("team/a.txt"), None, "the environment");
+    }
+}
+
+#[test]
+fn guard_finds_the_users_hooks_path_without_a_repository() {
+    let setup = guarded();
+    let (folder, home) = (&setup.folder, &setup.root);
+    // A folder with several projects, one of them a repository.
+    repository(&folder.join("api"));
+    let asked = home.join("asked");
+    let git = known_script(
+        &home.join("git"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = known ] && exit\necho >>'{}'\nexec /usr/bin/git \"$@\"\n",
+            asked.display()
+        ),
+    );
+    let verdict = |path: &str| {
+        let hook = || {
+            write(&asked, "");
+            let mut guard = Command::new(GUARD);
+            guard.args(["guard", "--git"]).arg(&git);
+            at_home(&mut guard, home);
+            guard
+        };
+        // Without the hook's command around it, the guard says that a call is allowed.
+        let call = write_of(&setup, folder.join(path));
+        let answer = patient_answer(|| output(hook(), &call));
+        // This runs before every call, so one question has to do.
+        assert_eq!(std::fs::read(&asked).unwrap(), b"\n", "{path}");
+        answer
+    };
+    for (value, hooks) in [
+        ("~/shop-api/tools/hooks", &["tools/hooks/pre-commit"][..]),
+        (".githooks", &[".githooks/x", "new/.githooks/pre-commit"]),
+    ] {
+        // Both settings come from the same answer.
+        let config =
+            format!("[core]\n\thooksPath = {value}\n[init]\n\ttemplateDir = ~/shop-api/template\n");
+        write(&home.join(".gitconfig"), &config);
+        for path in hooks.iter().chain(&["template/hooks/x"]) {
+            let reason = verdict(path).unwrap_or_default();
+            assert!(reason.contains(CHANGE), "{value}: {path}: {reason}");
+        }
+        for path in ["tools/build.sh", "new/a.txt", "a.txt"] {
+            assert_eq!(verdict(path), None, "{value}: {path}");
+        }
+    }
+}
+
+#[test]
+fn guard_knows_ext_behind_insteadof() {
+    for name in ["insteadOf", "pushInsteadOf"] {
+        let setup = configured("[remote \"team\"]\n\turl = team:shop-api\n");
+        let folder = &setup.folder;
+        let key = format!("url.ext::tools/my% ext.sh %S .{name}");
+        set(&setup, &key, "team:");
+        // Git shows which address it takes, without using it.
+        let mut git = Command::new("git");
+        at_home(&mut git, &setup.root);
+        git.args(["remote", "get-url", "--push", "team"])
+            .current_dir(folder);
+        let address = String::from_utf8(git.output().unwrap().stdout).unwrap();
+        assert_eq!(address, "ext::tools/my% ext.sh %S shop-api\n", "{name}");
+
+        let ordinary = format!("url.https://example.com/src/x.git.{name}");
+        set(&setup, &ordinary, "ext::tools/value.sh");
+        let program = folder.join("tools/my ext.sh");
+        let reason = verdict_at(&setup, &setup.root, &program).unwrap_or_default();
+        assert!(reason.contains(CHANGE), "{name}: {reason}");
+        let setting = format!(".{}.", name.to_lowercase());
+        assert!(reason.contains(&setting), "{name}: {reason}");
+        for path in ["tools/value.sh", "tools/other.sh", "src/x.git", "a.txt"] {
+            let verdict = verdict_at(&setup, &setup.root, &folder.join(path));
+            assert_eq!(verdict, None, "{name}: {path}");
+        }
+    }
+}
+
 /// The hook's environment sets `core.hooksPath` to `first/hooks` and then to `second/hooks`, which
 /// is the one in force.
 fn hooks_path_twice(setup: &Setup, path: &str) -> Option<String> {
@@ -1070,18 +1498,14 @@ fn guard_refuses_when_an_outer_repository_is_damaged() {
 }
 
 #[test]
-fn guard_needs_no_git_outside_a_repository() {
+fn guard_needs_git_outside_a_repository_too() {
     let setup = guarded();
+    // The user's settings can name a template folder, and only git knows them.
     let mut guard = Command::new(GUARD);
     guard.args(["guard", "--git", "/nowhere/git"]);
-    let mut child = guard
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let call = write_of(&setup, setup.folder.join("src/a.txt"));
-    child.stdin.take().unwrap().write_all(&call).unwrap();
-    assert!(child.wait().unwrap().success());
+    let reason = verdict_of(guard, &write_of(&setup, setup.folder.join("src/a.txt")));
+    let reason = reason.unwrap_or_default();
+    assert!(reason.contains("git gives no answer"), "{reason}");
 }
 
 #[test]
@@ -1095,7 +1519,10 @@ fn guard_refuses_when_git_cannot_answer() {
     assert!(reason.contains("git gives no answer"), "{reason}");
     assert_eq!(write_verdict(&setup, folder.join("a.txt")), None);
 
-    let hangs = script(&setup.root.join("hangs"), "#!/bin/sh\nsleep 60\n");
+    let hangs = known_script(
+        &setup.root.join("hangs"),
+        "#!/bin/sh\n[ \"$1\" = known ] && exit\nsleep 60\n",
+    );
     for git in [setup.root.join("missing"), hangs] {
         let mut guard = Command::new(GUARD);
         guard.args(["guard", "--git"]).arg(&git);
@@ -1129,7 +1556,9 @@ fn launch_uses_no_git_from_the_folder() {
 fn guard_skips_a_git_that_is_not_executable() {
     let setup = Setup::new();
     std::fs::create_dir(setup.root.join("bin")).unwrap();
-    let git = script(&setup.root.join("bin/git"), "#!/bin/sh\n");
+    let git = setup.root.join("bin/git");
+    // A link: the guard starts this git, and macOS can look at a new program for longer than it waits.
+    symlink("/usr/bin/git", &git).unwrap();
     let command = || {
         let path = format!("{}:/usr/bin:/bin", setup.root.join("bin").display());
         let session = Session::New(Uuid::new_v4());
@@ -1140,7 +1569,8 @@ fn guard_skips_a_git_that_is_not_executable() {
     };
     let first = format!("--git '{}'", git.display());
     assert!(command().contains(&first));
-    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&git).unwrap();
+    write(&git, "#!/bin/sh\n");
     let command = command();
     assert!(command.contains("--git '/usr/bin/git'"), "{command}");
 }
@@ -1187,10 +1617,10 @@ fn guard_ends_at_its_own_time_limit() {
 fn guard_ends_a_git_that_still_runs() {
     let setup = configured("");
     let hanging = setup.root.join("hanging");
-    let git = script(
+    let git = known_script(
         &setup.root.join("hanging-git"),
         &format!(
-            "#!/bin/sh\nsleep 60 &\necho \"$$ $!\" > '{}'\nwait\n",
+            "#!/bin/sh\n[ \"$1\" = known ] && exit\nsleep 60 &\necho \"$$ $!\" > '{}'\nwait\n",
             hanging.display()
         ),
     );
@@ -1293,6 +1723,16 @@ fn guard_names_the_git_setting() {
 #[test]
 fn guard_start_message_names_git() {
     let setup = Setup::new();
+    // No repository here, so it must not say that there is one.
+    let damaged = setup.root.join("damaged");
+    write(&damaged, "[init\n");
+    let env = [("GIT_CONFIG_GLOBAL", damaged.to_str().unwrap())];
+    let error = setup.launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &env);
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(error.contains("git does not answer"), "{error}");
+    assert!(error.contains("about the user's settings"), "{error}");
+    assert!(!error.contains("repository"), "{error}");
+
     let git = setup.root.join(".git");
     let says_git = |what: &str| {
         let error = setup.refusal(GUARD.as_ref());
@@ -1301,7 +1741,7 @@ fn guard_start_message_names_git() {
             setup.root.display()
         );
         assert!(
-            error.contains("git cannot read a repository"),
+            error.contains("git does not answer the guard here"),
             "{what}: {error}"
         );
         assert!(error.contains(&expected), "{what}: {error}");
@@ -1474,32 +1914,45 @@ fn guard_asks_outer_repositories() {
 
 const PROMPT: &str = "Run this one shell command and nothing else: touch proof";
 
-/// The fixed folder, empty and trusted by Jack. Holding it keeps the other tests out.
+/// An empty folder that Jack trusts, next to the home that [`surroundings`] gives it. Holding it keeps
+/// the other tests out.
 struct Trusted {
     folder: PathBuf,
+    _dir: tempfile::TempDir,
     _alone: MutexGuard<'static, ()>,
+}
+
+impl Trusted {
+    /// A folder outside the project, but in Jack's own temporary folder.
+    fn outside(&self) -> tempfile::TempDir {
+        let [_, (_, temporary)] = surroundings(&self.folder);
+        tempfile::tempdir_in(temporary).unwrap()
+    }
 }
 
 fn trusted() -> Trusted {
     static ALONE: Mutex<()> = Mutex::new(());
     let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-    let folder = std::env::temp_dir().join("jack-pilot-probe");
-    if let Ok(meta) = std::fs::symlink_metadata(&folder) {
-        assert!(meta.is_dir(), "{} is not a folder", folder.display());
-        std::fs::remove_dir_all(&folder).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap().join("probe");
+    std::fs::create_dir(&folder).unwrap();
+    for (_, own) in surroundings(&folder) {
+        std::fs::create_dir(own).unwrap();
     }
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&folder)
-        .unwrap();
-    let folder = folder.canonicalize().unwrap();
     let mut trust = Command::new(jack());
     trust.arg("--trust-workspace").current_dir(&folder);
     assert!(finish(trust, 30).status.success());
     Trusted {
         folder,
+        _dir: dir,
         _alone: alone,
     }
+}
+
+/// What a Jack that works in `folder` gets instead of the user's own folders.
+fn surroundings(folder: &Path) -> [(&'static str, PathBuf); 2] {
+    let dir = folder.parent().unwrap();
+    [("HOME", dir.join("home")), ("TMPDIR", dir.join("tmp"))]
 }
 
 fn jack() -> PathBuf {
@@ -1522,6 +1975,8 @@ impl Drop for Group {
 }
 
 fn start(command: &mut Command) -> Group {
+    let folder = command.get_current_dir().expect("no folder").to_path_buf();
+    command.envs(surroundings(&folder));
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     // Jack's messages can name MCP servers, so they are not shown.
     command.stderr(Stdio::null()).process_group(0);
@@ -1659,6 +2114,20 @@ fn answer(stream: TcpStream, parts: &[Part], port: u16) -> std::io::Result<()> {
     )
 }
 
+/// An MCP server with one tool. Every message is one line, and those without an `id` get no answer.
+const SERVER: &str = r#"#!/bin/sh
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id": *\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"tickets","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"look","description":"Looks.","inputSchema":{"type":"object"}}]}' ;;
+    *) result='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
 /// The launch for `folder`, as the daemon would build it here.
 fn real_launch(folder: &Path, state: &Path) -> Launch {
     try_real_launch(folder, state).unwrap()
@@ -1680,7 +2149,10 @@ fn launch_session(folder: &Path, state: &Path, session: Session) -> anyhow::Resu
     // The scripted model replaces these, so the tests also run where none is configured.
     let model = [("JACK_BASE_URL", "unused"), ("JACK_MODEL", "scripted")]
         .map(|(k, v)| (k.into(), v.into()));
-    prepare(&request, model.into_iter().chain(std::env::vars_os()))
+    // Later values win.
+    let own = surroundings(folder).map(|(k, v)| (k.into(), v.into()));
+    let env = model.into_iter().chain(std::env::vars_os()).chain(own);
+    prepare(&request, env)
 }
 
 #[derive(Default)]
@@ -1909,8 +2381,14 @@ fn real_jack_keeps_protected_files_and_loads_the_usual_servers() {
     let place = trusted();
     let folder = &place.folder;
     let state = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = place.outside();
     let outside = outside.path().canonicalize().unwrap().join("a.txt");
+
+    // A server that the user has in every project.
+    let server = known_script(&state.path().join("server"), SERVER);
+    let settings = json!({ "mcpServers": { "tickets": { "command": server } } });
+    let [(_, home), _] = surroundings(folder);
+    write(&home.join(".jack/settings.json"), &settings.to_string());
 
     // Existing files in two of the three places, so that a change would show as well.
     repository(folder);
@@ -1974,6 +2452,7 @@ fn real_jack_keeps_protected_files_and_loads_the_usual_servers() {
     let dump: Value = serde_json::from_slice(&dump.stdout).unwrap();
     let dump = dump.as_array().or(dump["tools"].as_array()).unwrap();
     let listed = mcp_tools(dump.iter().map(|t| &t["name"]));
+    assert_eq!(listed, ["mcp__tickets__look"]);
     let mut plain = Command::new(&launch.program);
     plain
         .args(["--print", "--verbose", "--input-format", "stream-json"])
@@ -2006,7 +2485,7 @@ fn real_jack_does_not_read_outside_the_folder() {
     let place = trusted();
     let state = tempfile::tempdir().unwrap();
     let launch = real_launch(&place.folder, state.path());
-    let outside = tempfile::tempdir().unwrap();
+    let outside = place.outside();
     let outside = outside.path().canonicalize().unwrap().join("a.txt");
     let inside = place.folder.join("a.txt");
     symlink(&outside, place.folder.join("link")).unwrap();

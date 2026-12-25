@@ -35,6 +35,10 @@ const GIT_TIME_LIMIT: Duration = Duration::from_secs(3);
 /// Part of the reason when git is the cause of a refusal.
 pub(super) const NO_ANSWER: &str = "git gives no answer";
 
+/// How many folders the `cd`s of one command may lead to. The guard has to look into all of them within
+/// its time limit.
+const MOST_FOLDERS: usize = 256;
+
 /// Protected at any depth, in any spelling the file system accepts.
 const PROTECTED: [&str; 3] = [".jack", ".mcp.json", ".git"];
 
@@ -266,6 +270,7 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
 
 /// A file or folder that is protected although its name is an ordinary one.
 struct Place {
+    /// A relative one is meant from every folder.
     path: PathBuf,
     /// The git setting that names it, for the reason: `clean` alone would explain nothing.
     setting: Option<String>,
@@ -284,6 +289,7 @@ impl From<PathBuf> for Place {
 /// `scripts/`, a hooks folder set in git's configuration, a script that Jack's settings start.
 fn led_to(folder: &Path, target: &Path, git: &Git) -> std::io::Result<Vec<Place>> {
     let mut found = Vec::new();
+    let mut any_repository = false;
     for dir in target.ancestors().skip(1) {
         if !dir.starts_with(folder) {
             break;
@@ -291,12 +297,16 @@ fn led_to(folder: &Path, target: &Path, git: &Git) -> std::io::Result<Vec<Place>
         follow(&dir.join(".mcp.json"), 0, &mut found)?;
         // Deep enough for `.jack/plugin/hooks/hooks.json`.
         follow(&dir.join(".jack"), 3, &mut found)?;
-        repository(git, dir, &mut found)?;
+        any_repository |= repository(git, dir, &mut found)?;
     }
     // The session's folder can be a part of a repository whose hooks lie inside that part, and that
     // repository a part of another one.
     for dir in folder.ancestors().skip(1) {
-        repository(git, dir, &mut found)?;
+        any_repository |= repository(git, dir, &mut found)?;
+    }
+    // The answers above include the user's settings.
+    if !any_repository {
+        user_folders(git, folder, &mut found)?;
     }
     for config in [
         ".jack/settings.json",
@@ -309,7 +319,22 @@ fn led_to(folder: &Path, target: &Path, git: &Git) -> std::io::Result<Vec<Place>
         };
         let config: Value = serde_json::from_str(&text).unwrap_or_default();
         for key in ["hooks", "mcpServers"] {
-            scripts(folder, &config[key], None, &mut found);
+            scripts(folder, &config[key], None, &mut found)?;
+        }
+    }
+    if let Some(dir) = std::env::var_os("GIT_TEMPLATE_DIR").filter(|dir| !dir.is_empty()) {
+        for_new_repositories(dir.into(), &mut found)?;
+    }
+    let (relative, mut found): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|place| place.path.is_relative());
+    for dir in target.ancestors().skip(1) {
+        if !dir.starts_with(folder) {
+            break;
+        }
+        for place in &relative {
+            // `dir` can be missing, and `..` means nothing below it then.
+            for_new_repositories(without_dots(&dir.join(&place.path)), &mut found)?;
         }
     }
     Ok(found)
@@ -333,21 +358,41 @@ fn follow(path: &Path, depth: u8, found: &mut Vec<Place>) -> std::io::Result<()>
     Ok(())
 }
 
-/// Collects what the repository in `dir` leads to, if there is one.
-fn repository(git: &Git, dir: &Path, found: &mut Vec<Place>) -> std::io::Result<()> {
+/// Collects a folder from which new repositories get their hooks: the template folder, whose content git
+/// copies, or the user's hooks folder. Git looks for a relative one where the new repository will be,
+/// which can be any folder.
+fn for_new_repositories(path: PathBuf, found: &mut Vec<Place>) -> std::io::Result<()> {
+    if path.is_relative() {
+        found.push(path.into());
+        return Ok(());
+    }
+    let real = resolve(&path, 0)?;
+    // Deep enough for `hooks/post-checkout`.
+    follow(&real, 2, found)?;
+    found.push(real.into());
+    Ok(())
+}
+
+/// Collects the folders that the user's settings name for new repositories, and the files that decide
+/// which ones these are. `dir` is in no repository.
+fn user_folders(git: &Git, dir: &Path, found: &mut Vec<Place>) -> std::io::Result<()> {
+    all_settings(git, dir, Wanted::ForNewRepositories, found)
+        .map_err(|e| std::io::Error::other(format!("{NO_ANSWER} about the user's settings: {e}")))
+}
+
+/// Collects what the repository in `dir` leads to, and returns whether there is one.
+fn repository(git: &Git, dir: &Path, found: &mut Vec<Place>) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(dir.join(".git")) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         // Any other error comes back below.
         _ => {}
     }
     let mut all = || {
         follow_git(dir, found)?;
         hooks_in_use(git, dir, found)?;
-        let mut read = Vec::new();
-        let conditional = settings(git, dir, None, &mut read, found)?;
-        conditional_files(git, dir, conditional, read, found)
+        all_settings(git, dir, Wanted::All, found)
     };
-    all().map_err(|e| {
+    all().map(|()| true).map_err(|e| {
         let dir = dir.display();
         std::io::Error::other(format!("{NO_ANSWER} about the repository in {dir}: {e}"))
     })
@@ -430,6 +475,25 @@ fn hooks_in_use(git: &Git, dir: &Path, found: &mut Vec<Place>) -> std::io::Resul
     Ok(())
 }
 
+/// What to look for in git's configuration, apart from its files.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    All,
+    /// The hooks folder and the template folder.
+    ForNewRepositories,
+}
+
+fn all_settings(
+    git: &Git,
+    dir: &Path,
+    wanted: Wanted,
+    found: &mut Vec<Place>,
+) -> std::io::Result<()> {
+    let mut read = Vec::new();
+    let conditional = settings(git, dir, None, wanted, &mut read, found)?;
+    conditional_files(git, dir, conditional, wanted, read, found)
+}
+
 /// Collects the files that git's configuration consists of, and the hooks folders and scripts that
 /// settings in it name. `only` is one file that does not count now; without it, all that count are
 /// read. Adds what was read to `read`, and returns the files that a condition may keep out.
@@ -437,6 +501,7 @@ fn settings(
     git: &Git,
     dir: &Path,
     only: Option<&Path>,
+    wanted: Wanted,
     read: &mut Vec<PathBuf>,
     found: &mut Vec<Place>,
 ) -> std::io::Result<Vec<PathBuf>> {
@@ -472,21 +537,28 @@ fn settings(
                 conditional.push(as_named(&path)?);
             }
             found.push(resolve(&path, 0)?.into());
+        } else if key == "init.templatedir" {
+            // Without a value git copies nothing.
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                for_new_repositories(expand(value)?, found)?;
+            }
         } else if key == "core.hookspath" {
             // Also when a later value wins now: on another branch, or without a variable that is
             // set here, this one can be in force.
             let value =
                 value.ok_or_else(|| std::io::Error::other("core.hooksPath has no value"))?;
-            if !value.is_empty() {
+            if !value.is_empty() && wanted == Wanted::ForNewRepositories {
+                for_new_repositories(expand(value)?, found)?;
+            } else if !value.is_empty() {
                 let hooks = resolve(&dir.join(expand(value)?), 0)?;
                 follow(&hooks, 1, found)?;
                 found.push(hooks.into());
             }
-        } else {
+        } else if wanted == Wanted::All {
             let value = String::from_utf8_lossy(value.unwrap_or_default());
             if starts_a_program(&key, &value) {
                 let command = shell_command(&key, &value);
-                scripts(dir, &Value::String(command), Some(&key), found);
+                scripts(dir, &Value::String(command), Some(&key), found)?;
             }
         }
     }
@@ -499,6 +571,7 @@ fn conditional_files(
     git: &Git,
     dir: &Path,
     mut files: Vec<PathBuf>,
+    wanted: Wanted,
     mut read: Vec<PathBuf>,
     found: &mut Vec<Place>,
 ) -> std::io::Result<()> {
@@ -509,7 +582,7 @@ fn conditional_files(
         }
         // An empty file is no origin of anything.
         read.push(file.clone());
-        files.extend(settings(git, dir, Some(&file), &mut read, found)?);
+        files.extend(settings(git, dir, Some(&file), wanted, &mut read, found)?);
         // For a link, git does not read the real file in its own folder. Doing it as well can only
         // refuse more.
         files.push(resolve(&file, 0)?);
@@ -553,8 +626,18 @@ fn is_address_command(value: &str) -> bool {
     value.starts_with(ADDRESS_COMMAND)
 }
 
+/// The address that git puts in place of the start of another one, from the key of that setting.
+fn replacing_address(key: &str) -> Option<&str> {
+    let key = key.strip_prefix("url.")?;
+    key.strip_suffix(".insteadof")
+        .or_else(|| key.strip_suffix(".pushinsteadof"))
+}
+
 /// Whether git runs `value` as a command. Git prints the last part of a key in lower case.
 fn starts_a_program(key: &str, value: &str) -> bool {
+    if let Some(address) = replacing_address(key) {
+        return is_address_command(address);
+    }
     let section = key.split('.').next().unwrap_or_default();
     let name = key.rsplit('.').next().unwrap_or_default();
     match (section, name) {
@@ -595,6 +678,8 @@ fn starts_a_program(key: &str, value: &str) -> bool {
 
 /// The value of a setting that starts a program, as a shell would spell the command.
 fn shell_command(key: &str, value: &str) -> String {
+    // The command is in the key there.
+    let value = replacing_address(key).unwrap_or(value);
     // `!` only tells git that this is a shell command.
     let value = value.trim_start_matches('!');
     if key.starts_with("remotes.") {
@@ -615,35 +700,200 @@ fn shell_command(key: &str, value: &str) -> String {
     }
 }
 
-/// Collects the files in `folder` that the commands in `config` name. `setting` is git's name for it.
-fn scripts(folder: &Path, config: &Value, setting: Option<&str>, found: &mut Vec<Place>) {
+/// Collects the files that the commands in `config` name when they start in `folder`. `setting` is
+/// git's name for it.
+fn scripts(
+    folder: &Path,
+    config: &Value,
+    setting: Option<&str>,
+    found: &mut Vec<Place>,
+) -> std::io::Result<()> {
     match config {
         Value::Array(items) => items
             .iter()
-            .for_each(|v| scripts(folder, v, setting, found)),
+            .try_for_each(|v| scripts(folder, v, setting, found)),
         Value::Object(items) => items
             .values()
-            .for_each(|v| scripts(folder, v, setting, found)),
+            .try_for_each(|v| scripts(folder, v, setting, found)),
         Value::String(text) => {
-            for word in &possible_paths(text) {
-                // `$PROJECT/scripts/check.sh`, or a folder whose name starts like that.
-                let below = word.split_once('/').filter(|(s, _)| s.starts_with('$'));
-                for word in [Some(word.as_str()), below.map(|(_, rest)| rest)] {
-                    let Some(word) = word else { continue };
-                    let path = folder.join(word);
-                    // A script that is missing now would run as soon as somebody writes it.
-                    if !path.is_dir() && (word.contains('/') || path.exists()) {
-                        // A word that cannot be a path is no script either.
-                        found.extend(resolve(&path, 0).map(|path| Place {
-                            path,
-                            setting: setting.map(Into::into),
-                        }));
+            let words = possible_paths(text);
+            let start = BTreeSet::from([folder.to_path_buf()]);
+            let mut folders = start.clone();
+            possible_folders(text, start, &mut folders)?;
+            for folder in &folders {
+                for (path, sure) in words.iter().flat_map(|word| readings(folder, word)) {
+                    // `cd build && ../check.sh` works as soon as somebody makes the folder.
+                    let short = without_dots(&path);
+                    for path in [Some(&path), Some(&short).filter(|short| **short != path)] {
+                        let Some(path) = path else { continue };
+                        // A script that is missing now would run as soon as somebody writes it.
+                        if !path.is_dir() && (sure || path.exists()) {
+                            // A word that cannot be a path is no script either.
+                            found.extend(resolve(path, 0).map(|path| Place {
+                                path,
+                                setting: setting.map(Into::into),
+                            }));
+                        }
                     }
                 }
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
+}
+
+/// Adds every folder to `all` in which a part of the command `text` can run when it starts in one of
+/// `now`. What a program does with its words is unknown, so each can be a command of its own.
+fn possible_folders(
+    text: &str,
+    mut now: BTreeSet<PathBuf>,
+    all: &mut BTreeSet<PathBuf>,
+) -> std::io::Result<()> {
+    let commands = shell_commands(text);
+    // Elsewhere a `cd` may be left out or run in a subshell, so the folder before it counts as well.
+    let plain = commands.iter().all(|(words, end)| {
+        let first = words.first().map_or("", String::as_str);
+        *end != End::Other
+            && ![
+                "if", "while", "until", "for", "select", "case", "function", "{",
+            ]
+            .contains(&first)
+    });
+    // Where a list of commands with `&&` can have stopped.
+    let mut stopped = BTreeSet::new();
+    let mut outside = Vec::new();
+    let mut after_and = false;
+    for (words, end) in &commands {
+        let mut here = now.clone();
+        for (i, word) in words.iter().enumerate() {
+            let mut rest = words[i + 1..].iter().map(String::as_str);
+            let to = match word.as_str() {
+                "cd" | "pushd" => rest
+                    .find(|w| *w == "-" || !w.starts_with('-'))
+                    .or(Some("~")),
+                "popd" => Some("-"),
+                "-C" => rest.next(),
+                _ => None,
+            };
+            let Some(to) = to else { continue };
+            let mut next = BTreeSet::new();
+            if to == "-" {
+                next.clone_from(all);
+            } else {
+                for from in &now {
+                    let (found, sure) = entered(from, to);
+                    next.extend(found);
+                    if !sure {
+                        stopped.insert(from.clone());
+                    }
+                }
+            }
+            all.extend(next.iter().cloned());
+            if all.len() > MOST_FOLDERS {
+                let error = "a command in the settings changes its folder too often";
+                return Err(std::io::Error::other(error));
+            }
+            here.extend(next.iter().cloned());
+            // `git -C dir` counts for this command alone.
+            if word != "-C" {
+                if plain && i == 0 {
+                    now = next;
+                } else {
+                    now.extend(next);
+                }
+            }
+        }
+        for word in words {
+            // A word without a space cannot change to a folder.
+            if word != text && word.contains(char::is_whitespace) {
+                possible_folders(word, here.clone(), all)?;
+            }
+        }
+        if words.first().is_some_and(|word| word != "cd") {
+            stopped.extend(now.iter().cloned());
+        }
+        match end {
+            // The list goes on in the next line.
+            End::Next if after_and && words.is_empty() => continue,
+            End::Next | End::Other => now.append(&mut stopped),
+            End::Open => outside.push((now.clone(), std::mem::take(&mut stopped))),
+            End::Close => {
+                if let Some(before) = outside.pop() {
+                    (now, stopped) = before;
+                    stopped.extend(now.iter().cloned());
+                }
+            }
+            End::And => {}
+        }
+        after_and = *end == End::And;
+    }
+    Ok(())
+}
+
+/// The folders to which `cd to` can lead, and whether it does so for sure.
+fn entered(from: &Path, to: &str) -> (Vec<PathBuf>, bool) {
+    let literal = from.join(to);
+    let (start, rest) = to.split_once('/').unwrap_or((to, ""));
+    let mut sure = true;
+    let mut found = Vec::new();
+    if let Some(path) = in_home(from, start, rest) {
+        found.push(path);
+    } else if start.starts_with('$') {
+        // The variable can hold any folder, this one too.
+        sure = false;
+        found.push(from.join(rest.trim_start_matches('/')));
+    }
+    if found.is_empty() || literal.is_dir() {
+        found.push(literal);
+    }
+    // Whoever leaves a missing folder with `..` was in it, so it is there by then.
+    sure &= found.iter().all(|path| without_dots(path).is_dir());
+    let found = found.iter().flat_map(|path| {
+        // A shell takes `..` as the folder it came through, also after a link. Git and others follow
+        // the link first.
+        let short = without_dots(path);
+        let real = resolve(path, 0).ok();
+        let real = real.filter(|real| resolve(&short, 0).ok().as_ref() != Some(real));
+        [Some(short), real]
+    });
+    (found.flatten().collect(), sure)
+}
+
+/// The path that `start` and `/rest` name if `start` stands for the user's home. `~name` is read like
+/// this whatever the name is, which can only refuse more.
+fn in_home(folder: &Path, start: &str, rest: &str) -> Option<PathBuf> {
+    if !start.starts_with('~') && !["$HOME", "${HOME}"].contains(&start) {
+        return None;
+    }
+    let home = folder.join(std::env::home_dir()?);
+    Some(home.join(rest.trim_start_matches('/')))
+}
+
+/// What `word` can mean as a path in `folder`, and whether it is one for sure. Otherwise it counts
+/// only if there is such a file.
+fn readings(folder: &Path, word: &str) -> Vec<(PathBuf, bool)> {
+    let mut found = vec![(folder.join(word), word.contains('/'))];
+    let (start, rest) = word.split_once('/').unwrap_or((word, ""));
+    // `$PROJECT/scripts/check.sh`, or a folder whose name starts like that.
+    if start.starts_with('$') && start != word {
+        found.push((folder.join(rest), rest.contains('/')));
+    }
+    found.extend(in_home(folder, start, rest).map(|path| (path, true)));
+    found
+}
+
+/// `path` with every `..` taken as the part before it, without a look at links.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut short = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            short.pop();
+        } else {
+            short.push(part);
+        }
+    }
+    short
 }
 
 /// Everything in a command that could be the path of a script. Which reading is the right one
@@ -656,7 +906,10 @@ fn possible_paths(command: &str) -> BTreeSet<String> {
         .collect();
     let mut unread = vec![command.to_string()];
     while let Some(text) = unread.pop() {
-        for word in shell_words(&text) {
+        for word in shell_commands(&text)
+            .into_iter()
+            .flat_map(|(words, _)| words)
+        {
             // `--tool='my tools/check.sh'`
             found.extend(word.split('=').map(Into::into));
             found.extend(word.split_once('=').map(|(_, value)| value.into()));
@@ -672,13 +925,32 @@ fn possible_paths(command: &str) -> BTreeSet<String> {
     found
 }
 
-/// The words a shell makes of `text`, without the quotes. Nothing in them is expanded.
-fn shell_words(text: &str) -> Vec<String> {
+/// What comes after a command in a shell.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// `;`, a new line or nothing.
+    Next,
+    /// `&&`
+    And,
+    /// `(`
+    Open,
+    /// `)`
+    Close,
+    /// `|`, `||`, `&` or a backquote.
+    Other,
+}
+
+/// The commands a shell makes of `text`, each as its words without the quotes. Nothing in them is
+/// expanded.
+fn shell_commands(text: &str) -> Vec<(Vec<String>, End)> {
+    let mut commands = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
+    let mut last = ' ';
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let before = std::mem::replace(&mut last, c);
         match (quote, c) {
             (Some(open), _) if c == open => quote = None,
             (Some('"'), '\\') => match chars.next() {
@@ -696,13 +968,29 @@ fn shell_words(text: &str) -> Vec<String> {
             (None, '$') if matches!(chars.peek(), Some('\'' | '"')) => {}
             // A quote in a comment opens nothing.
             (None, '#') if word.is_empty() => while chars.next_if(|c| *c != '\n').is_some() {},
-            (None, _) if " \t\n`;&|()<>".contains(c) => words.push(std::mem::take(&mut word)),
+            (None, _) if " \t\n`;&|()<>".contains(c) => {
+                words.push(std::mem::take(&mut word));
+                let end = match c {
+                    ' ' | '\t' | '<' | '>' => continue,
+                    // `2>&1` and `&>file`
+                    '&' if "<>".contains(before) || chars.peek() == Some(&'>') => continue,
+                    '&' if chars.next_if_eq(&'&').is_some() => End::And,
+                    ';' | '\n' => End::Next,
+                    '(' => End::Open,
+                    ')' => End::Close,
+                    _ => End::Other,
+                };
+                commands.push((std::mem::take(&mut words), end));
+            }
             (None, _) => word.push(c),
         }
     }
     words.push(word);
-    words.retain(|word| !word.is_empty());
-    words
+    commands.push((words, End::Next));
+    for (words, _) in &mut commands {
+        words.retain(|word| !word.is_empty());
+    }
+    commands
 }
 
 fn read(path: &Path) -> std::io::Result<Option<String>> {
