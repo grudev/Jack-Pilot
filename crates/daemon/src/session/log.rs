@@ -32,7 +32,7 @@ use crate::devices::now;
 
 /// Format of the files. Any other version is refused.
 const VERSION: u32 = 1;
-const SUFFIX: &str = ".log";
+pub(super) const SUFFIX: &str = ".log";
 /// The daemon's own message in place of a line from Jack that cannot be passed on.
 const DROPPED: &str = "pilot_line_dropped";
 /// How many prompt ids a session remembers, whatever happened to the prompts. A phone repeats an id only
@@ -196,7 +196,7 @@ impl Entry {
 }
 
 /// Splits a line without its end into the number and the message.
-fn split(line: &[u8]) -> Option<(u64, &[u8])> {
+pub(super) fn split(line: &[u8]) -> Option<(u64, &[u8])> {
     let space = line.iter().position(|b| *b == b' ')?;
     let seq = std::str::from_utf8(&line[..space]).ok()?.parse().ok()?;
     Some((seq, &line[space + 1..]))
@@ -851,6 +851,10 @@ fn checked(options: &mut OpenOptions, path: &Path, flags: i32) -> Result<File> {
 
 /// For the log on this Mac. Not `eprintln`, which panics when nobody reads it any more.
 pub(crate) fn note(line: &str) {
+    // The test runner keeps this apart. Written directly, it could land inside a line with a result.
+    #[cfg(test)]
+    eprintln!("{line}");
+    #[cfg(not(test))]
     let _ = writeln!(io::stderr(), "{line}");
 }
 

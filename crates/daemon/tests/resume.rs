@@ -1064,6 +1064,40 @@ async fn resume_after_kill_9_before_jack_saved_anything() {
     setup.logged(&why).await;
 }
 
+/// The old Jack has saved nothing when the daemon dies, and does it only when it is ended. Whoever looks for
+/// the conversation before that finds none, and would begin a second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_asks_for_the_conversation_after_the_old_jack_is_gone() {
+    let script = json!({
+        "first": [[{ "unsaved": 120 }]],
+        "resumed": [],
+        "saves_at_end": true,
+    });
+    let mut setup = Setup::new(script);
+    let id = setup.control().await.start("shop-api", "login-fix").await;
+    let mut client = setup.follow(&id, 0).await;
+    client.until("system").await;
+    client.say("p-1", "Fix the login").await;
+    timeout(PATIENCE, async {
+        while setup.received().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    setup.kill();
+    assert!(setup.conversation(&id).is_none());
+    setup.start();
+
+    let mut client = setup.follow(&id, 0).await;
+    client.until_resumed().await;
+    assert!(setup.conversation(&id).is_some());
+    let mut frames = client.say("p-2", "Go on").await;
+    frames.extend(client.until("result").await);
+    assert_eq!(said(&frames), "You said: Go on");
+    assert_eq!(setup.goes_on(&id), [false, true]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_begins_no_conversation_if_there_may_be_one() {
     let setup = Setup::new(json!([]));

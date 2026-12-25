@@ -8,7 +8,8 @@ what the script says, and a `result`.
 The script is `script.json` beside this program: a list with one entry per turn, each a list of steps.
 A turn without an entry repeats the prompt. The script can also be an object with two such lists: `first`
 for the first Jack of a session, and `resumed` for every later one. With a text as `fails`, each later one
-writes that to standard error and ends at once. The steps:
+writes that to standard error and ends at once. With true as `saves_at_end`, the first one saves the
+conversation when SIGTERM ends it, also in the middle of a turn. The steps:
 
   {"say": "text"}         a message with this text
   {"many": 1000}          this many messages, with their numbers from 0 on as text
@@ -132,7 +133,9 @@ def session(args, files):
         later = any(json.loads(line)["session"] == id for line in file)
         me = {"pid": os.getpid(), "session": id, "resumed": bool(args.resume)}
         file.write(json.dumps(me) + "\n")
+    saves_at_end = False
     if isinstance(script, dict):
+        saves_at_end = not later and script.get("saves_at_end", False)
         if later and "fails" in script:
             sys.exit(script["fails"])
         script = script["resumed" if later else "first"]
@@ -147,6 +150,9 @@ def session(args, files):
         sys.exit(f"Error: Session ID {id} is already in use.")
 
     def terminated(*_):
+        if saves_at_end:
+            with open(conversation, "a") as file:
+                file.write(json.dumps({"type": "user", "text": ""}) + "\n")
         result("", "error_during_execution")
         os._exit(143)
 

@@ -3,14 +3,16 @@
 //! and Jack ends after the turns it already has. `recover.rs` ends it sooner if the session goes on.
 //!
 //! What happens in a session is numbered and on disk before anyone sees it, see `log.rs`. [`serve()`] shows
-//! it to a client and takes its messages.
+//! it to a client and takes its messages. `old_logs.rs` deletes what is old or too much.
 
+mod at;
 mod children;
 mod conversation;
 mod folder;
 mod log;
 mod manager;
 mod name;
+mod old_logs;
 mod process;
 mod project;
 mod recover;

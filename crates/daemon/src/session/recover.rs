@@ -26,7 +26,7 @@ use super::children::{self, Family, Leftover};
 use super::{folder, log};
 use crate::state;
 
-const NOTE: &str = "jack.json";
+pub(super) const NOTE: &str = "jack.json";
 /// How often to look whether the old Jack is gone.
 const LOOK: Duration = Duration::from_millis(50);
 /// How long a new process may take to become Jack.
@@ -145,6 +145,12 @@ pub(super) fn was_stopping(dir: &Path) -> bool {
 /// Where the last Jack of the session in `dir` had its settings.
 pub(super) fn jack_config(dir: &Path) -> Result<PathBuf> {
     Ok(Note::load(dir)?.context("there is no note")?.jack_config)
+}
+
+/// Whether the Jack in the note is gone. `None` if there is no note. An error means that it is not certain.
+pub(super) fn is_gone(dir: &Path) -> Result<Option<bool>> {
+    let note = Note::load(dir)?;
+    note.map(|note| Ok(!note.runs()?)).transpose()
 }
 
 /// The last Jack of a session, if it still runs.

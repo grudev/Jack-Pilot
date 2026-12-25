@@ -29,7 +29,8 @@ use super::log::{self, note, Entry, History, Known, Writer};
 use super::process::{Process, REPLACED};
 use super::project::{self, Project};
 use super::{
-    conversation, folder, name, recover, End, Error, ErrorKind, Follower, Position, State, Times,
+    conversation, folder, name, old_logs, recover, End, Error, ErrorKind, Follower, Position,
+    State, Times,
 };
 use crate::admin::printable;
 use crate::audit::{self, Action, Audit, Recorded, Who};
@@ -40,7 +41,7 @@ use crate::state;
 
 /// Below the state folder, with one folder for each session.
 const FOLDER: &str = "sessions";
-const ABOUT: &str = "session.json";
+pub(super) const ABOUT: &str = "session.json";
 /// Of a prompt's id, in bytes. A client chooses it, and the daemon keeps many of them.
 const MAX_PROMPT_ID: usize = 128;
 /// Each is a Jack with its own MCP servers, which together easily take some hundred MB, and this is as much
@@ -112,6 +113,22 @@ struct Resuming {
     _alone: OwnedMutexGuard<()>,
 }
 
+/// An ended session whose files are about to be deleted. Until this is dropped, nobody can resume it.
+pub(super) struct Claim {
+    session: Arc<Session>,
+    _alone: OwnedMutexGuard<()>,
+}
+
+/// What a folder with the id of a session belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// One that runs, starts or resumes, or whose end is not on disk yet.
+    Open,
+    Ended,
+    /// No session that anybody can see.
+    Unknown,
+}
+
 /// Ends when it is dropped.
 struct Reservation {
     key: Uuid,
@@ -157,6 +174,18 @@ struct Shared {
     devices: Devices,
     sessions: Mutex<Sessions>,
     awake: Awake,
+    #[cfg(test)]
+    gap: OnceLock<Arc<Gap>>,
+}
+
+/// Lets a test stop a resume between the message that Jack runs again and the moment at which the new Jack
+/// has its place.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Gap {
+    /// Somebody waits for the end of the gap.
+    pub reached: tokio::sync::Notify,
+    pub open: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -233,6 +262,8 @@ impl Manager {
                     let session = Session::new(id, about, Vec::new(), dir, state.audit(), None);
                     all.insert(id, Arc::new(session));
                 }
+                // The cleaning finishes these.
+                Err(_) if old_logs::is_half_removed(&dir) => {}
                 Err(e) => note(&format!("a session is left out: {e:#}")),
             }
         }
@@ -249,6 +280,8 @@ impl Manager {
             devices: state.devices(),
             sessions: Mutex::new(sessions),
             awake: Awake::default(),
+            #[cfg(test)]
+            gap: OnceLock::new(),
         })))
     }
 
@@ -560,6 +593,10 @@ impl Manager {
         }
         let launch = self.prepare(&folder, &session.name(), which)?;
         let process = self.spawn(&launch, &folder, log, true, &session.dir)?;
+        #[cfg(test)]
+        if let Some(gap) = self.0.gap.get() {
+            tokio::runtime::Handle::current().block_on(gap.open.notified());
+        }
         Ok(self.add(session.with(Some(process), launch.warnings), reservation))
     }
 
@@ -613,9 +650,78 @@ impl Manager {
         });
     }
 
+    /// Cleans up the logs of ended sessions, now and once a day. Call it after [`Manager::recover`], which
+    /// has only one try for each session. It goes on in the background.
+    pub fn clean_logs(&self, config: &state::Config) {
+        tokio::spawn(old_logs::Cleaner::new(self.clone(), config).run());
+    }
+
+    pub(super) fn state_dir(&self) -> &Path {
+        &self.0.state_dir
+    }
+
+    pub(super) fn sessions_dir(&self) -> PathBuf {
+        self.0.state_dir.join(FOLDER)
+    }
+
+    pub(super) fn standing(&self, id: Uuid) -> Standing {
+        let mut sessions = self.sessions();
+        sessions.let_go();
+        if sessions.reserved.contains_key(&id) {
+            return Standing::Open;
+        }
+        match sessions.all.get(&id) {
+            Some(session) if session.process.is_some() => Standing::Open,
+            Some(_) => Standing::Ended,
+            None => Standing::Unknown,
+        }
+    }
+
+    /// Keeps an ended session from being resumed. `None` if it is not ended, or somebody is resuming it.
+    pub(super) fn claim(&self, id: Uuid) -> Option<Claim> {
+        let alone = self.get(id).ok()?.alone.clone().try_lock_owned().ok()?;
+        // Only now, because it can have been resumed before that.
+        if self.standing(id) != Standing::Ended {
+            return None;
+        }
+        Some(Claim {
+            session: self.get(id).ok()?,
+            _alone: alone,
+        })
+    }
+
+    /// Nobody finds the session any more.
+    pub(super) fn forget(&self, claim: &Claim) {
+        self.sessions().all.remove(&claim.session.id);
+    }
+
     pub fn get(&self, id: Uuid) -> Result<Arc<Session>, Error> {
         let session = self.sessions().all.get(&id).cloned();
         session.ok_or_else(|| no_such_session(id))
+    }
+
+    /// The session as it is for the next message of a client that follows it.
+    ///
+    /// When it is resumed, the client reads that Jack runs again a moment before the new Jack has its place
+    /// here. A message in between waits for that moment. The resume holds `alone` until then, or until it
+    /// has failed, and it waits for no client. Whoever waits here holds nothing, so neither can block the
+    /// other for good.
+    pub(super) async fn current(&self, followed: &Arc<Session>) -> Arc<Session> {
+        let session = self.get(followed.id).unwrap_or(followed.clone());
+        if !session.has_next_jack() {
+            return session;
+        }
+        #[cfg(test)]
+        if let Some(gap) = self.0.gap.get() {
+            gap.reached.notify_one();
+        }
+        drop(session.alone.lock().await);
+        self.get(session.id).unwrap_or(session)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_gap(&self) -> Arc<Gap> {
+        self.0.gap.get_or_init(Arc::default).clone()
     }
 
     /// The oldest first.
@@ -681,9 +787,8 @@ pub struct Session {
     audit: Audit,
     /// `None` if the session is from before the daemon was started, or ended a while ago.
     process: Option<Process>,
-    /// For as long as somebody uses it. There is only one for each session, also when its Jack changes: a
-    /// second one would miss what the first one's writer adds.
-    history: Arc<Mutex<Weak<History>>>,
+    /// There is only one for each session, also when its Jack changes.
+    files: Arc<Mutex<Files>>,
     /// Held while Jack is started again.
     alone: Arc<tokio::sync::Mutex<()>>,
     /// Of a session without a process, once somebody has asked for it: the number of the last message.
@@ -691,6 +796,15 @@ pub struct Session {
     /// One prompt after the other, so that Jack gets them in the order of the log, and so that a second
     /// one with the same id finds out what became of the first.
     prompting: tokio::sync::Mutex<()>,
+}
+
+/// What is on disk of a session.
+#[derive(Default)]
+struct Files {
+    /// For as long as somebody uses it. A second one would miss what the first one's writer adds.
+    history: Weak<History>,
+    /// They are being deleted. Whoever still has the session gets nothing more of it.
+    removed: bool,
 }
 
 struct Name {
@@ -721,7 +835,10 @@ impl Session {
             dir,
             audit,
             process,
-            history: Arc::new(Mutex::new(history.unwrap_or_default())),
+            files: Arc::new(Mutex::new(Files {
+                history: history.unwrap_or_default(),
+                removed: false,
+            })),
             alone: Arc::default(),
             newest: OnceLock::new(),
             prompting: tokio::sync::Mutex::default(),
@@ -741,7 +858,7 @@ impl Session {
             dir: self.dir.clone(),
             audit: self.audit.clone(),
             process,
-            history: self.history.clone(),
+            files: self.files.clone(),
             alone: self.alone.clone(),
             newest: newest.unwrap_or_default(),
             prompting: tokio::sync::Mutex::default(),
@@ -760,6 +877,9 @@ impl Session {
     fn rename(&self, name: &str) -> Result<(), Error> {
         let saving = self.name.saving.lock();
         let _saving = saving.unwrap_or_else(PoisonError::into_inner);
+        if self.files().removed {
+            return Err(no_such_session(self.id));
+        }
         let about = About {
             name: name.into(),
             ..About::clone(&self.about)
@@ -813,6 +933,12 @@ impl Session {
         self.process.as_ref().map_or(State::Stopped, Process::state)
     }
 
+    /// Whether the log says that Jack runs, and this is still the session without that Jack.
+    fn has_next_jack(&self) -> bool {
+        let history = self.files().history.upgrade();
+        self.state() == State::Stopped && history.is_some_and(|history| !history.is_closed())
+    }
+
     /// Whether the last daemon ended in the middle of a turn, and nobody had asked for the end of the session.
     /// Only the first look at the log can tell, and that also writes down that the turn is lost.
     fn was_cut_off(&self) -> Result<bool, Error> {
@@ -823,19 +949,26 @@ impl Session {
         Ok(self.history()?.was_cut_off() && !recover::was_stopping(&self.dir))
     }
 
+    fn files(&self) -> MutexGuard<'_, Files> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Reads files if there is no process.
     fn history(&self) -> Result<Arc<History>, Error> {
         if let Some(process) = &self.process {
             return Ok(process.history().clone());
         }
-        let mut history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(history) = history.upgrade() {
+        let mut files = self.files();
+        if files.removed {
+            return Err(no_such_session(self.id));
+        }
+        if let Some(history) = files.history.upgrade() {
             return Ok(history);
         }
         let log = Writer::open(&self.dir, self.audit.clone());
         let log = log.map_err(|e| Error::new(ErrorKind::Unreadable, format!("{e:#}")))?;
         let read = log.history();
-        *history = Arc::downgrade(&read);
+        files.history = Arc::downgrade(&read);
         Ok(read)
     }
 
@@ -932,6 +1065,27 @@ impl Session {
     pub fn stderr(&self) -> String {
         let process = self.process.as_ref();
         process.map(Process::stderr).unwrap_or_default()
+    }
+}
+
+impl Claim {
+    /// From now on, whoever asks for the messages hears that there is no such session, and nobody writes a
+    /// new name. False if somebody follows the session, or uses its files right now: they were first.
+    pub fn close(&self) -> bool {
+        // Does not wait: reading a long log takes a while, and then somebody wants it.
+        let Ok(_saving) = self.session.name.saving.try_lock() else {
+            return false;
+        };
+        let Ok(mut files) = self.session.files.try_lock() else {
+            return false;
+        };
+        files.removed = files.history.strong_count() == 0;
+        files.removed
+    }
+
+    /// Nothing was deleted after all.
+    pub fn reopen(&self) {
+        self.session.files().removed = false;
     }
 }
 

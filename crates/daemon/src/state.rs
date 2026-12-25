@@ -28,6 +28,8 @@ use crate::devices::{self, Devices};
 pub const STATE_DIR: &str = ".jack-pilot";
 
 const CONFIG: &str = "config.json";
+/// When the logs of old sessions were last looked through.
+pub(crate) const CLEANING: &str = "cleaning.json";
 const IDENTITY: [&str; 2] = ["identity.key", "identity.crt"];
 const TMUTIL: &str = "/usr/bin/tmutil";
 
@@ -49,6 +51,12 @@ pub struct Config {
     pub pair_port: u16,
     /// Folders in which sessions may run. None by default.
     pub projects: Vec<PathBuf>,
+    /// The log of an ended session is deleted this many days after its last message. 0 is refused, because
+    /// it could mean "at once" as well as "never". For never, take a large number.
+    pub keep_logs_days: u32,
+    /// In millions of bytes, for the logs of all sessions together. Above it, those of ended sessions are
+    /// deleted earlier, the oldest first. 0 is refused here too.
+    pub keep_logs_mb: u64,
 }
 
 /// Where to listen. The two lists work together, and either may name what is not there yet.
@@ -105,6 +113,8 @@ impl Default for Config {
             port: 47600,
             pair_port: 47601,
             projects: Vec::new(),
+            keep_logs_days: 30,
+            keep_logs_mb: 1000,
         }
     }
 }
@@ -120,6 +130,10 @@ impl Config {
         ensure!(
             self.projects.iter().all(|p| p.is_absolute()),
             "a project folder is not an absolute path"
+        );
+        ensure!(
+            self.keep_logs_days != 0 && self.keep_logs_mb != 0,
+            "keep_logs_days or keep_logs_mb is 0; to keep all logs, set large numbers"
         );
         Ok(())
     }
@@ -428,7 +442,7 @@ fn is_leftover(name: &str) -> bool {
     let Some((stem, pid)) = name.split_once(".tmp") else {
         return false;
     };
-    [CONFIG, devices::FILE, IDENTITY[0]]
+    [CONFIG, CLEANING, devices::FILE, IDENTITY[0]]
         .iter()
         .any(|file| file.split_once('.').is_some_and(|(s, _)| s == stem))
         && !pid.is_empty()
@@ -717,6 +731,10 @@ pub(crate) mod tests {
             (r#"{"version": 1, "port": 0}"#, "port is 0"),
             (r#"{"version": 1, "pair_port": 0}"#, "port is 0"),
             (r#"{"version": 1, "port": 47601}"#, "the same"),
+            (r#"{"version": 1, "keep_logs_days": 0}"#, "large numbers"),
+            (r#"{"version": 1, "keep_logs_mb": 0}"#, "large numbers"),
+            (r#"{"version": 1, "keep_logs_days": -1}"#, "damaged"),
+            (r#"{"version": 1, "keep_logs_mb": "SECRET"}"#, "damaged"),
             (
                 r#"{"version": 1, "projects": ["SECRET/shop-api"]}"#,
                 "absolute",
@@ -948,7 +966,12 @@ pub(crate) mod tests {
     #[test]
     fn only_our_own_leftovers_are_removed() {
         let tmp = private_tempdir();
-        let ours = ["config.tmp1", "devices.tmp4242", "identity.tmp77"];
+        let ours = [
+            "config.tmp1",
+            "cleaning.tmp12",
+            "devices.tmp4242",
+            "identity.tmp77",
+        ];
         let others = [
             "notes.tmp1",
             "devices.tmp",

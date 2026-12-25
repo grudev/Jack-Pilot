@@ -751,3 +751,89 @@ async fn replay_answers_every_message_once() {
     client.send(&interrupt).await;
     assert_eq!(client.answer("i").await["code"], "not_running");
 }
+
+/// A resume that stops in the gap between its message to the clients and the place of the new Jack.
+struct InGap {
+    gap: Arc<super::manager::Gap>,
+    resumed: tokio::task::JoinHandle<Result<Arc<Session>, super::Error>>,
+}
+
+impl Drop for InGap {
+    /// Also if the test fails, or it would wait for the resume for ever.
+    fn drop(&mut self) {
+        self.gap.open.notify_one();
+    }
+}
+
+/// A session that has ended after one prompt, a client that follows it, and its resume.
+async fn resume_in_gap(daemon: &Daemon) -> (Client, InGap) {
+    let session = daemon.setup.start().await;
+    let (mut client, _) = daemon.phone.follow(&session, None).await;
+    assert_eq!(client.ask("p-1", "Fix the login").await, "accepted");
+    turn_is_over(&session).await;
+    daemon.setup.stop(&session).await.unwrap();
+    client.frames_until("pilot_session_stopped").await;
+    assert_eq!(client.ask("p-2", "Too late").await, "not_running");
+    let manager = daemon.setup.manager.clone();
+    let gap = manager.hold_gap();
+    let audit = daemon.setup.state.audit();
+    let record = move |session: &Session| {
+        let id = session.id().to_string();
+        let session = super::tests::named(&id);
+        let action = crate::audit::Action::Resumed { session };
+        Ok(audit
+            .record(crate::audit::Who::ThisMachine, action)
+            .unwrap())
+    };
+    let id = session.id();
+    let resumed = tokio::spawn(async move { manager.resume(id, record).await });
+    let resuming = InGap { gap, resumed };
+    client.frames_until("pilot_session_started").await;
+    (client, resuming)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_takes_a_prompt_as_soon_as_it_is_announced() {
+    let daemon = Daemon::new(json!([])).await;
+    let (mut client, mut resuming) = resume_in_gap(&daemon).await;
+    client.say("p-3", "Go on").await;
+    tokio::select! {
+        answer = client.answer("p-3") => panic!("answered too early: {answer}"),
+        () = resuming.gap.reached.notified() => {}
+    }
+    assert!(!resuming.resumed.is_finished());
+    resuming.gap.open.notify_one();
+    let answer = client.answer("p-3").await;
+    assert_eq!(answer, json!({ "type": "accepted", "ref": "p-3" }));
+    let session = within(&mut resuming.resumed).await.unwrap().unwrap();
+    // The same prompt again does not run again.
+    assert_eq!(client.ask("p-3", "Go on").await, "accepted");
+    turn_is_over(&session).await;
+    assert_eq!(daemon.received(), ["Fix the login", "Go on"]);
+    let prompts = on_disk(&session);
+    let prompts = prompts
+        .iter()
+        .filter(|f| f["msg"]["type"] == "pilot_prompt");
+    assert_eq!(prompts.count(), 2);
+    daemon.setup.stop(&session).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_refuses_a_prompt_if_the_announced_jack_is_gone() {
+    let daemon = Daemon::new(json!([])).await;
+    let (mut client, mut resuming) = resume_in_gap(&daemon).await;
+    client.frames_until("system").await;
+    let started = std::fs::read_to_string(daemon.setup.root.join("started")).unwrap();
+    let jack: Value = serde_json::from_str(started.lines().last().unwrap()).unwrap();
+    // SAFETY: only sends a signal, to a Jack that this test has started.
+    let killed = unsafe { libc::kill(jack["pid"].as_i64().unwrap() as i32, libc::SIGKILL) };
+    assert_eq!(killed, 0);
+    client.frames_until("pilot_session_stopped").await;
+    // The gap is still there, and the answer does not wait for its end.
+    assert_eq!(client.ask("p-3", "Go on").await, "not_running");
+    assert!(!resuming.resumed.is_finished());
+    resuming.gap.open.notify_one();
+    within(&mut resuming.resumed).await.unwrap().unwrap();
+    assert_eq!(client.ask("p-3", "Go on").await, "not_running");
+    assert_eq!(daemon.received(), ["Fix the login"]);
+}

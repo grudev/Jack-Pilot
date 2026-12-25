@@ -56,7 +56,7 @@ pub async fn serve(mut connection: Connection, manager: Manager) {
             return;
         };
         // Its Jack can be another one by now. What the client follows stays the same.
-        let session = manager.get(session.id()).unwrap_or(session.clone());
+        let session = manager.current(&session).await;
         if let Some(reply) = answer(&message, &session, &manager, device).await {
             if send(to_client, &reply).await.is_err() {
                 return;
