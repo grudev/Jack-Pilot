@@ -44,11 +44,14 @@ enum class ConnectionStatus(
     Offline(R.string.status_offline, JackIcons.Offline, JackColors.Refused),
 }
 
-/** [title] is usually a session name. The status moves below it when both don't fit on a line. */
+/**
+ * [title] is usually a session name. The status moves below it when both don't fit on a line. It is
+ * null where there is no connection yet that could have one.
+ */
 @Composable
 fun JackTopBar(
     title: String,
-    status: ConnectionStatus,
+    status: ConnectionStatus?,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
     windowInsets: WindowInsets = WindowInsets.statusBars,
@@ -87,7 +90,7 @@ fun JackTopBar(
                 color = JackColors.Text,
                 style = JackType.BodyStrong,
             )
-            StatusLabel(status)
+            if (status != null) StatusLabel(status)
         }
     }
 }

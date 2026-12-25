@@ -24,6 +24,10 @@ internal fun problemOf(error: Throwable, wasOpen: Boolean, proven: Fingerprint?)
     }
 }
 
+/** The key that a stranger has shown in place of the Mac's. Null if [error] is about something else. */
+internal fun strangerIn(error: Throwable): Fingerprint? =
+    error.withCauses().firstNotNullOfOrNull { (it as? WrongDaemonException)?.key }
+
 /**
  * The Mac sends `access_denied` to a key that it does not know. Java's own TLS server can only say
  * `certificate_unknown` for that. The other alerts about certificates are not here, because they

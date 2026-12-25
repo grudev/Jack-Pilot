@@ -16,7 +16,8 @@ internal class PinnedTrustManager(private val daemon: Fingerprint) : X509TrustMa
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         val certificate = chain?.firstOrNull()
             ?: throw CertificateException("the server sent no certificate")
-        if (certificate.keyFingerprint() != daemon) throw WrongDaemonException()
+        val key = certificate.keyFingerprint()
+        if (key != daemon) throw WrongDaemonException(key)
     }
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?): Unit =
@@ -25,5 +26,10 @@ internal class PinnedTrustManager(private val daemon: Fingerprint) : X509TrustMa
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
 
-/** The server has another key than the one in the pairing code. */
-internal class WrongDaemonException : CertificateException("the server's key is not the pinned one")
+/**
+ * The server has another key than the one in the pairing code.
+ *
+ * @property key what it has shown. It has not proved that it holds it.
+ */
+internal class WrongDaemonException(val key: Fingerprint) :
+    CertificateException("the server's key is not the pinned one")

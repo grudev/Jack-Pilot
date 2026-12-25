@@ -67,6 +67,7 @@ object JackType {
         lineHeight = 23.sp,
     )
     val Key = Code.copy(fontWeight = FontWeight.SemiBold, fontSize = 17.sp, lineHeight = 26.sp)
+    val LargeKey = Key.copy(fontSize = 28.sp, lineHeight = 38.sp)
 }
 
 /** Every slot is set: Material's own defaults go down to 11 sp and use another font. */

@@ -8,6 +8,7 @@ import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLProtocolException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import okhttp3.tls.HeldCertificate
 
 class ProblemsTest {
@@ -66,10 +67,13 @@ class ProblemsTest {
 
     @Test
     fun `a wrong key is reported as such wherever it is`() {
-        val error = SSLHandshakeException("x").apply { initCause(WrongDaemonException()) }
+        val stranger = HeldCertificate.Builder().build().certificate.keyFingerprint()
+        val error = SSLHandshakeException("x").apply { initCause(WrongDaemonException(stranger)) }
         assertEquals<TransportProblem>(
             TransportProblem.WrongKey,
             problemOf(error, wasOpen = false, proven = null),
         )
+        assertEquals(stranger, strangerIn(error))
+        assertNull(strangerIn(SSLHandshakeException("x")))
     }
 }

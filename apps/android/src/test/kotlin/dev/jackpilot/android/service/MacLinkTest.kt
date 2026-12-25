@@ -1,6 +1,7 @@
 package dev.jackpilot.android.service
 
 import dev.jackpilot.android.net.DaemonClient
+import dev.jackpilot.android.net.Door
 import dev.jackpilot.android.net.FakeDaemon
 import dev.jackpilot.android.net.keyFingerprint
 import dev.jackpilot.android.net.loopback
@@ -15,14 +16,12 @@ import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlHello
 import dev.jackpilot.core.wire.ControlLink
 import java.net.InetAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -200,50 +199,6 @@ class MacLinkTest {
                 MockResponse.Builder().code(404).build()
             }
         }.also { daemons += it }
-
-    /**
-     * One address for a whole test, while what is behind it changes. A port that is freed and used
-     * again could belong to another program in between.
-     */
-    private class Door(daemon: FakeDaemon) : AutoCloseable {
-        private val server = ServerSocket(0, 50, loopback)
-        val port get() = server.localPort
-
-        /** What a new connection meets. It is closed after that. */
-        @Volatile
-        var behind: (Socket) -> Unit = {}
-
-        init {
-            leadTo(daemon)
-            thread(isDaemon = true) {
-                // Ends when the door is closed.
-                runCatching { while (true) enter(server.accept()) }
-            }
-        }
-
-        fun leadTo(daemon: FakeDaemon) {
-            behind = { phone -> Socket(loopback, daemon.port).use { pass(phone, it) } }
-        }
-
-        private fun enter(phone: Socket) {
-            // Read here, so that a change counts for every connection after it.
-            val now = behind
-            thread(isDaemon = true) { phone.use { runCatching { now(it) } } }
-        }
-
-        /** Until one side ends. Then both do. */
-        private fun pass(phone: Socket, daemon: Socket) {
-            val back = thread(isDaemon = true) {
-                runCatching { daemon.getInputStream().copyTo(phone.getOutputStream()) }
-                phone.close()
-            }
-            runCatching { phone.getInputStream().copyTo(daemon.getOutputStream()) }
-            daemon.close()
-            back.join()
-        }
-
-        override fun close() = server.close()
-    }
 
     /** Nobody is there who could answer. */
     private fun hangUp(phone: Socket) = phone.close()
