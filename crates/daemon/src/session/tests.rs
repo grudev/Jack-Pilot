@@ -109,7 +109,10 @@ impl Setup {
         let (root, shop) = (root.to_path_buf(), root.join("shop-api"));
         // A process of its own has its own list.
         trust(&shop);
-        let state = state::tests::open(&root.join("state")).unwrap();
+        let mut state = state::tests::open(&root.join("state")).unwrap();
+        let mut config = state.config().clone();
+        config.projects = vec![shop.clone()];
+        state.set_config(config).unwrap();
         let settings = Settings {
             jack: root.join("jack"),
             guard: root.join("guard"),
@@ -130,12 +133,11 @@ impl Setup {
     }
 
     async fn start_in(&self, folder: &Path) -> Result<Arc<Session>, Error> {
-        let new = NewSession::new("login-fix", folder);
+        let new = self.manager.new_session(None, folder)?;
         let id = new.id().to_string();
         let session = named(&id);
         let recorded = self.record(Action::Started { session });
-        let projects = [self.shop.clone()];
-        within(self.manager.start(recorded, new, &projects)).await
+        within(self.manager.start(recorded, new)).await
     }
 
     pub async fn start(&self) -> Arc<Session> {
@@ -297,7 +299,7 @@ async fn session_starts_answers_and_stops() {
     assert_eq!(refused.kind, ErrorKind::NotRunning);
     let refused = setup.stop(&session).await.unwrap_err();
     assert_eq!(refused.kind, ErrorKind::NotRunning);
-    let unknown = NewSession::new("other", &setup.shop).id();
+    let unknown = uuid::Uuid::new_v4();
     let refused = setup.manager.get(unknown).map(|_| ()).unwrap_err();
     assert_eq!(refused.kind, ErrorKind::NoSuchSession);
 }
@@ -615,13 +617,13 @@ async fn session_gets_no_open_files_of_the_daemon() {
 #[tokio::test]
 async fn session_starts_even_if_the_caller_goes_away() {
     let setup = Setup::new(json!([]), TIMES);
-    let new = NewSession::new("login-fix", &setup.shop);
+    let new = setup.manager.new_session(Some("login-fix"), &setup.shop);
+    let new = new.unwrap();
     let id = new.id();
     let text = id.to_string();
     let session = named(&text);
     let recorded = setup.record(Action::Started { session });
-    let projects = [setup.shop.clone()];
-    let start = setup.manager.start(recorded, new, &projects);
+    let start = setup.manager.start(recorded, new);
     let gone = tokio::time::timeout(Duration::from_millis(1), start).await;
     assert!(gone.is_err());
     let session = within(async {
@@ -634,6 +636,131 @@ async fn session_starts_even_if_the_caller_goes_away() {
     })
     .await;
     setup.stop(&session).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_a_name_belongs_to_one_open_session() {
+    let setup = Setup::new(json!([]), TIMES);
+    let manager = &setup.manager;
+    let choose = |name| manager.new_session(Some(name), &setup.shop);
+    let kind = |result: Result<NewSession, Error>| result.map(|_| ()).unwrap_err().kind;
+    // All at the same moment. Those that got the name keep it until the end.
+    let all = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| choose("login-fix")))
+            .collect();
+        all.into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let (mut good, bad): (Vec<_>, Vec<_>) = all.into_iter().partition(Result::is_ok);
+    assert_eq!(good.len(), 1);
+    assert!(bad.into_iter().all(|r| kind(r) == ErrorKind::NameTaken));
+
+    let new = good.remove(0).unwrap();
+    let id = new.id();
+    let text = id.to_string();
+    let recorded = setup.record(Action::Started {
+        session: named(&text),
+    });
+    let session = within(manager.start(recorded, new)).await.unwrap();
+    assert_eq!(kind(choose("login-fix")), ErrorKind::NameTaken);
+    let other = setup.start().await;
+    let taken = manager.new_name(other.id(), "login-fix").map(|_| ());
+    assert_eq!(taken.unwrap_err().kind, ErrorKind::NameTaken);
+    // Its own name is no other session's. A name that is being given is taken, and free again if it is not.
+    manager.new_name(id, "login-fix").unwrap();
+    let next = manager.new_name(id, "tests").unwrap();
+    assert_eq!(kind(choose("tests")), ErrorKind::NameTaken);
+    drop(next);
+    choose("tests").unwrap();
+
+    setup.stop(&session).await.unwrap();
+    choose("login-fix").unwrap();
+    setup.stop(&other).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_only_so_many_sessions_are_open() {
+    let setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    let new = || setup.manager.new_session(None, &setup.shop);
+    // One runs already, and those that are about to start count too.
+    let mut starting: Vec<_> = (1..manager::MAX_OPEN).map(|_| new().unwrap()).collect();
+    let refused = new().map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::TooMany);
+    starting.pop();
+    let last = new().unwrap();
+    assert!(new().is_err());
+    setup.stop(&session).await.unwrap();
+    new().unwrap();
+    drop((starting, last));
+}
+
+#[tokio::test]
+async fn control_a_new_name_survives_a_restart() {
+    let mut setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    let id = session.id();
+    let rename = |setup: &Setup, name: &str| {
+        let new = setup.manager.new_name(id, name)?;
+        let recorded = setup.record(Action::Renamed {
+            session: named("s"),
+            new_name: name,
+        });
+        new.save(recorded).map(drop)
+    };
+    rename(&setup, "tests").unwrap();
+    assert_eq!(session.name(), "tests");
+
+    // If the new one cannot be saved, the old one stays, and the new one is free.
+    let dir = setup.root.join("state/sessions").join(id.to_string());
+    let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    let refused = rename(&setup, "docs").unwrap_err();
+    mode(0o700).unwrap();
+    assert_eq!(refused.kind, ErrorKind::NotRecorded);
+    assert_eq!(session.name(), "tests");
+    setup
+        .manager
+        .new_session(Some("docs"), &setup.shop)
+        .unwrap();
+
+    setup.stop(&session).await.unwrap();
+    let (dir, root) = (setup._dir.take(), setup.root.clone());
+    drop((session, setup));
+    let mut setup = Setup::again(&root, TIMES);
+    setup._dir = dir;
+    let session = setup.manager.get(id).unwrap();
+    assert_eq!(session.name(), "tests");
+    // An ended one can get a new name too.
+    rename(&setup, "old tests").unwrap();
+    assert_eq!(session.name(), "old tests");
+    assert_eq!(setup.manager.project_of(&session), "shop-api");
+}
+
+#[tokio::test]
+async fn control_an_ended_session_is_only_on_disk() {
+    let setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    setup.prompt(&session, "go").await.unwrap();
+    turn_is_over(&session).await;
+    setup.stop(&session).await.unwrap();
+    let (all, newest) = (frames(&session), session.newest().unwrap());
+    assert_eq!(all.1.len() as u64, newest);
+
+    let other = setup.start().await;
+    let ended = setup.manager.get(session.id()).unwrap();
+    assert!(ended.pid().is_none(), "it still has its process");
+    assert_eq!(ended.state(), State::Stopped);
+    assert_eq!(ended.newest().unwrap(), newest);
+    assert_eq!(frames(&ended), all);
+    let refused = setup.prompt(&ended, "more").await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::NotRunning);
+    // One that runs keeps it.
+    setup.manager.new_session(None, &setup.shop).unwrap();
+    assert!(setup.manager.get(other.id()).unwrap().pid().is_some());
+    setup.stop(&other).await.unwrap();
 }
 
 /// This test program again, for only the test `name`.

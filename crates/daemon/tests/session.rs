@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jack_pilot::audit::{self, Action, Who};
-use jack_pilot::session::{Manager, NewSession, Prompt, Session, Settings, Times};
+use jack_pilot::session::{Manager, Prompt, Session, Settings, Times};
 use jack_pilot::state::{State, NO_BACKUP_MARK};
 use serde_json::{json, Value};
 
@@ -157,15 +157,19 @@ async fn real_jack_session() {
         assert!(run.status().unwrap().success());
         return;
     };
-    let state = State::open(dir.as_ref()).unwrap();
+    let mut state = State::open(dir.as_ref()).unwrap();
     let folder = probe_folder();
+    let mut config = state.config().clone();
+    config.projects = vec![folder.clone()];
+    state.set_config(config).unwrap();
     let settings = Settings {
         jack: real_jack(),
         guard: env!("CARGO_BIN_EXE_jack-pilot").into(),
         times: Times::default(),
     };
     let manager = Manager::open(settings, &state).unwrap();
-    let new = NewSession::new("login-fix", &folder);
+    let new = manager.new_session(Some("login-fix"), &folder);
+    let new = new.unwrap_or_else(|e| panic!("{e}"));
     let id = new.id().to_string();
     let record = |action| state.audit().record(Who::ThisMachine, action).unwrap();
     let named = audit::Session {
@@ -189,8 +193,7 @@ async fn real_jack_session() {
     };
 
     let recorded = record(Action::Started { session: named });
-    let projects = [folder.clone()];
-    let session = within(manager.start(recorded, new, &projects)).await;
+    let session = within(manager.start(recorded, new)).await;
     let session = session.unwrap_or_else(|e| panic!("{}", e.detail()));
     prompt(&session, "Say one word.").await;
     wait_for(&session, "system", 1).await;

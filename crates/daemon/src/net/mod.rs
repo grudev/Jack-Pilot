@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 pub use conn::{Connection, Handler, Incoming, Outgoing, Path, SendError};
-pub use greeting::greet;
+pub(crate) use greeting::{check_hello, Refusal, NO_HELLO};
 pub use listen::{this_machine, Present, Source};
 pub use live::Live;
 

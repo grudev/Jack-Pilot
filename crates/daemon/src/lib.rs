@@ -4,6 +4,7 @@ mod admin;
 pub mod audit;
 mod awake;
 pub mod cli;
+mod control;
 pub mod devices;
 pub mod jack;
 pub mod net;

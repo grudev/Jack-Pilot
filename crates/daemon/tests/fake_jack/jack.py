@@ -134,6 +134,7 @@ def session(args, files):
             "session_id": args.session_id or args.resume,
             # Not in Jack's own message.
             "open_files": files,
+            "name": args.name,
         })
 
     init()

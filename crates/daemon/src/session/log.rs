@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::identity::{check_private, write_private};
-use jack_pilot_proto::wire::PilotMessage;
+use jack_pilot_proto::wire::{dropped_type, PilotMessage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -34,7 +34,7 @@ use crate::devices::now;
 const VERSION: u32 = 1;
 const SUFFIX: &str = ".log";
 /// The daemon's own message in place of a line from Jack that cannot be passed on.
-pub(super) const DROPPED: &str = "pilot_line_dropped";
+const DROPPED: &str = "pilot_line_dropped";
 /// How many prompt ids a session remembers, whatever happened to the prompts. A phone repeats an id only
 /// until it gets an answer, and this many newer prompts do not come in between.
 const IDS: usize = 10_000;
@@ -123,13 +123,13 @@ pub(super) enum Effect {
 
 impl Effect {
     /// Of a message that was read back.
-    fn of(msg: &Value) -> Self {
+    pub fn of(msg: &Value) -> Self {
         let text = |name: &str| msg.get(name).and_then(Value::as_str).unwrap_or_default();
         match text("type") {
             "system" if text("subtype") == "init" => Self::Init,
             "result" => Self::Result,
-            DROPPED if text("was") == "init" => Self::Init,
-            DROPPED if text("was") == "result" => Self::Result,
+            DROPPED if text("was") == dropped_type::INIT => Self::Init,
+            DROPPED if text("was") == dropped_type::RESULT => Self::Result,
             "pilot_session_started" => Self::Started,
             "pilot_session_stopped" => Self::Stopped,
             "pilot_prompt" => Self::Prompt {
@@ -316,6 +316,16 @@ impl History {
             Some(text) => Some(Known::Unsent(*text)),
             None => held.ids.known.contains(id).then_some(Known::Sent),
         }
+    }
+
+    /// The number of the last message, or 0.
+    pub fn newest(&self) -> u64 {
+        *self.newest.borrow()
+    }
+
+    /// Whether the end of the session is on disk, so that nothing is written here any more.
+    pub fn is_closed(&self) -> bool {
+        self.held().turns.stopped
     }
 
     /// Runs `send`, which gives Jack the prompt with this id. From then on a turn runs.
@@ -761,7 +771,7 @@ fn checked(options: &mut OpenOptions, path: &Path, flags: i32) -> Result<File> {
 }
 
 /// For the log on this Mac. Not `eprintln`, which panics when nobody reads it any more.
-pub(super) fn note(line: &str) {
+pub(crate) fn note(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
 }
 

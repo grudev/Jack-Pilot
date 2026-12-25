@@ -11,21 +11,24 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use anyhow::Context;
 use jack_pilot_proto::identity::{create_private_dir, write_private};
 use jack_pilot_proto::wire::PilotMessage;
+use jack_pilot_proto::Fingerprint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::log::{self, note, Entry, History, Known, Writer};
 use super::process::{Process, REPLACED};
-use super::{folder, End, Error, ErrorKind, Follower, Position, State, Times};
+use super::project::{self, Project};
+use super::{folder, name, End, Error, ErrorKind, Follower, Position, State, Times};
+use crate::admin::printable;
 use crate::audit::{Audit, Recorded};
 use crate::awake::Awake;
-use crate::devices::{now, Devices};
+use crate::devices::{now, Device, Devices};
 use crate::jack::launch;
 use crate::state;
 
@@ -34,6 +37,10 @@ const FOLDER: &str = "sessions";
 const ABOUT: &str = "session.json";
 /// Of a prompt's id, in bytes. A client chooses it, and the daemon keeps many of them.
 const MAX_PROMPT_ID: usize = 128;
+/// Each is a Jack with its own MCP servers, which together easily take some hundred MB, and this is as much
+/// as a Mac can bear. It is also half of the connections that one device may have. So a phone can follow
+/// all of them and still connect again before the daemon has noticed that the old connections are lost.
+pub(super) const MAX_OPEN: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -44,29 +51,59 @@ pub struct Settings {
     pub times: Times,
 }
 
-/// A session that does not run yet. It has its id already, because the audit log needs that first.
-#[derive(Clone, Debug)]
+/// A session that does not run yet. It has its id already, because the audit log needs that first. Until it
+/// is started or dropped, nobody else gets its name or its place among the open sessions.
 pub struct NewSession {
     id: Uuid,
     name: String,
     folder: PathBuf,
+    reservation: Reservation,
 }
 
 impl NewSession {
-    pub fn new(name: impl Into<String>, folder: impl Into<PathBuf>) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            name: name.into(),
-            folder: folder.into(),
-        }
-    }
-
     pub fn id(&self) -> Uuid {
         self.id
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+}
+
+/// A new name for a session. Until it is saved or dropped, nobody else gets it.
+pub struct NewName {
+    session: Arc<Session>,
+    name: String,
+    _reservation: Reservation,
+}
+
+impl NewName {
+    /// Still with the old name.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Changes the daemon's own copy, and not what a running Jack calls itself. After an error the session
+    /// has its old name. Waits for the disk.
+    pub fn save(self, _: Recorded) -> Result<Arc<Session>, Error> {
+        self.session.rename(&self.name)?;
+        Ok(self.session.clone())
+    }
+}
+
+/// Ends when it is dropped.
+struct Reservation {
+    key: Uuid,
+    manager: Manager,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.manager.sessions().reserved.remove(&self.key);
     }
 }
 
@@ -97,15 +134,58 @@ pub struct Manager(Arc<Shared>);
 
 struct Shared {
     settings: Settings,
+    projects: Vec<Project>,
     state_dir: PathBuf,
     audit: Audit,
     devices: Devices,
-    sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
+    sessions: Mutex<Sessions>,
     awake: Awake,
+}
+
+#[derive(Default)]
+struct Sessions {
+    all: HashMap<Uuid, Arc<Session>>,
+    reserved: HashMap<Uuid, Reserved>,
+}
+
+/// A name that no session has yet.
+struct Reserved {
+    name: String,
+    /// For a session that is starting, and not for one that gets another name.
+    starts: bool,
+}
+
+impl Sessions {
+    fn open(&self) -> impl Iterator<Item = &Arc<Session>> {
+        let all = self.all.values();
+        all.filter(|session| session.state() != State::Stopped)
+    }
+
+    /// Whether a session other than `except` has this name or is getting it.
+    fn is_taken(&self, name: &str, except: Option<Uuid>) -> bool {
+        let mut others = self.open().filter(|session| Some(session.id) != except);
+        self.reserved.values().any(|r| r.name == name) || others.any(|s| s.name() == name)
+    }
+
+    fn count(&self) -> usize {
+        let starting = self.reserved.values().filter(|r| r.starts);
+        self.open().count() + starting.count()
+    }
+
+    /// Forgets what only a running session needs: the ids of its prompts alone can be some MB. Whoever
+    /// follows an ended session still has it.
+    fn let_go(&mut self) {
+        for session in self.all.values_mut() {
+            if let Some(ended) = session.without_process() {
+                *session = Arc::new(ended);
+            }
+        }
+    }
 }
 
 impl Manager {
     /// Finds the sessions in the state folder. Their messages are read only when somebody asks for them.
+    /// The projects are those in the config now, and stay the same: see `project.rs`.
     pub fn open(settings: Settings, state: &state::State) -> anyhow::Result<Self> {
         let folder = state.dir().join(FOLDER);
         // Never through a symlink, also not to set the mode.
@@ -113,7 +193,7 @@ impl Manager {
             create_private_dir(&folder)?;
         }
         log::open_folder(&folder)?;
-        let mut sessions = HashMap::new();
+        let mut all = HashMap::new();
         let failed = || format!("cannot list {}", folder.display());
         for entry in std::fs::read_dir(&folder).with_context(failed)? {
             let dir = entry.with_context(failed)?.path();
@@ -125,13 +205,19 @@ impl Manager {
             match About::load(&dir) {
                 Ok(about) => {
                     let session = Session::new(id, about, Vec::new(), dir, state.audit(), None);
-                    sessions.insert(id, Arc::new(session));
+                    all.insert(id, Arc::new(session));
                 }
                 Err(e) => note(&format!("a session is left out: {e:#}")),
             }
         }
+        let home = std::env::home_dir();
+        let sessions = Sessions {
+            all,
+            ..Sessions::default()
+        };
         Ok(Self(Arc::new(Shared {
             settings,
+            projects: project::resolve(&state.config().projects, home.as_deref()),
             state_dir: state.dir().into(),
             audit: state.audit(),
             devices: state.devices(),
@@ -140,34 +226,122 @@ impl Manager {
         })))
     }
 
-    pub(super) fn audit(&self) -> &Audit {
+    pub(crate) fn audit(&self) -> &Audit {
         &self.0.audit
     }
 
-    pub(super) fn devices(&self) -> &Devices {
-        &self.0.devices
+    /// The device with this key, with the name it has now. `None` if it is not trusted any more.
+    pub(crate) fn device(&self, key: &Fingerprint) -> Option<Device> {
+        let mut devices = self.0.devices.list().into_iter();
+        devices.find(|device| device.fingerprint == *key)
     }
 
-    /// `projects` are the folders from the config. Once begun, the start goes on even if the caller
-    /// stops waiting for it.
-    pub async fn start(
+    /// The names of the projects in which a session can start now. Reads files.
+    pub fn projects(&self) -> Vec<String> {
+        let projects = self.0.projects.iter();
+        let usable = projects.filter(|project| self.check(&project.path).is_ok());
+        usable.map(|project| project.name.clone()).collect()
+    }
+
+    /// The folder of the project with this name, if a session can start there now. The name is only ever
+    /// compared and never part of a path. Reads files.
+    pub fn project(&self, name: &str) -> Result<PathBuf, Error> {
+        let project = self.0.projects.iter().find(|p| p.name == name);
+        let unknown = || Error::new(ErrorKind::NoSuchProject, "not the name of a project");
+        let path = &project.ok_or_else(unknown)?.path;
+        self.check(path)?;
+        Ok(path.clone())
+    }
+
+    /// What to call the project of a session, also if it is none any more.
+    pub fn project_of(&self, session: &Session) -> String {
+        let folder = session.folder();
+        match self.0.projects.iter().find(|p| p.path == folder) {
+            Some(project) => project.name.clone(),
+            None => printable(&folder.file_name().unwrap_or_default().to_string_lossy()),
+        }
+    }
+
+    fn check(&self, folder: &Path) -> Result<folder::Folder, Error> {
+        let no_home = || Error::new(ErrorKind::CannotStart, "there is no home folder");
+        let home = std::env::home_dir().ok_or_else(no_home)?;
+        let projects: Vec<_> = self.0.projects.iter().map(|p| p.path.clone()).collect();
+        folder::check(folder, &projects, &home, &folder::jack_config(&home))
+    }
+
+    /// Without a name, the session gets one that says nothing about the work. Jack's own title for it would:
+    /// that is the first prompt.
+    pub fn new_session(
         &self,
-        _: Recorded,
-        new: NewSession,
-        projects: &[PathBuf],
-    ) -> Result<Arc<Session>, Error> {
-        let (this, projects) = (self.clone(), projects.to_vec());
-        let started = tokio::task::spawn_blocking(move || this.start_now(new, &projects)).await;
+        name: Option<&str>,
+        folder: impl Into<PathBuf>,
+    ) -> Result<NewSession, Error> {
+        let name = name.map(name::check).transpose()?;
+        let mut sessions = self.sessions();
+        sessions.let_go();
+        if sessions.count() >= MAX_OPEN {
+            return Err(Error::new(ErrorKind::TooMany, "the limit is reached"));
+        }
+        let name = match name {
+            Some(name) if sessions.is_taken(name, None) => {
+                return Err(Error::new(ErrorKind::NameTaken, "the name is taken"));
+            }
+            Some(name) => name.into(),
+            None => loop {
+                let name = name::random();
+                if !sessions.is_taken(&name, None) {
+                    break name;
+                }
+            },
+        };
+        let id = Uuid::new_v4();
+        Ok(NewSession {
+            id,
+            folder: folder.into(),
+            reservation: self.reserve(&mut sessions, id, &name, true),
+            name,
+        })
+    }
+
+    /// Checks a new name for a session, which may have ended.
+    pub fn new_name(&self, id: Uuid, name: &str) -> Result<NewName, Error> {
+        let session = self.get(id)?;
+        let name = name::check(name)?;
+        let mut sessions = self.sessions();
+        if sessions.is_taken(name, Some(id)) {
+            return Err(Error::new(ErrorKind::NameTaken, "the name is taken"));
+        }
+        Ok(NewName {
+            session,
+            name: name.into(),
+            _reservation: self.reserve(&mut sessions, Uuid::new_v4(), name, false),
+        })
+    }
+
+    fn reserve(&self, in_: &mut Sessions, key: Uuid, name: &str, starts: bool) -> Reservation {
+        let name = name.into();
+        in_.reserved.insert(key, Reserved { name, starts });
+        let manager = self.clone();
+        Reservation { key, manager }
+    }
+
+    /// Once begun, the start goes on even if the caller stops waiting for it.
+    pub async fn start(&self, _: Recorded, new: NewSession) -> Result<Arc<Session>, Error> {
+        let this = self.clone();
+        let started = tokio::task::spawn_blocking(move || this.start_now(new)).await;
         started.unwrap_or_else(|e| Err(Error::new(ErrorKind::CannotStart, e.to_string())))
     }
 
     /// Reads files, and waits for git and Jack.
-    fn start_now(&self, new: NewSession, projects: &[PathBuf]) -> Result<Arc<Session>, Error> {
-        let NewSession { id, name, folder } = new;
+    fn start_now(&self, new: NewSession) -> Result<Arc<Session>, Error> {
+        let NewSession {
+            id,
+            name,
+            folder,
+            reservation,
+        } = new;
         let failed = |detail: String| Error::new(ErrorKind::CannotStart, detail);
-        let home = std::env::home_dir().ok_or_else(|| failed("there is no home folder".into()))?;
-        let config = folder::jack_config(&home);
-        let folder = folder::check(&folder, projects, &home, &config)?;
+        let folder = self.check(&folder)?;
 
         let settings = &self.0.settings;
         let request = launch::Request {
@@ -187,7 +361,7 @@ impl Manager {
             started_at: now(),
             jack_version: launch.version.clone(),
         };
-        // This fails if the folder exists, so a cloned `NewSession` cannot start the same session twice.
+        // This fails if the folder exists, so it never writes over another session.
         let dir = self.0.state_dir.join(FOLDER).join(id.to_string());
         let mut log =
             Writer::create(&dir, self.0.audit.clone()).map_err(|e| failed(format!("{e:#}")))?;
@@ -221,23 +395,29 @@ impl Manager {
             Some(process),
         );
         let session = Arc::new(session);
-        self.sessions().insert(id, session.clone());
+        {
+            // In one step, so that the session never counts twice.
+            let mut sessions = self.sessions();
+            sessions.reserved.remove(&id);
+            sessions.all.insert(id, session.clone());
+        }
+        drop(reservation);
         Ok(session)
     }
 
     pub fn get(&self, id: Uuid) -> Result<Arc<Session>, Error> {
-        let session = self.sessions().get(&id).cloned();
+        let session = self.sessions().all.get(&id).cloned();
         session.ok_or_else(|| Error::new(ErrorKind::NoSuchSession, id.to_string()))
     }
 
     /// The oldest first.
     pub fn list(&self) -> Vec<Arc<Session>> {
-        let mut all: Vec<_> = self.sessions().values().cloned().collect();
+        let mut all: Vec<_> = self.sessions().all.values().cloned().collect();
         all.sort_by_key(|session| (session.about.started_at, session.id));
         all
     }
 
-    fn sessions(&self) -> MutexGuard<'_, HashMap<Uuid, Arc<Session>>> {
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
         let lock = self.0.sessions.lock();
         lock.unwrap_or_else(PoisonError::into_inner)
     }
@@ -261,7 +441,7 @@ impl About {
 }
 
 /// Only the one way in which this daemon writes an id.
-pub(super) fn session_id(text: &str) -> Option<Uuid> {
+pub(crate) fn session_id(text: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(text).ok()?;
     (id.to_string() == text).then_some(id)
 }
@@ -269,17 +449,27 @@ pub(super) fn session_id(text: &str) -> Option<Uuid> {
 /// A session and its Jack. Dropping it stops nothing.
 pub struct Session {
     id: Uuid,
-    about: About,
+    /// As it was at the start. The name can be another one by now.
+    about: Arc<About>,
+    name: Arc<Name>,
     warnings: Vec<String>,
     dir: PathBuf,
     audit: Audit,
-    /// `None` if the session is from before the daemon was started.
+    /// `None` if the session is from before the daemon was started, or ended a while ago.
     process: Option<Process>,
-    /// Of a session without a process, once somebody has asked for it.
-    history: Mutex<Option<Arc<History>>>,
+    /// Of a session without a process, for as long as somebody reads it.
+    history: Mutex<Weak<History>>,
+    /// Of a session without a process, once somebody has asked for it: the number of the last message.
+    newest: OnceLock<u64>,
     /// One prompt after the other, so that Jack gets them in the order of the log, and so that a second
     /// one with the same id finds out what became of the first.
     prompting: tokio::sync::Mutex<()>,
+}
+
+struct Name {
+    now: Mutex<String>,
+    /// Held while a new one is written, so that the file gets the last one too.
+    saving: Mutex<()>,
 }
 
 impl Session {
@@ -291,24 +481,66 @@ impl Session {
         audit: Audit,
         process: Option<Process>,
     ) -> Self {
+        let name = Name {
+            now: Mutex::new(about.name.clone()),
+            saving: Mutex::default(),
+        };
         Self {
             id,
-            about,
+            about: about.into(),
+            name: name.into(),
             warnings,
             dir,
             audit,
             process,
             history: Mutex::default(),
+            newest: OnceLock::new(),
             prompting: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// The same session with only what is on disk. `None` if it still needs its process: before the end is
+    /// written, a second writer would get in the way of the first.
+    fn without_process(&self) -> Option<Self> {
+        let process = self.process.as_ref()?;
+        if self.state() != State::Stopped || !process.history().is_closed() {
+            return None;
+        }
+        Some(Self {
+            id: self.id,
+            about: self.about.clone(),
+            name: self.name.clone(),
+            warnings: Vec::new(),
+            dir: self.dir.clone(),
+            audit: self.audit.clone(),
+            process: None,
+            history: Mutex::default(),
+            newest: process.history().newest().into(),
+            prompting: tokio::sync::Mutex::default(),
+        })
     }
 
     pub fn id(&self) -> Uuid {
         self.id
     }
 
-    pub fn name(&self) -> &str {
-        &self.about.name
+    pub fn name(&self) -> String {
+        let name = self.name.now.lock();
+        name.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn rename(&self, name: &str) -> Result<(), Error> {
+        let saving = self.name.saving.lock();
+        let _saving = saving.unwrap_or_else(PoisonError::into_inner);
+        let about = About {
+            name: name.into(),
+            ..About::clone(&self.about)
+        };
+        let saved = about.save(&self.dir);
+        saved.map_err(|e| Error::new(ErrorKind::NotRecorded, format!("{e:#}")))?;
+        let now = self.name.now.lock();
+        *now.unwrap_or_else(PoisonError::into_inner) = name.into();
+        Ok(())
     }
 
     /// The real path.
@@ -330,6 +562,18 @@ impl Session {
         &self.warnings
     }
 
+    /// The number of the last message. Reads files if there is no process, but only once.
+    pub fn newest(&self) -> Result<u64, Error> {
+        if let Some(newest) = self.newest.get() {
+            return Ok(*newest);
+        }
+        let newest = self.history()?.newest();
+        if self.process.is_none() {
+            let _ = self.newest.set(newest);
+        }
+        Ok(newest)
+    }
+
     /// The number of the last Jack that this daemon started here. After the end it can belong to any
     /// other process.
     pub fn pid(&self) -> Option<u32> {
@@ -340,18 +584,20 @@ impl Session {
         self.process.as_ref().map_or(State::Stopped, Process::state)
     }
 
-    /// Reads files if the session is from before the daemon was started.
+    /// Reads files if there is no process.
     fn history(&self) -> Result<Arc<History>, Error> {
         if let Some(process) = &self.process {
             return Ok(process.history().clone());
         }
         let mut history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(history) = &*history {
-            return Ok(history.clone());
+        if let Some(history) = history.upgrade() {
+            return Ok(history);
         }
         let log = Writer::open(&self.dir, self.audit.clone());
         let log = log.map_err(|e| Error::new(ErrorKind::Unreadable, format!("{e:#}")))?;
-        Ok(history.insert(log.history()).clone())
+        let read = log.history();
+        *history = Arc::downgrade(&read);
+        Ok(read)
     }
 
     /// The messages after the number `from`, or all with 0: what is there and what comes. Both this and
@@ -451,7 +697,7 @@ impl Session {
 }
 
 /// For what waits for the disk.
-pub(super) async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     what: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     let done = tokio::task::spawn_blocking(what).await;

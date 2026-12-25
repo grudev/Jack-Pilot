@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jack_pilot::audit::{self, Action, Who};
-use jack_pilot::session::{Manager, NewSession, Prompt, Session, Settings, Times};
+use jack_pilot::session::{Manager, Prompt, Session, Settings, Times};
 use jack_pilot::state::State;
 use serde_json::{json, Value};
 
@@ -70,14 +70,17 @@ impl Daemon {
     }
 
     fn open(root: &Path) -> Self {
-        let state = State::open(&root.join("state")).unwrap();
+        let mut state = State::open(&root.join("state")).unwrap();
+        let shop = root.join("shop-api");
+        let mut config = state.config().clone();
+        config.projects = vec![shop.clone()];
+        state.set_config(config).unwrap();
         let settings = Settings {
             jack: root.join("jack"),
             guard: env!("CARGO_BIN_EXE_jack-pilot").into(),
             times: Times::default(),
         };
         let manager = Manager::open(settings, &state).unwrap();
-        let shop = root.join("shop-api");
         Self {
             state,
             manager,
@@ -86,14 +89,14 @@ impl Daemon {
     }
 
     async fn start(&self) -> Arc<Session> {
-        let new = NewSession::new("login-fix", &self.shop);
+        let new = self.manager.new_session(None, &self.shop);
+        let new = new.unwrap_or_else(|e| panic!("{e}"));
         let id = new.id().to_string();
         let action = Action::Started {
             session: named(&id),
         };
         let recorded = self.state.audit().record(Who::ThisMachine, action).unwrap();
-        let projects = [self.shop.clone()];
-        let started = self.manager.start(recorded, new, &projects);
+        let started = self.manager.start(recorded, new);
         let started = tokio::time::timeout(LIMIT, started).await.unwrap();
         started.unwrap_or_else(|e| panic!("{e}: {}", e.detail()))
     }

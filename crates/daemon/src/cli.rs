@@ -2,6 +2,7 @@
 
 use std::ffi::{c_char, CStr};
 use std::io::{self, IsTerminal, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -12,8 +13,10 @@ use clap::{Args, Parser, Subcommand};
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::admin::{self, printable, Admin, Listed, Reply, Request, Socket};
+use crate::control;
 use crate::jack::guard;
-use crate::net::{greet, Entrance, Options};
+use crate::net::{Entrance, Options};
+use crate::session::{Manager, Settings, Times};
 use crate::state::State;
 
 /// More parents than any real process has.
@@ -96,15 +99,32 @@ pub fn main() -> ExitCode {
 
 fn run(dir: &Path) -> Result<()> {
     let state = open_to_run(dir)?;
+    let settings = Settings {
+        jack: find_jack().unwrap_or_else(|| {
+            // Not the end: the devices can still be managed, and old sessions read.
+            let _ = writeln!(
+                io::stderr(),
+                "error: there is no program `jack` in the PATH of this daemon, so no session can start. \
+                 Install Jack, or start the daemon with the folder of `jack` in PATH"
+            );
+            "jack".into()
+        }),
+        guard: std::env::current_exe()
+            .and_then(std::path::absolute)
+            .context("cannot find the path of this program")?,
+        times: Times::default(),
+    };
     let runtime = tokio::runtime::Runtime::new().context("cannot start the runtime")?;
-    runtime.block_on(async {
+    let ended = runtime.block_on(async {
         // Before anything is open, so that a signal never finds the daemon unprepared.
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
 
         // First, because without it no device could be cut off.
         let socket = Socket::bind(&state)?;
-        let entrance = Entrance::open(&state, Options::new(state.config(), greet)).await?;
+        let manager = Manager::open(settings, &state)?;
+        let handler = move |connection| control::handle(connection, manager.clone());
+        let entrance = Entrance::open(&state, Options::new(state.config(), handler)).await?;
         let admin = Admin::open(socket, &state, entrance.live())?;
         let listening = entrance.listening().borrow().clone();
         let addrs: Vec<_> = listening.iter().map(ToString::to_string).collect();
@@ -122,6 +142,21 @@ fn run(dir: &Path) -> Result<()> {
         admin.close().await;
         entrance.close().await;
         Ok(())
+    });
+    // Not by dropping it, which would wait for a start of Jack that hangs.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    ended
+}
+
+/// The first `jack` in `PATH`. A relative entry does not count: it would mean another folder for each
+/// place from which the daemon is started.
+fn find_jack() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let programs = std::env::split_paths(&path).map(|dir| dir.join("jack"));
+    let mut programs = programs.filter(|program| program.is_absolute());
+    programs.find(|program| {
+        let meta = std::fs::metadata(program);
+        meta.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
 }
 

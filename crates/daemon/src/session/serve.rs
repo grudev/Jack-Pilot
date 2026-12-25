@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use jack_pilot_proto::wire::{error_code, AgentFrame, ClientFrame, ControlHello, Incoming};
+use jack_pilot_proto::wire::{error_code, AgentFrame, ClientFrame, Incoming};
 use jack_pilot_proto::PROTO;
 use serde_json::Value;
 use tokio::task::JoinSet;
@@ -13,7 +13,7 @@ use super::manager::{blocking, session_id};
 use super::{Error, ErrorKind, Follower, Manager, Prompt, Session, State};
 use crate::audit::{self, Action, Who};
 use crate::devices::Device;
-use crate::net::{Connection, Outgoing, Path, SendError};
+use crate::net::{check_hello, Connection, Outgoing, Path, Refusal, SendError, NO_HELLO};
 
 /// Serves a session connection until it is over. Other connections are not for this function, and it
 /// closes them.
@@ -52,9 +52,9 @@ pub async fn serve(mut connection: Connection, manager: Manager) {
         };
         let Some(message) = message else { return };
         // The device may have got another name in the meantime, or be gone.
-        let device = manager.devices().list().into_iter();
-        let mut device = device.filter(|d| d.fingerprint == connection.device);
-        let Some(device) = device.next() else { return };
+        let Some(device) = manager.device(&connection.device) else {
+            return;
+        };
         if let Some(reply) = answer(&message, &session, &manager, device).await {
             if send(to_client, &reply).await.is_err() {
                 return;
@@ -64,19 +64,12 @@ pub async fn serve(mut connection: Connection, manager: Manager) {
 }
 
 /// Where the client wants to go on, or the code and the text for a first message that is not right.
-fn from_seq(hello: &str) -> Result<u64, (&'static str, &'static str)> {
-    let no_hello = (error_code::BAD_FRAME, "the first message must be a hello");
+fn from_seq(hello: &str) -> Result<u64, Refusal> {
     // The fields that mean the same in every version come first.
+    check_hello(hello)?;
     match serde_json::from_str(hello) {
-        Ok(ControlHello::Hello { proto: PROTO, .. }) => match serde_json::from_str(hello) {
-            Ok(ClientFrame::Hello { from_seq, .. }) => Ok(from_seq.unwrap_or(0)),
-            _ => Err(no_hello),
-        },
-        Ok(_) => Err((
-            error_code::PROTO_MISMATCH,
-            "the daemon speaks another protocol version",
-        )),
-        Err(_) => Err(no_hello),
+        Ok(ClientFrame::Hello { from_seq, .. }) => Ok(from_seq.unwrap_or(0)),
+        _ => Err(NO_HELLO),
     }
 }
 
@@ -195,7 +188,7 @@ async fn say(
         let id = this.id().to_string();
         let session = audit::Session {
             id: &id,
-            name: this.name(),
+            name: &this.name(),
         };
         let text = &text;
         audit.record(Who::device(&device), Action::Prompt { session, text })

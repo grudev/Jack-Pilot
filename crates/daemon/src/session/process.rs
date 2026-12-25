@@ -8,6 +8,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use jack_pilot_proto::wire::{drop_reason, dropped_type, PilotMessage};
 use jack_pilot_proto::MAX_DAEMON_FRAME;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
@@ -20,7 +21,7 @@ use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
 
 use super::children::{Family, Leftover};
 use super::folder::Identity;
-use super::log::{Effect, History, Recorder, Writer, DROPPED};
+use super::log::{Effect, History, Recorder, Writer};
 use super::{Error, ErrorKind};
 
 /// A line can hold a whole file. A longer one is dropped, because no client could take it. The rest is
@@ -87,17 +88,21 @@ impl Line {
             Self::Dropped { why, bytes } => (why, bytes),
         };
         let why = match why {
-            Dropped::TooLong => "too_long",
-            Dropped::NotUtf8 => "not_utf8",
-            Dropped::NotAMessage => "not_a_message",
+            Dropped::TooLong => drop_reason::TOO_LONG,
+            Dropped::NotUtf8 => drop_reason::NOT_UTF8,
+            Dropped::NotAMessage => drop_reason::NOT_A_MESSAGE,
         };
-        let mut msg = json!({ "type": DROPPED, "why": why, "bytes": bytes });
-        match effect {
-            Effect::Init => msg["was"] = "init".into(),
-            Effect::Result => msg["was"] = "result".into(),
-            _ => {}
-        }
-        msg.to_string()
+        let was = match effect {
+            Effect::Init => Some(dropped_type::INIT),
+            Effect::Result => Some(dropped_type::RESULT),
+            _ => None,
+        };
+        let message = PilotMessage::LineDropped {
+            why: why.into(),
+            bytes,
+            was: was.map(Into::into),
+        };
+        message.to_msg().to_string()
     }
 }
 
@@ -549,6 +554,32 @@ mod tests {
 
     fn dropped(why: Dropped, bytes: u64) -> Line {
         Line::Dropped { why, bytes }
+    }
+
+    #[test]
+    fn a_dropped_line_is_told_in_the_shared_format() {
+        for (why, effect, expected) in [
+            (
+                Dropped::TooLong,
+                Effect::Result,
+                r#"{"bytes":7,"type":"pilot_line_dropped","was":"result","why":"too_long"}"#,
+            ),
+            (
+                Dropped::NotUtf8,
+                Effect::None,
+                r#"{"bytes":7,"type":"pilot_line_dropped","why":"not_utf8"}"#,
+            ),
+            (
+                Dropped::NotAMessage,
+                Effect::Init,
+                r#"{"bytes":7,"type":"pilot_line_dropped","was":"init","why":"not_a_message"}"#,
+            ),
+        ] {
+            let msg = dropped(why, 7).into_msg(&effect);
+            assert_eq!(msg, expected);
+            // Read back from the log, it means the same.
+            assert_eq!(Effect::of(&serde_json::from_str(&msg).unwrap()), effect);
+        }
     }
 
     #[tokio::test]

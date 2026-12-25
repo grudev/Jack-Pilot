@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use jack_pilot_proto::tls::client_config;
 use jack_pilot_proto::wire::{ControlEvent, ControlMessage};
@@ -24,7 +25,9 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{client_async, client_async_with_config, WebSocketStream};
 
 use super::*;
+use crate::control::handle;
 use crate::devices::Device;
+use crate::session::{Manager, Settings, Times};
 use crate::state::tests::{chmod, open, private_tempdir};
 
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
@@ -153,6 +156,14 @@ impl Setup {
         timeout(PATIENCE, connecting).await.unwrap()
     }
 
+    /// That a connection fails would be too much to ask. While another test starts a process, that one has a
+    /// copy of every open file for a moment, and a copy of a closed listener still takes connections. But
+    /// nobody answers them with the daemon's key, and they end when the copy is gone.
+    async fn does_not_serve(&self, addr: SocketAddr) {
+        let opened = self.tls_at(addr, &self.phone).await;
+        assert!(opened.is_err(), "the daemon still serves {addr}");
+    }
+
     async fn connect_with(
         &self,
         key: &Identity,
@@ -182,6 +193,24 @@ impl Setup {
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+}
+
+/// The handler of the real daemon, with sessions of its own. None can start, because it has no Jack.
+fn daemon() -> impl Fn(Connection) -> BoxFuture<'static, ()> + Clone + Send + Sync + 'static {
+    let dir = Arc::new(private_tempdir());
+    let settings = Settings {
+        jack: dir.path().join("jack"),
+        guard: dir.path().join("guard"),
+        times: Times::default(),
+    };
+    let manager = Manager::open(settings, &open(dir.path()).unwrap()).unwrap();
+    move |connection| {
+        let (manager, dir) = (manager.clone(), dir.clone());
+        Box::pin(async move {
+            handle(connection, manager).await;
+            drop(dir);
+        })
     }
 }
 
@@ -291,7 +320,7 @@ async fn exposed_addresses_are_refused_at_start() {
     let dir = private_tempdir();
     let state = open(dir.path()).unwrap();
     for addr in ["0.0.0.0", "::", "::ffff:0.0.0.0", "203.0.113.9"] {
-        let mut options = Options::new(state.config(), greet);
+        let mut options = Options::new(state.config(), |_| async {});
         options.port = 0;
         options.listen.addresses = vec![V4.parse().unwrap(), addr.parse().unwrap()];
         let refused = Entrance::open(&state, options).await.err().unwrap();
@@ -325,7 +354,7 @@ async fn a_later_address_gets_a_listener_without_a_restart() {
     // It goes away and comes back.
     *setup.addresses.lock().unwrap() = Ok(on_lan(&[V4]));
     setup.listens_on(&[V4]).await;
-    assert!(TcpStream::connect(both[1]).await.is_err());
+    setup.does_not_serve(both[1]).await;
     *setup.addresses.lock().unwrap() = Ok(on_lan(&[V4, V6]));
     let again = setup.listens_on(&[V4, V6]).await;
     setup.tls_at(again[1], &setup.phone).await.unwrap();
@@ -363,7 +392,7 @@ async fn one_bad_address_does_not_stop_the_others() {
 
 #[tokio::test]
 async fn a_changed_address_reaches_connected_devices() {
-    let setup = Setup::new(greet, |_| {}).await;
+    let setup = Setup::new(daemon(), |_| {}).await;
     let old = setup.addr();
     let mut ws = setup.control().await;
     let hello = json!({"type": "hello", "proto": 1, "client": "test"});
@@ -383,7 +412,7 @@ async fn a_changed_address_reaches_connected_devices() {
     let second: ControlMessage = serde_json::from_str(&next_text(&mut ws).await).unwrap();
     assert_eq!(second, addresses(V6));
     setup.listens_on(&[V6]).await;
-    assert!(TcpStream::connect(old).await.is_err());
+    setup.does_not_serve(old).await;
     setup.control().await;
 
     // Stopping is not a change of the addresses.
@@ -396,7 +425,7 @@ async fn a_changed_address_reaches_connected_devices() {
 
 #[tokio::test]
 async fn the_greeting_refuses_what_the_protocol_says() {
-    let setup = Setup::new(greet, |_| {}).await;
+    let setup = Setup::new(daemon(), |_| {}).await;
     let hello = |proto| json!({"type": "hello", "proto": proto, "client": "test"}).to_string();
     for (path, first, code) in [
         ("control", hello(2), "proto_mismatch"),
@@ -986,9 +1015,13 @@ async fn last_seen_is_saved_in_between_and_at_the_end() {
 
 #[tokio::test]
 async fn a_failing_handler_harms_nobody_else() {
-    let fail = |c: Connection| async move {
-        assert!(c.path == Path::Control, "on purpose, in a test");
-        greet(c).await;
+    let daemon = daemon();
+    let fail = move |c: Connection| {
+        let daemon = daemon.clone();
+        async move {
+            assert!(c.path == Path::Control, "on purpose, in a test");
+            daemon(c).await;
+        }
     };
     let setup = Setup::new(fail, |_| {}).await;
     let request = "ws://jack-pilot/session/s-1";
