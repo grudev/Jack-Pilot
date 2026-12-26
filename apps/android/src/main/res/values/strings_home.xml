@@ -39,6 +39,7 @@
     <string name="home_name_dash">A name can’t begin with a dash.</string>
     <string name="home_name_empty">A name can’t be empty.</string>
 
+    <string name="home_notice_close">Close this message</string>
     <string name="home_not_sent">There’s no connection to your Mac. Nothing was sent.</string>
     <string name="home_unknown">The connection broke. Your Mac may have done it all the same: look at the list.</string>
     <string name="home_start_unknown">The connection broke. The session may have started all the same: look at the list.</string>

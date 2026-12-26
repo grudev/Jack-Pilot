@@ -94,6 +94,13 @@ class HomeModel internal constructor(
     internal var notice by mutableStateOf<Notice?>(null)
         private set
 
+    /**
+     * Whether fresh lists show that [notice] is not true any more. Only lists that were asked for
+     * after [saidAt] can show that.
+     */
+    private var isPast: () -> Boolean = { false }
+    private var saidAt = 0
+
     internal var startName by mutableStateOf("")
         private set
     internal var startProblem by mutableStateOf<Notice?>(null)
@@ -132,16 +139,18 @@ class HomeModel internal constructor(
             if (result is ControlResult.Projects && turn > shownFolders) {
                 shownFolders = turn
                 folders = result.projects
+                dropPastNotice()
             }
-            if (result is ControlResult.Error) notice = fromMac(result)
+            if (result is ControlResult.Error) tellListError(result)
         }
         ask(ControlOp.ListSessions) { answer ->
             val result = (answer as? Answer.Result)?.result
             if (result is ControlResult.Sessions && turn > shownList) {
                 shownList = turn
                 list = result.sessions
+                dropPastNotice()
             }
-            if (result is ControlResult.Error) notice = fromMac(result)
+            if (result is ControlResult.Error) tellListError(result)
         }
     }
 
@@ -159,6 +168,10 @@ class HomeModel internal constructor(
         newName = ""
         renameProblem = null
         actions = emptyMap()
+    }
+
+    fun closeNotice() {
+        notice = null
     }
 
     fun dismiss() {
@@ -190,6 +203,7 @@ class HomeModel internal constructor(
         if (startProblem != null) return
         starting = project
         notice = null
+        val before = list?.map { it.session }?.toSet()
         ask(ControlOp.StartSession(project, checked.name.ifEmpty { null })) { answer ->
             starting = null
             val problem = problem(answer, R.string.home_start_unknown) {
@@ -201,7 +215,12 @@ class HomeModel internal constructor(
             } else if (isOpen) {
                 startProblem = problem
             } else {
-                notice = problem
+                // After a broken connection, a new session in the folder is the one.
+                val isUnknown = problem == Notice.Ours(R.string.home_start_unknown)
+                tell(problem) {
+                    isUnknown && before != null &&
+                        list.orEmpty().any { it.project == project && it.session !in before }
+                }
             }
             refresh()
         }
@@ -234,7 +253,7 @@ class HomeModel internal constructor(
             } else if (isOpen) {
                 renameProblem = problem
             } else {
-                notice = problem
+                tell(problem) { find(session)?.name == checked.name }
             }
         }
     }
@@ -243,7 +262,7 @@ class HomeModel internal constructor(
         if (!isLive || session.running || session.session in actions) return
         val op = ControlOp.ResumeSession(session.session)
         act(session.session, SessionAction.Resume, op, { it is ControlResult.Resumed }) {
-            notice = it
+            tell(it) { find(session.session)?.running == true }
         }
     }
 
@@ -257,7 +276,9 @@ class HomeModel internal constructor(
         if (!isLive || session in actions) return
         sheet = null
         val op = ControlOp.StopSession(session)
-        act(session, SessionAction.Stop, op, { it is ControlResult.Stopped }) { notice = it }
+        act(session, SessionAction.Stop, op, { it is ControlResult.Stopped }) {
+            tell(it) { find(session)?.running != true }
+        }
     }
 
     private fun act(
@@ -280,6 +301,23 @@ class HomeModel internal constructor(
             refresh()
         }
     }
+
+    private fun tell(problem: Notice?, isPast: () -> Boolean) {
+        notice = problem
+        saidAt = asked
+        // "There's no connection" is past as soon as the Mac answers again.
+        this.isPast = if (problem == Notice.Ours(R.string.home_not_sent)) ({ true }) else isPast
+    }
+
+    /** Past when both lists have come again. */
+    private fun tellListError(error: ControlResult.Error) =
+        tell(fromMac(error)) { shownFolders > saidAt }
+
+    private fun dropPastNotice() {
+        if (notice != null && shownList > saidAt && isPast()) notice = null
+    }
+
+    private fun find(session: String) = list?.find { it.session == session }
 
     private fun ask(op: ControlOp, then: (Answer) -> Unit) {
         val mine = generation

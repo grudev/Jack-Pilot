@@ -227,6 +227,97 @@ class HomeModelTest {
         assertEquals(listOf<ControlOp>(ControlOp.StopSession("s1")), mac.open.map { it.op })
     }
 
+    @Test
+    fun home_a_notice_goes_when_it_no_longer_applies() {
+        live(listOf(old))
+
+        // By hand.
+        model.resume(old)
+        mac.take(1)[0].answer(ControlResult.Error("x", "too many sessions are open"))
+        mac.lists(listOf("shop-api"), listOf(old))
+        assertEquals(Notice.FromMac("too many sessions are open"), model.notice)
+        model.closeNotice()
+        assertNull(model.notice)
+
+        // "No connection" goes when the Mac answers again.
+        model.resume(old)
+        mac.take(1)[0].reply(Answer.NotSent)
+        assertEquals(Notice.Ours(R.string.home_not_sent), model.notice)
+        model.connection(LinkState.Reconnecting(LinkProblem.Lost, null))
+        mac.take(2).forEach { it.reply(Answer.NotSent) }
+        assertEquals(Notice.Ours(R.string.home_not_sent), model.notice)
+        model.connection(LinkState.Live)
+        mac.lists(listOf("shop-api"), listOf(old))
+        assertNull(model.notice)
+
+        // What the Mac refused stays until the list shows that it happened all the same.
+        model.resume(old)
+        mac.take(1)[0].answer(ControlResult.Error("x", "no"))
+        mac.lists(listOf("shop-api"), listOf(old))
+        assertEquals(Notice.FromMac("no"), model.notice)
+        model.refresh()
+        mac.lists(listOf("shop-api"), listOf(old.copy(running = true)))
+        assertNull(model.notice)
+
+        model.askStop(fix)
+        model.stop()
+        mac.take(1)[0].reply(Answer.Unknown)
+        mac.lists(listOf("shop-api"), listOf(fix))
+        assertEquals(Notice.Ours(R.string.home_unknown), model.notice)
+        model.refresh()
+        mac.lists(listOf("shop-api"), listOf(fix.copy(running = false)))
+        assertNull(model.notice)
+
+        model.openRename(fix)
+        model.typeNewName("tidy-up")
+        model.rename()
+        model.dismiss()
+        mac.take(1)[0].reply(Answer.Unknown)
+        mac.lists(listOf("shop-api"), listOf(fix))
+        assertEquals(Notice.Ours(R.string.home_unknown), model.notice)
+        model.refresh()
+        mac.lists(listOf("shop-api"), listOf(fix.copy(name = "tidy-up")))
+        assertNull(model.notice)
+
+        // A start: the session that was not there before.
+        model.openStart("shop-api")
+        model.start()
+        model.dismiss()
+        mac.take(1)[0].reply(Answer.Unknown)
+        mac.lists(listOf("shop-api"), listOf(fix))
+        assertEquals(Notice.Ours(R.string.home_start_unknown), model.notice)
+        // One in another folder is not it.
+        val elsewhere = session("s8", "other", project = "notes-sync")
+        model.refresh()
+        mac.lists(listOf("shop-api"), listOf(fix, elsewhere))
+        assertEquals(Notice.Ours(R.string.home_start_unknown), model.notice)
+        model.refresh()
+        mac.lists(listOf("shop-api"), listOf(fix, elsewhere, session("s9", "jack-7f3a")))
+        assertNull(model.notice)
+
+        // A start that the Mac refused did not happen, whatever appears.
+        model.openStart("shop-api")
+        model.start()
+        model.dismiss()
+        mac.take(1)[0].answer(ControlResult.Error("x", "too many"))
+        mac.lists(listOf("shop-api"), listOf(fix, session("s10", "by-another")))
+        assertEquals(Notice.FromMac("too many"), model.notice)
+        model.closeNotice()
+
+        // A list that the Mac would not give, until it gives both.
+        model.refresh()
+        val (projects, sessions) = mac.take(2)
+        projects.answer(ControlResult.Error("x", "not now"))
+        sessions.answer(ControlResult.Sessions(listOf(fix)))
+        assertEquals(Notice.FromMac("not now"), model.notice)
+        model.refresh()
+        val (again, others) = mac.take(2)
+        others.answer(ControlResult.Sessions(listOf(fix)))
+        assertEquals(Notice.FromMac("not now"), model.notice)
+        again.answer(ControlResult.Projects(listOf("shop-api")))
+        assertNull(model.notice)
+    }
+
     private fun live(sessions: List<SessionInfo>) {
         model.connection(LinkState.Live)
         mac.lists(listOf("shop-api"), sessions)

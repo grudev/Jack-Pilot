@@ -99,13 +99,14 @@ internal fun HomeScreen(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                // Before the scrolling, so that no row passes under the navigation buttons.
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 14.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             whyOff(connection)?.let { OfflineBanner(stringResource(it)) }
-            model.notice?.let { NoticeText(it) }
+            model.notice?.let { NoticeText(it, model::closeNotice) }
             Projects(model)
             Sessions(model, onChat)
         }
@@ -176,7 +177,13 @@ private fun Projects(model: HomeModel) {
         } else {
             pluralStringResource(R.plurals.home_project_sessions, project.running, project.running)
         }
-        ListRow(shown(project.name), { model.openStart(project.name) }, detail = detail)
+        // A tap does nothing without a connection, unless it shows a start that goes on.
+        ListRow(
+            shown(project.name),
+            { model.openStart(project.name) },
+            detail = detail,
+            enabled = model.isLive || model.starting != null,
+        )
     }
 }
 
@@ -319,17 +326,30 @@ private fun textOf(notice: Notice): String = when (notice) {
 }
 
 @Composable
-private fun NoticeText(notice: Notice) {
-    Text(
-        textOf(notice),
+private fun NoticeText(notice: Notice, onClose: () -> Unit) {
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(JackPairs.Deny.container, JackShapes.Row)
-            .semantics { liveRegion = LiveRegionMode.Polite }
-            .padding(horizontal = 15.dp, vertical = 12.dp),
-        color = JackPairs.Deny.content,
-        style = JackType.Body,
-    )
+            .background(JackPairs.Deny.container, JackShapes.Row),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            textOf(notice),
+            modifier = Modifier
+                .weight(1f)
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .padding(start = 15.dp, top = 12.dp, bottom = 12.dp),
+            color = JackPairs.Deny.content,
+            style = JackType.Body,
+        )
+        IconButton(onClick = onClose, modifier = Modifier.size(JackSizes.TouchTarget)) {
+            InlineIcon(
+                JackIcons.Cross,
+                stringResource(R.string.home_notice_close),
+                JackPairs.Deny.content,
+            )
+        }
+    }
 }
 
 @Composable

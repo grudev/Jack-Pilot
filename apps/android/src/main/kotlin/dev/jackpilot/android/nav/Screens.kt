@@ -3,10 +3,10 @@ package dev.jackpilot.android.nav
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import dev.jackpilot.android.audit.AuditScreen
 import dev.jackpilot.android.chat.ChatScreen
@@ -83,7 +83,9 @@ internal fun Screens(navigator: Navigator, home: HomeModel, connection: LinkStat
     // Before the screen, so that what it has open closes first.
     BackHandler(enabled = navigator.stack.size > 1, onBack = navigator::back)
     val screen = navigator.current
-    key(screen) {
+    // So that a list keeps its place while another screen is in front of it.
+    val places = rememberSaveableStateHolder()
+    places.SaveableStateProvider(screen.toString()) {
         when (screen) {
             Screen.Home -> HomeScreen(
                 home,
