@@ -19,12 +19,15 @@ data class SavedConnection(
     val addresses: AddressBook,
     val port: Int,
     val pingInterval: Duration = DaemonClient.DEFAULT_PING_INTERVAL,
+    /** This phone's name at the Mac, once the Mac has said it. */
+    val myName: String? = null,
 ) {
     companion object {
         private const val DAEMON = "daemon"
         private const val ADDRESSES = "addresses"
         private const val PORT = "port"
         private const val PING_SECONDS = "ping_seconds"
+        private const val MY_NAME = "my_name"
         private const val REMOVED = "removed"
 
         /** Null if there is nothing in the code that this app may connect to. */
@@ -48,7 +51,8 @@ data class SavedConnection(
             // Zero would turn the pings off.
             val ping = (saved[PING_SECONDS] as? Long)?.takeIf { it in 1..3600 }
             if (daemon == null || addresses == null || port == null || ping == null) return null
-            return SavedConnection(daemon, addresses, port, Duration.ofSeconds(ping))
+            val name = saved[MY_NAME] as? String
+            return SavedConnection(daemon, addresses, port, Duration.ofSeconds(ping), name)
         }
 
         internal fun save(preferences: SharedPreferences, connection: SavedConnection) =
@@ -58,6 +62,7 @@ data class SavedConnection(
                 putString(ADDRESSES, connection.addresses.encode())
                 putInt(PORT, connection.port)
                 putLong(PING_SECONDS, connection.pingInterval.seconds)
+                connection.myName?.let { putString(MY_NAME, it) }
             }
 
         /** @param removed whether it was the Mac that ended the pairing */

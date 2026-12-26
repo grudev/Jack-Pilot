@@ -93,6 +93,21 @@ class SessionClientTest {
     }
 
     @Test
+    fun `a prompt from an earlier opening keeps its id, and two taps are one`() {
+        val setup = Setup()
+        setup.start()
+        setup.network.isAutomatic = false
+        val old = Prompt("earlier", "fix the login")
+        setup.session.prompt(old)
+        setup.session.prompt(old)
+        assertEquals(listOf(old), setup.screen.waiting)
+        setup.network.isAutomatic = true
+        setup.network.settle()
+        assertEquals(listOf(old), setup.daemon.delivered)
+        assertEquals(1, setup.daemon.says.size)
+    }
+
+    @Test
     fun session_a_prompt_is_delivered_exactly_once() {
         for (macGotIt in listOf(false, true)) {
             val setup = Setup()

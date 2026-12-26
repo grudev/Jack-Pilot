@@ -12,11 +12,14 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import dev.jackpilot.android.BuildConfig
+import dev.jackpilot.android.chat.OpenSession
+import dev.jackpilot.android.chat.SavedPrompts
 import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.wire.ControlOp
+import java.io.File
 import kotlin.concurrent.thread
 
 /**
@@ -40,6 +43,9 @@ class ConnectionService : Service() {
         super.onCreate()
         scheduler = SystemScheduler(this)
         notifications = Notifications(this)
+        // Left behind by a process that ended in the middle of a chat. No chat is open yet.
+        val texts = chatTexts()
+        scheduler.post { texts.deleteRecursively() }
         connectivity = getSystemService(ConnectivityManager::class.java)
         awake = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jackpilot:connect")
@@ -93,6 +99,12 @@ class ConnectionService : Service() {
         if (link == null) onAnswer(Answer.NotSent) else link.request(op, onAnswer)
     }
 
+    /** Null while there is no connection to open it on: before the key is loaded. */
+    fun openSession(id: String, name: String): OpenSession? =
+        link?.openSession(id, name, chatTexts())
+
+    private fun chatTexts() = File(cacheDir, "chat")
+
     fun showEvent() {
         val shown = notifications.showEvent()
         tell(if (shown) ServiceEvent.NotificationShown else ServiceEvent.NotificationBlocked)
@@ -113,6 +125,12 @@ class ConnectionService : Service() {
     }
 
     private fun connect(saved: SavedConnection) {
+        val old = link
+        // A push, for example, starts the service again. An open chat lives through that.
+        if (old?.isKeeping(saved.daemon) == true && Connection.state != LinkState.WrongVersion) {
+            if (network != null) old.networkChanged()
+            return
+        }
         disconnect()
         val start = Any()
         latestStart = start
@@ -149,6 +167,7 @@ class ConnectionService : Service() {
             scheduler = scheduler,
             main = { main.post(it) },
             listener = events,
+            prompts = SavedPrompts.preferences(this),
         )
     }
 

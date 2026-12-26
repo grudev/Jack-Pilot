@@ -5,6 +5,8 @@ import android.content.Intent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.jackpilot.android.chat.OpenSession
+import dev.jackpilot.android.chat.SavedPrompts
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.wire.ControlOp
@@ -35,7 +37,12 @@ object Connection {
     fun open(context: Context, connection: SavedConnection) {
         // The old one may not write over what is saved now.
         service?.disconnect()
-        SavedConnection.save(SavedConnection.preferences(context), connection)
+        val preferences = SavedConnection.preferences(context)
+        // Prompts for one Mac are never shown for another.
+        if (SavedConnection.load(preferences)?.daemon != connection.daemon) {
+            SavedPrompts.clear(SavedPrompts.preferences(context))
+        }
+        SavedConnection.save(preferences, connection)
         start(context)
     }
 
@@ -53,6 +60,7 @@ object Connection {
     fun close(context: Context) {
         service?.disconnect()
         SavedConnection.forget(SavedConnection.preferences(context), removed = false)
+        SavedPrompts.clear(SavedPrompts.preferences(context))
         state = Off
         // If the service is only just starting, it finds nothing saved and ends by itself.
         service?.stopSelf()
@@ -63,6 +71,12 @@ object Connection {
         val service = service
         if (service == null) onAnswer(Answer.NotSent) else service.request(op, onAnswer)
     }
+
+    /**
+     * The chat of a session, which closes the one that was open. Null without a paired Mac, and
+     * until the service has loaded the phone's key: ask again when [state] changes.
+     */
+    fun openSession(id: String, name: String): OpenSession? = service?.openSession(id, name)
 
     /** Tells the user that something happened. */
     fun showEvent() {

@@ -536,4 +536,49 @@ class ChatLogTest {
         dropped.result()
         assertFalse(dropped.inTurn)
     }
+
+    @Test
+    fun `a start is told from a resume, and a stop by itself from one that was asked for`() {
+        val chat = Chat()
+        assertEquals(Kind.Started, chat.started().single().kind())
+        val ended = chat.frame("""{"type":"pilot_session_stopped","requested":false}""")
+        assertEquals(Kind.StoppedByItself, ended.single().kind())
+    }
+
+    @Test
+    fun `after a new start nothing is missing from a lost turn`() {
+        val chat = Chat()
+        chat.gap()
+        chat.started()
+        chat.prompt("p-1")
+        assertFalse(assertIs<ChatRow.TurnLost>(chat.lost().single()).mayBeIncomplete)
+    }
+
+    @Test
+    fun `a prompt that can't be read can be missing from a lost turn`() {
+        val chat = Chat()
+        chat.started()
+        chat.frame("""{"type":"pilot_prompt","id":"p-1"}""")
+        assertTrue(assertIs<ChatRow.TurnLost>(chat.lost().single()).mayBeIncomplete)
+    }
+
+    @Test
+    fun `a late result of a tool from before a resume changes nothing`() {
+        val chat = Chat()
+        chat.started()
+        chat.frame(toolUse("t-1", "Bash", """{"command":"ls"}"""))
+        chat.started(resumed = true)
+        chat.frame(toolResult("t-1", false, "late"))
+        assertEquals(State.Running, chat.rows.filterIsInstance<ChatRow.Tool>().single().state)
+    }
+
+    @Test
+    fun `a prompt that an ended turn covers already is not lost`() {
+        val chat = Chat()
+        chat.started()
+        chat.init()
+        chat.result()
+        chat.prompt("p-1")
+        assertEquals(emptyList(), assertIs<ChatRow.TurnLost>(chat.lost().single()).prompts)
+    }
 }
