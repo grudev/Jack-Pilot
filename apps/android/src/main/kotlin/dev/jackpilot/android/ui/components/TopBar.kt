@@ -46,7 +46,7 @@ enum class ConnectionStatus(
 
 /**
  * [title] is usually a session name. The status moves below it when both don't fit on a line. It is
- * null where there is no connection yet that could have one.
+ * null where there is no connection yet that could have one. [actions] sit at the end of the bar.
  */
 @Composable
 fun JackTopBar(
@@ -55,6 +55,7 @@ fun JackTopBar(
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
     windowInsets: WindowInsets = WindowInsets.statusBars,
+    actions: (@Composable () -> Unit)? = null,
 ) {
     Row(
         modifier = modifier
@@ -62,7 +63,10 @@ fun JackTopBar(
             .background(JackColors.TopBar)
             .windowInsetsPadding(windowInsets)
             .heightIn(min = 56.dp)
-            .padding(start = if (onBack == null) 17.dp else 4.dp, end = 17.dp),
+            .padding(
+                start = if (onBack == null) 17.dp else 4.dp,
+                end = if (actions == null) 17.dp else 4.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onBack != null) {
@@ -92,6 +96,7 @@ fun JackTopBar(
             )
             if (status != null) StatusLabel(status)
         }
+        actions?.invoke()
     }
 }
 

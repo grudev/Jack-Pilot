@@ -6,6 +6,7 @@ import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.MacClient
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.Transport
+import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlResult
 import java.net.InetAddress
 import java.security.SecureRandom
@@ -48,6 +49,9 @@ internal class MacLink(
     private val strangers = mutableSetOf<InetAddress>()
     private val random = SecureRandom()
 
+    /** Who waits for each request. Only on the thread of the [scheduler]. */
+    private val waiting = mutableMapOf<Long, (Answer) -> Unit>()
+
     private val mac = MacClient(
         saved.daemon, saved.port, saved.addresses, clientName, transport, scheduler,
         newId = { ByteArray(16).also(random::nextBytes).toHexString() },
@@ -73,7 +77,17 @@ internal class MacLink(
 
     fun networkLost() = scheduler.post(mac::networkLost)
 
+    /** [onAnswer] is called once, on the main thread. */
+    fun request(op: ControlOp, onAnswer: (Answer) -> Unit) = scheduler.post {
+        val id = mac.request(op)
+        if (id == null) answer(onAnswer, Answer.NotSent) else waiting[id] = onAnswer
+    }
+
     private fun tell(action: () -> Unit) = main { if (!isOver) action() }
+
+    /** Unlike [tell], never dropped: somebody waits for it. */
+    private fun answer(onAnswer: (Answer) -> Unit, answer: Answer) =
+        main { onAnswer(if (isOver) Answer.Unknown else answer) }
 
     private inner class Events : MacClient.Listener {
         override fun onState(state: LinkState) {
@@ -93,8 +107,10 @@ internal class MacLink(
             if (strangers.add(address)) listener.onWrongKey()
         }
 
-        // Nothing asks the Mac for anything yet.
-        override fun onReply(requestId: Long, result: ControlResult?) = Unit
+        override fun onReply(requestId: Long, result: ControlResult?) {
+            val onAnswer = waiting.remove(requestId) ?: return
+            answer(onAnswer, result?.let { Answer.Result(it) } ?: Answer.Unknown)
+        }
     }
 }
 

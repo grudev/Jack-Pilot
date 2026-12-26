@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_title" translatable="false">Jack Pilot</string>
+    <string name="home_menu">Menu</string>
+
+    <string name="home_projects">Projects</string>
+    <string name="home_project_idle">On your Mac, idle</string>
+    <plurals name="home_project_sessions">
+        <item quantity="one">On your Mac, %d session</item>
+        <item quantity="other">On your Mac, %d sessions</item>
+    </plurals>
+    <string name="home_no_projects">Your Mac hasn’t chosen any folder yet. Folders are chosen on the Mac.</string>
+    <string name="home_asking">Asking your Mac…</string>
+
+    <string name="home_sessions">Sessions</string>
+    <string name="home_no_sessions">No sessions yet. Tap a project to start one.</string>
+    <string name="home_session_detail">%1$s · %2$s</string>
+    <string name="home_session_menu">Actions for %1$s</string>
+    <string name="home_running">Running</string>
+    <string name="home_stopped">Stopped</string>
+    <string name="home_stopping">Stopping…</string>
+    <string name="home_renaming">Renaming…</string>
+    <string name="home_starting">Starting… This can take more than a minute.</string>
+
+    <string name="home_rename">Rename</string>
+    <string name="home_resume">Resume</string>
+    <string name="home_stop">Stop</string>
+    <string name="home_start">Start session</string>
+    <string name="home_start_title">New session in %1$s</string>
+    <string name="home_rename_title">Rename session</string>
+    <string name="home_stop_title">Stop “%1$s”?</string>
+    <string name="home_stop_text">If Jack is working on something, that work ends.</string>
+
+    <string name="home_name">Name</string>
+    <string name="home_name_lock_screen">This name appears on your lock screen.</string>
+    <string name="home_name_empty_picks">Leave it empty and your Mac picks one, such as jack-7f3a.</string>
+    <string name="home_name_long">A name has at most 32 characters.</string>
+    <string name="home_name_unseen">A name is one line, without invisible characters.</string>
+    <string name="home_name_dash">A name can’t begin with a dash.</string>
+    <string name="home_name_empty">A name can’t be empty.</string>
+
+    <string name="home_not_sent">There’s no connection to your Mac. Nothing was sent.</string>
+    <string name="home_unknown">The connection broke. Your Mac may have done it all the same: look at the list.</string>
+    <string name="home_start_unknown">The connection broke. The session may have started all the same: look at the list.</string>
+
+    <string name="home_off">There’s no connection to your Mac.</string>
+    <string name="home_off_connecting">Connecting to your Mac…</string>
+    <string name="home_off_trying">No connection to your Mac. Trying again.</string>
+    <string name="home_off_network">This phone has no network.</string>
+    <string name="home_off_wrong_key">Something else answers at your Mac’s address. It gets nothing from this phone.</string>
+    <string name="home_off_version">Your Mac uses another version of Jack Pilot. Update it on both sides.</string>
+</resources>

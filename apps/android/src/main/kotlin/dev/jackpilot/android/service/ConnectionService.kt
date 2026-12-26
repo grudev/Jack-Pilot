@@ -16,6 +16,7 @@ import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
 import dev.jackpilot.core.session.LinkState
+import dev.jackpilot.core.wire.ControlOp
 import kotlin.concurrent.thread
 
 /**
@@ -84,6 +85,12 @@ class ConnectionService : Service() {
         latestStart = null
         link?.stop()
         link = null
+    }
+
+    fun request(op: ControlOp, onAnswer: (Answer) -> Unit) {
+        val link = link
+        // While the key loads there is no link, and so no connection.
+        if (link == null) onAnswer(Answer.NotSent) else link.request(op, onAnswer)
     }
 
     fun showEvent() {

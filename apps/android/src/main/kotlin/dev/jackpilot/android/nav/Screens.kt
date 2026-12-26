@@ -1,0 +1,100 @@
+package dev.jackpilot.android.nav
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.setValue
+import dev.jackpilot.android.audit.AuditScreen
+import dev.jackpilot.android.chat.ChatScreen
+import dev.jackpilot.android.devices.DevicesScreen
+import dev.jackpilot.android.home.HomeModel
+import dev.jackpilot.android.home.HomeScreen
+import dev.jackpilot.core.session.LinkState
+
+internal sealed interface Screen {
+    data object Home : Screen
+
+    data class Chat(val session: String, val name: String) : Screen
+
+    data object Devices : Screen
+
+    data object Audit : Screen
+}
+
+/** The screens that are open, the one in front last. Home is always at the bottom. */
+internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
+    var stack by mutableStateOf(stack)
+        private set
+
+    val current: Screen get() = stack.last()
+
+    fun open(screen: Screen) {
+        // A second tap before the screen has changed.
+        if (screen != current) stack = stack + screen
+    }
+
+    fun back() {
+        if (stack.size > 1) stack = stack.dropLast(1)
+    }
+
+    fun reset() {
+        stack = listOf(Screen.Home)
+    }
+
+    /** As text, to live through a rotation and the end of the process. */
+    fun save(): List<String> = stack.flatMap { screen ->
+        when (screen) {
+            Screen.Home -> listOf("home")
+            is Screen.Chat -> listOf("chat", screen.session, screen.name)
+            Screen.Devices -> listOf("devices")
+            Screen.Audit -> listOf("audit")
+        }
+    }
+
+    companion object {
+        fun restore(saved: List<String>): Navigator {
+            val words = saved.iterator()
+            val stack = buildList {
+                while (words.hasNext()) {
+                    add(
+                        when (words.next()) {
+                            "chat" -> Screen.Chat(words.next(), words.next())
+                            "devices" -> Screen.Devices
+                            "audit" -> Screen.Audit
+                            else -> Screen.Home
+                        },
+                    )
+                }
+            }
+            return Navigator(stack.ifEmpty { listOf(Screen.Home) })
+        }
+
+        val Saver: Saver<Navigator, Any> = listSaver(save = { it.save() }, restore = ::restore)
+    }
+}
+
+/** What a paired phone shows. */
+@Composable
+internal fun Screens(navigator: Navigator, home: HomeModel, connection: LinkState) {
+    // Before the screen, so that what it has open closes first.
+    BackHandler(enabled = navigator.stack.size > 1, onBack = navigator::back)
+    val screen = navigator.current
+    key(screen) {
+        when (screen) {
+            Screen.Home -> HomeScreen(
+                home,
+                connection,
+                onChat = { navigator.open(Screen.Chat(it.session, it.name)) },
+                onDevices = { navigator.open(Screen.Devices) },
+                onAudit = { navigator.open(Screen.Audit) },
+            )
+            is Screen.Chat -> ChatScreen(screen.session, screen.name, navigator::back)
+            Screen.Devices -> DevicesScreen(navigator::back)
+            Screen.Audit -> AuditScreen(navigator::back)
+        }
+    }
+}

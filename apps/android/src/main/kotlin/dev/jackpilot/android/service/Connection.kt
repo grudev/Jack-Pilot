@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
+import dev.jackpilot.core.wire.ControlOp
 
 /** The one connection to a Mac, for the screens. [ConnectionService] owns it. Main thread only. */
 object Connection {
@@ -55,6 +56,12 @@ object Connection {
         state = Off
         // If the service is only just starting, it finds nothing saved and ends by itself.
         service?.stopSelf()
+    }
+
+    /** Asks the Mac. [onAnswer] is called once, on the main thread. */
+    fun request(op: ControlOp, onAnswer: (Answer) -> Unit) {
+        val service = service
+        if (service == null) onAnswer(Answer.NotSent) else service.request(op, onAnswer)
     }
 
     /** Tells the user that something happened. */

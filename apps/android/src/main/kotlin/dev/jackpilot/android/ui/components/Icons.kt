@@ -41,6 +41,12 @@ object JackIcons {
             lineTo(x + 0.01f, 12f)
         }
     }
+    val More = icon("More", stroke = 4.5f) {
+        for (y in listOf(5f, 12f, 19f)) {
+            moveTo(12f, y)
+            lineTo(12.01f, y)
+        }
+    }
     val Back = icon("Back", mirrored = true) {
         moveTo(19f, 12f)
         lineTo(5f, 12f)
