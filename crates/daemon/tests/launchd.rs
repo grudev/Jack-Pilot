@@ -1,18 +1,20 @@
-//! The daemon as a real launchd agent. Every test has a label, a plist folder, a state folder, a home folder
-//! and ports of its own, and takes its agent out again. The real label is never used.
+//! The daemon as a launchd agent. The real label is never used.
 //!
-//! These tests are ignored, because they start agents in the launchd of whoever runs them.
+//! Most tests are ignored, because they start agents in the launchd of whoever runs them. Each has a label, a
+//! plist folder, a state folder, a home folder and ports of its own, and takes its agent out again. The
+//! others have a pretend `launchctl`, see [`Pretend`].
 
 mod common;
 
 use std::fs::Permissions;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -21,10 +23,62 @@ use jack_pilot::state::{State, NO_BACKUP_MARK};
 use jack_pilot_proto::PairingCode;
 use serde_json::{json, Value};
 
+/// Answers on the socket of the state folder like a daemon without devices.
+const ANSWERS: &str = r#"#!/usr/bin/python3
+import os, socket, sys
+path = os.path.join(sys.argv[3], "admin.sock")
+if os.path.exists(path):
+    os.unlink(path)
+listening = socket.socket(socket.AF_UNIX)
+listening.bind(path)
+listening.listen(16)
+while True:
+    client = listening.accept()[0]
+    try:
+        client.makefile("rb").readline()
+        client.sendall(b'{"type":"devices","devices":[]}\n')
+    except OSError:
+        pass
+    client.close()
+"#;
+const ENDS: &str = "#!/bin/sh\nexit 1\n";
+const HANGS: &str = "#!/bin/sh\nexec /bin/sleep 600\n";
+/// The pretend `launchctl`. What it knows is in files beside it, and [`Pretend`] runs the process.
+const LAUNCHCTL: &str = r#"#!/bin/sh
+cd "$(/usr/bin/dirname "$0")" || exit 99
+echo "$1" >>calls
+n=$(/usr/bin/grep -c "^$1\$" calls)
+# What the test wants to happen at the n-th call.
+[ -e "at-$1-$n" ] && . "./at-$1-$n"
+case $1 in
+print)
+  [ "$(/bin/cat loaded 2>/dev/null)" = "$2" ] || exit 113
+  [ -e answer ] && exec /bin/cat answer
+  if pid=$(/bin/cat pid 2>/dev/null); then
+    printf '\tstate = running\n\tpid = %s\n' "$pid"
+  else
+    printf '\tstate = spawn scheduled\n'
+  fi ;;
+bootstrap)
+  [ -e loaded ] && exit 5
+  echo "$3" >plist
+  echo "$2/$(/usr/bin/basename "$3" .plist)" >loaded
+  : >start ;;
+kickstart) [ -e pid ] || : >start ;;
+bootout) /bin/rm -f start loaded ;;
+esac
+"#;
+const PLUTIL: &str = "/usr/bin/plutil";
 /// For a new program that is broken. The old one gets the usual time.
 const SHORT: Duration = Duration::from_secs(8);
 /// So many times in a row a port is in use only if the program itself is the reason.
 const STARTS: usize = 20;
+
+/// With the real programs of the system.
+fn named(label: &str, folder: PathBuf) -> Agent {
+    let (launchctl, plutil) = ("/bin/launchctl".into(), PLUTIL.into());
+    Agent::named(label, folder, launchctl, plutil)
+}
 
 struct Mac {
     agent: Agent,
@@ -71,6 +125,17 @@ fn program(path: &Path, script: Option<&str>) {
     mode(path, 0o755);
 }
 
+/// With the mark that `tmutil` would leave, so that nothing starts it here.
+fn private_state(dir: &Path) {
+    mode(dir, 0o700);
+    let marked = Command::new("/usr/bin/xattr")
+        .args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"])
+        .arg(dir)
+        .status()
+        .unwrap();
+    assert!(marked.success());
+}
+
 impl Mac {
     /// Nothing is installed yet.
     fn new() -> Self {
@@ -79,7 +144,6 @@ impl Mac {
         for folder in ["alex/shop-api", "alex/.jack", "bin", "program", "state"] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
         }
-        mode(&root.join("state"), 0o700);
         std::fs::write(
             root.join("bin/stand_in.py"),
             include_str!("fake_jack/jack.py"),
@@ -92,13 +156,7 @@ impl Mac {
         let projects = [home.join("shop-api")];
         let trusted = home.join(".jack/trusted-workspaces.json");
         std::fs::write(trusted, json!(projects).to_string()).unwrap();
-        // The mark that `tmutil` would leave, so that nothing starts it here.
-        let marked = Command::new("/usr/bin/xattr")
-            .args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"])
-            .arg(root.join("state"))
-            .status()
-            .unwrap();
-        assert!(marked.success());
+        private_state(&root.join("state"));
         let mut state = State::open(&root.join("state")).unwrap();
         let mut config = state.config().clone();
         config.listen.interfaces.clear();
@@ -108,7 +166,7 @@ impl Mac {
         drop(state);
 
         let label = format!("dev.jackpilot.test-{}", uuid::Uuid::new_v4().simple());
-        let mut agent = Agent::named(&label, root.join("agents"));
+        let mut agent = named(&label, root.join("agents"));
         agent.program = root.join("program/jack-pilot");
         program(&agent.program, None);
         agent.state = root.join("state");
@@ -227,6 +285,441 @@ impl Mac {
     }
 }
 
+/// An agent with a pretend `launchctl`, which only writes down what is asked of it. A thread of this test does
+/// the rest of launchd's work: it starts the program of the plist, and ends it.
+struct Pretend {
+    agent: Agent,
+    root: PathBuf,
+    done: Arc<AtomicBool>,
+    launchd: Option<JoinHandle<()>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Pretend {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        let _ = self.launchd.take().unwrap().join();
+    }
+}
+
+/// Ends with the test.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts a program that stays while other threads of this test run commands.
+fn start_to_stay(command: &mut Command) -> std::io::Result<Running> {
+    // macOS cannot open a pipe and mark it close-on-exec in one step. In between, this program would get the
+    // pipe of another thread's command, which then never ends.
+    // SAFETY: the closure makes only system calls that are allowed between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            for fd in 3..libc::getdtablesize() {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    command.spawn().map(Running)
+}
+
+/// What launchd does with the files of the pretend `launchctl` in `dir`.
+fn pretend_launchd(dir: &Path, done: &AtomicBool) {
+    let there = |name: &str| dir.join(name).exists();
+    let gone = |name: &str| drop(std::fs::remove_file(dir.join(name)));
+    let mut runs: Option<Running> = None;
+    while !done.load(Ordering::SeqCst) {
+        let ended = runs
+            .as_mut()
+            .is_some_and(|child| child.0.try_wait().unwrap().is_some());
+        if ended || !there("loaded") {
+            // Nobody may read the number of a process that has ended.
+            gone("pid");
+            runs = None;
+        }
+        if runs.is_none() && there("start") {
+            gone("start");
+            let plist = std::fs::read_to_string(dir.join("plist")).unwrap();
+            let plist = std::fs::read_to_string(plist.trim_end()).unwrap_or_default();
+            let arguments = plist.split("<array>").nth(1).unwrap_or_default();
+            let arguments = arguments.split("</array>").next().unwrap();
+            let mut words = arguments
+                .split("<string>")
+                .skip(1)
+                .map(|word| word.split("</string>").next().unwrap());
+            let mut command = Command::new(words.next().unwrap_or("/usr/bin/false"));
+            command.args(words).stdin(Stdio::null());
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+            if let Ok(child) = start_to_stay(&mut command) {
+                std::fs::write(dir.join("pid.new"), child.0.id().to_string()).unwrap();
+                std::fs::rename(dir.join("pid.new"), dir.join("pid")).unwrap();
+                runs = Some(child);
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+impl Pretend {
+    /// Nothing is installed yet. The program is one that answers.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["bin", "launchd", "program", "state"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        private_state(&root.join("state"));
+        program(&root.join("bin/jack"), Some(ENDS));
+        program(&root.join("launchd/launchctl"), Some(LAUNCHCTL));
+        let label = format!("dev.jackpilot.test-{}", uuid::Uuid::new_v4().simple());
+        let launchctl = root.join("launchd/launchctl");
+        let mut agent = Agent::named(&label, root.join("agents"), launchctl, PLUTIL.into());
+        agent.program = root.join("program/jack-pilot");
+        program(&agent.program, Some(ANSWERS));
+        agent.state = root.join("state");
+        agent.path = root.join("bin").into();
+        let done = Arc::new(AtomicBool::new(false));
+        let launchd = {
+            let (dir, done) = (root.join("launchd"), done.clone());
+            thread::spawn(move || pretend_launchd(&dir, &done))
+        };
+        Self {
+            agent,
+            root,
+            done,
+            launchd: Some(launchd),
+            _dir: dir,
+        }
+    }
+
+    fn installed() -> Self {
+        let mac = Self::new();
+        mac.agent.install().unwrap();
+        mac.agent.check(PATIENCE).unwrap();
+        mac
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.root.join("launchd").join(name)
+    }
+
+    /// Counts the calls from here on, and does at the n-th `call` of a command what the shell line says.
+    fn arrange(&self, at: &[(&str, &str)]) {
+        for entry in std::fs::read_dir(self.root.join("launchd")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("at-") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        std::fs::write(self.file("calls"), "").unwrap();
+        for (call, line) in at {
+            std::fs::write(self.file(&format!("at-{call}")), line).unwrap();
+        }
+    }
+
+    fn calls(&self, command: &str) -> usize {
+        let calls = std::fs::read_to_string(self.file("calls")).unwrap();
+        calls.lines().filter(|call| *call == command).count()
+    }
+
+    /// Of the process that the thread runs, whatever `launchctl` says.
+    fn pid(&self) -> u32 {
+        let pid = std::fs::read_to_string(self.file("pid")).unwrap();
+        pid.parse().unwrap()
+    }
+
+    fn plist(&self) -> PathBuf {
+        self.agent
+            .folder
+            .join(format!("{}.plist", self.agent.label))
+    }
+
+    /// Another program, which is not the installed one.
+    fn new_program(&self, script: &str) -> PathBuf {
+        let path = self.root.join("new-program");
+        program(&path, Some(script));
+        path
+    }
+}
+
+fn error_of(result: anyhow::Result<()>) -> String {
+    format!("{:#}", result.unwrap_err())
+}
+
+#[test]
+fn launchd_a_process_without_a_readable_number_is_not_gone() {
+    let mac = Pretend::installed();
+    let pid = mac.pid();
+    let was = started(pid).unwrap();
+    let kept = inode(&mac.agent.program);
+    let plist = std::fs::read(mac.plist()).unwrap();
+    for answer in [
+        "\tstate = running\n",
+        "\tstate = running\n\tpid = many\n",
+        "",
+    ] {
+        std::fs::write(mac.file("answer"), answer).unwrap();
+        mac.arrange(&[]);
+        assert_eq!(mac.agent.status().unwrap(), Status::Unknown, "{answer:?}");
+        let error = error_of(mac.agent.check(Duration::ZERO));
+        assert!(!error.contains("does not run"), "{answer:?}: {error}");
+        let error = error_of(mac.agent.stop());
+        assert!(error.contains("cannot be read"), "{answer:?}: {error}");
+        assert_eq!(mac.calls("bootout"), 0, "{answer:?}");
+        assert_eq!(started(pid), Some(was), "{answer:?}");
+    }
+
+    // And who has to stop it first changes nothing.
+    let new = mac.new_program(ANSWERS);
+    let error = error_of(mac.agent.replace_program(&new));
+    assert!(error.contains("cannot be read"), "{error}");
+    let mut other = mac.agent.clone();
+    other.program = new;
+    let error = error_of(other.install());
+    assert!(error.contains("cannot be read"), "{error}");
+    assert_eq!(mac.calls("bootout"), 0);
+    assert_eq!(started(pid), Some(was));
+    assert_eq!(inode(&mac.agent.program), kept);
+    assert_eq!(std::fs::read(mac.plist()).unwrap(), plist);
+
+    std::fs::remove_file(mac.file("answer")).unwrap();
+    mac.agent.stop().unwrap();
+    assert_ne!(started(pid), Some(was));
+}
+
+#[test]
+fn launchd_a_process_that_becomes_unclear_during_the_stop_is_not_gone() {
+    let mac = Pretend::installed();
+    // No process at first. Then there is one without a number, and then launchd forgets the label.
+    mac.arrange(&[
+        ("print-1", "printf '\\tstate = spawn scheduled\\n'; exit 0"),
+        (
+            "bootout-1",
+            "printf '\\tstate = running\\n' >answer; exit 0",
+        ),
+        ("print-4", "/bin/rm -f answer start loaded; exit 113"),
+    ]);
+    let error = error_of(mac.agent.stop());
+    assert!(error.contains("may still run"), "{error}");
+}
+
+#[test]
+fn launchd_a_failed_bootstrap_brings_the_old_plist_back() {
+    let fails = "echo 'no: first' >&2; exit 5";
+    let files = |mac: &Pretend| std::fs::read_dir(&mac.agent.folder).unwrap().count();
+
+    // Nothing was there before.
+    let mac = Pretend::new();
+    mac.arrange(&[("bootstrap-1", fails)]);
+    let error = error_of(mac.agent.install());
+    assert!(error.contains("no: first"), "{error}");
+    assert_eq!(files(&mac), 0, "{error}");
+    assert_eq!(mac.agent.status().unwrap(), Status::NotInstalled);
+
+    // An agent that runs.
+    mac.arrange(&[]);
+    mac.agent.install().unwrap();
+    mac.agent.check(PATIENCE).unwrap();
+    let plist = std::fs::read(mac.plist()).unwrap();
+    let mut other = mac.agent.clone();
+    other.program = mac.new_program(ANSWERS);
+    mac.arrange(&[("bootstrap-1", fails)]);
+    let error = error_of(other.install());
+    assert!(error.contains("no: first"), "{error}");
+    assert!(error.contains("the old one runs again"), "{error}");
+    assert_eq!(mac.calls("bootstrap"), 2);
+    assert_eq!(std::fs::read(mac.plist()).unwrap(), plist);
+    assert_eq!(files(&mac), 1);
+    mac.agent.check(PATIENCE).unwrap();
+
+    // One that is installed and was stopped stays stopped.
+    mac.agent.stop().unwrap();
+    mac.arrange(&[("bootstrap-1", fails)]);
+    let error = error_of(other.install());
+    assert!(error.contains("no: first"), "{error}");
+    assert!(!error.contains("again"), "{error}");
+    assert_eq!(mac.calls("bootstrap"), 1);
+    assert_eq!(std::fs::read(mac.plist()).unwrap(), plist);
+    assert_eq!(mac.agent.status().unwrap(), Status::NotLoaded);
+}
+
+#[test]
+fn launchd_says_so_if_no_daemon_runs() {
+    let mac = Pretend::installed();
+    let good = std::fs::read(&mac.agent.program).unwrap();
+    let plain = |error: &str| {
+        for part in [
+            "no: first",
+            "no: second",
+            "No daemon runs now",
+            "Log in again",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        let by_hand = format!("run --state '{}'", mac.agent.state.display());
+        assert!(error.contains(&by_hand), "{error}");
+        assert_eq!(mac.agent.status().unwrap(), Status::NotLoaded);
+    };
+    let mut other = mac.agent.clone();
+    other.program = mac.new_program(ANSWERS);
+    mac.arrange(&[
+        ("bootstrap-1", "echo 'no: first' >&2; exit 5"),
+        ("bootstrap-2", "echo 'no: second' >&2; exit 5"),
+    ]);
+    plain(&error_of(other.install()));
+
+    // The new program is never started, and then the old one is not either.
+    mac.agent.start().unwrap();
+    mac.agent.check(PATIENCE).unwrap();
+    mac.arrange(&[
+        ("bootstrap-1", "echo 'no: first' >&2; exit 5"),
+        ("bootstrap-2", "echo 'no: second' >&2; exit 5"),
+    ]);
+    let new = mac.new_program(ENDS);
+    plain(&error_of(mac.agent.replace_program(&new)));
+    assert_eq!(std::fs::read(&mac.agent.program).unwrap(), good);
+
+    // Nothing of that if one runs, although the way back failed: its folder could not be read.
+    mac.agent.start().unwrap();
+    mac.agent.check(PATIENCE).unwrap();
+    let folder = mac.root.join("program");
+    let closes = format!(
+        "/bin/chmod 300 '{}'; echo 'no: first' >&2; exit 5",
+        folder.display()
+    );
+    mac.arrange(&[("bootstrap-1", &closes)]);
+    let error = error_of(mac.agent.replace_program(&new));
+    mode(&folder, 0o755);
+    assert!(error.contains("cannot sync"), "{error}");
+    assert!(error.contains("A daemon answers all the same"), "{error}");
+    assert!(!error.contains("No daemon"), "{error}");
+}
+
+#[test]
+fn launchd_a_failed_install_speaks_of_the_agent_that_is_installed() {
+    let mac = Pretend::installed();
+    let mut other = mac.agent.clone();
+    other.program = mac.new_program(ANSWERS);
+    other.state = mac.root.join("state2");
+    std::fs::create_dir(&other.state).unwrap();
+    private_state(&other.state);
+    let first = "echo 'no: first' >&2; exit 5";
+    let second = ("bootstrap-2", "echo 'no: second' >&2; exit 5");
+    let not_the_new_one = |error: &str| {
+        for path in [&other.program, &other.state] {
+            assert!(!error.contains(path.to_str().unwrap()), "{error}");
+        }
+    };
+
+    // The old plist is back, and nothing runs.
+    mac.arrange(&[("bootstrap-1", first), second]);
+    let error = error_of(other.install());
+    let by_hand = format!(
+        "No daemon runs now. Log in again, or start a daemon by hand: '{}' run --state '{}'",
+        mac.agent.program.display(),
+        mac.agent.state.display()
+    );
+    assert!(error.contains(&by_hand), "{error}");
+    not_the_new_one(&error);
+
+    // The old daemon runs, although its folder could not be synced.
+    mac.agent.start().unwrap();
+    mac.agent.check(PATIENCE).unwrap();
+    let folder = mac.agent.folder.display();
+    let closes = format!("/bin/chmod 300 '{folder}'; {first}");
+    mac.arrange(&[("bootstrap-1", &closes)]);
+    let error = error_of(other.install());
+    mode(&mac.agent.folder, 0o755);
+    assert!(error.contains("cannot sync"), "{error}");
+    assert!(error.contains("A daemon answers all the same"), "{error}");
+    not_the_new_one(&error);
+    mac.agent.check(Duration::ZERO).unwrap();
+
+    // What is installed cannot be read, so no folder is named.
+    let spoils = format!("echo nothing >\"$3\"; /bin/chmod 555 '{folder}'; {first}");
+    mac.arrange(&[("bootstrap-1", &spoils), second]);
+    let error = error_of(other.install());
+    mode(&mac.agent.folder, 0o755);
+    assert!(error.contains("launchd runs no daemon now"), "{error}");
+    assert!(error.contains("cannot be read"), "{error}");
+    assert!(!error.contains("--state '"), "{error}");
+    not_the_new_one(&error);
+}
+
+#[test]
+fn launchd_the_only_good_copy_is_never_deleted() {
+    let mac = Pretend::installed();
+    let good = std::fs::read(&mac.agent.program).unwrap();
+    let folder = mac.root.join("program");
+    let old = folder.join("jack-pilot.old");
+    // The new program does not work, and nothing can be renamed on the way back.
+    let closes = format!("/bin/chmod 555 '{}'", folder.display());
+    let fails = "echo 'no: second' >&2; exit 5";
+    mac.arrange(&[("bootstrap-1", &closes), ("bootstrap-2", fails)]);
+    let bad = mac.new_program(HANGS);
+    let short = Duration::from_secs(1);
+    let error = error_of(mac.agent.replace_program_within(&bad, short));
+    mode(&folder, 0o755);
+    let moves = format!(
+        "The old program is now {}: move it to {} first",
+        old.display(),
+        mac.agent.program.display()
+    );
+    assert!(error.contains(&moves), "{error}");
+    assert_eq!(std::fs::read(&old).unwrap(), good);
+    assert_eq!(std::fs::read_to_string(&mac.agent.program).unwrap(), HANGS);
+    mac.agent.start().unwrap();
+
+    let new = mac.new_program(&format!("{ANSWERS}# newer\n"));
+    let refused = |why: &str| {
+        mac.arrange(&[]);
+        let error = error_of(mac.agent.replace_program(&new));
+        for part in [
+            why,
+            old.to_str().unwrap(),
+            &format!("{}, does not", mac.agent.program.display()),
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert_eq!(std::fs::read(&old).unwrap(), good);
+        assert_eq!(std::fs::read_to_string(&mac.agent.program).unwrap(), HANGS);
+        assert_eq!(mac.calls("bootout"), 0);
+    };
+    refused("the daemon does not answer");
+
+    // The good copy, started by hand, says nothing about the program that is installed.
+    let mut by_hand = Command::new(&old);
+    by_hand.args(["run", "--state"]).arg(&mac.agent.state);
+    let by_hand = start_to_stay(&mut by_hand).unwrap();
+    let socket = mac.agent.state.join("admin.sock");
+    eventually("the one started by hand", || {
+        std::os::unix::net::UnixStream::connect(&socket).ok()
+    });
+    refused("another daemon answers in its place");
+    drop(by_hand);
+
+    // The installed one works again, so the copy is no longer needed.
+    mac.agent.stop().unwrap();
+    program(&mac.agent.program, Some(ANSWERS));
+    mac.agent.start().unwrap();
+    mac.agent.check(PATIENCE).unwrap();
+    mac.agent.replace_program_within(&new, PATIENCE).unwrap();
+    let newer = std::fs::read(&new).unwrap();
+    assert_eq!(std::fs::read(&mac.agent.program).unwrap(), newer);
+    assert!(!old.exists());
+
+    // A second name of the installed program is no copy, also if no daemon runs.
+    mac.agent.stop().unwrap();
+    std::fs::hard_link(&mac.agent.program, &old).unwrap();
+    mac.agent.replace_program_within(&new, PATIENCE).unwrap();
+    assert!(!old.exists());
+}
+
 fn inode(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.ino())
 }
@@ -308,7 +801,7 @@ fn launchd_remove_leaves_nothing() {
     let pid = mac.pid();
     let was = started(pid).unwrap();
     // As the example does it, which knows only the label and the folder.
-    let named = Agent::named(&mac.agent.label, mac.agent.folder.clone());
+    let named = named(&mac.agent.label, mac.agent.folder.clone());
     named.remove().unwrap();
     assert_eq!(std::fs::read_dir(&mac.agent.folder).unwrap().count(), 0);
     assert_eq!(named.status().unwrap(), Status::NotInstalled);
@@ -327,7 +820,7 @@ fn launchd_a_background_agent_is_found_and_removed() {
     mac.agent.install().unwrap();
     mac.agent.check(PATIENCE).unwrap();
     // Without being told which session it is.
-    let named = Agent::named(&mac.agent.label, mac.agent.folder.clone());
+    let named = named(&mac.agent.label, mac.agent.folder.clone());
     assert!(matches!(named.status().unwrap(), Status::Running { .. }));
     named.stop().unwrap();
     assert_eq!(named.status().unwrap(), Status::NotLoaded);

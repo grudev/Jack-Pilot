@@ -9,6 +9,8 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use jack_pilot::service::launchd::{Agent, Session, LABEL};
 
+const LAUNCHCTL: &str = "/bin/launchctl";
+const PLUTIL: &str = "/usr/bin/plutil";
 /// For the daemon to answer after it was started.
 const START_TIME: Duration = Duration::from_secs(30);
 
@@ -70,7 +72,7 @@ fn run(cli: Cli) -> Result<()> {
         _ if cli.real => (LABEL.into(), Agent::real_folder()?),
         _ => bail!("name the agent with --label and --folder, or say --real"),
     };
-    let agent = Agent::named(&label, folder.clone());
+    let agent = Agent::named(&label, folder.clone(), LAUNCHCTL.into(), PLUTIL.into());
     match cli.command {
         Command::Install {
             background,
@@ -105,7 +107,8 @@ fn run(cli: Cli) -> Result<()> {
             // SAFETY: it only takes numbers, and ignoring runs no code of ours.
             unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
             let program = std::path::absolute(program)?;
-            Agent::installed(&label, folder)?.replace_program(&program)?;
+            let agent = Agent::installed(&label, folder, LAUNCHCTL.into(), PLUTIL.into())?;
+            agent.replace_program(&program)?;
             say("replaced, and the daemon answers");
         }
     }

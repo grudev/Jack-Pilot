@@ -6,7 +6,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -24,9 +26,7 @@ pub const LABEL: &str = "dev.jackpilot.daemon";
 /// In the state folder, what the daemon writes to standard output and error.
 pub const LOG: &str = "daemon.log";
 
-const LAUNCHCTL: &str = "/bin/launchctl";
-const PLUTIL: &str = "/usr/bin/plutil";
-/// For one call of one of the two.
+/// For one call of `launchctl` or `plutil`.
 const CALL_TIME: Duration = Duration::from_secs(30);
 /// Of what one of the two prints.
 const MOST_SAID: u64 = 1 << 20;
@@ -38,6 +38,12 @@ const REPLACE_TIME: Duration = Duration::from_secs(30);
 /// could pass for silent.
 const ANSWER_TIME: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(2));
 const PAUSE: Duration = Duration::from_millis(50);
+/// For launchd to name the process of a job, if its answer cannot be read at first.
+const NUMBER_TIME: Duration = Duration::from_secs(1);
+/// For the old agent to have a process again after a failed [`Agent::install`].
+const AGAIN_TIME: Duration = Duration::from_secs(10);
+/// For the installed daemon to answer, before the copy of an older program is deleted.
+const PROOF_TIME: Duration = Duration::from_secs(3);
 /// What a program at login cannot read, because macOS would have to ask the person first.
 const GUARDED: [&str; 3] = ["Documents", "Desktop", "Downloads"];
 /// Where Homebrew puts programs.
@@ -45,6 +51,8 @@ const EXTRA_PATH: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 const SYSTEM_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// With which `launchctl print` says that the label, or the whole domain, is not there.
 const UNKNOWN: [i32; 3] = [112, 113, 125];
+/// The states of a job in which `launchctl print` names no process because there is none.
+const NO_PROCESS: [&str; 3] = ["not running", "spawn scheduled", "waiting"];
 
 /// Which logins start the agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +75,8 @@ pub enum Status {
         /// `None` if it never ended, or if launchd's answer cannot be read.
         last_exit: Option<i32>,
     },
+    /// launchd knows the label, but its answer does not say which process runs, or that none does.
+    Unknown,
 }
 
 #[derive(Clone, Debug)]
@@ -83,18 +93,31 @@ pub struct Agent {
     pub session: Session,
     /// More environment variables, only for tests.
     pub extra_env: Vec<(String, String)>,
+    /// The two programs of the system. Only [`Self::real`] knows where they are, so that a test that means a
+    /// pretend one cannot reach the real one.
+    pub launchctl: PathBuf,
+    pub plutil: PathBuf,
 }
 
 /// What launchd says about a label that it knows.
 struct Job {
-    pid: Option<u32>,
+    process: Process,
     last_exit: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Process {
+    Runs(u32),
+    No,
+    /// It may run.
+    Unknown,
 }
 
 impl Agent {
     /// The agent that people use, with `jack` from the `PATH` of whoever calls this.
     pub fn real(program: PathBuf, state: PathBuf) -> Result<Self> {
-        let mut agent = Self::named(LABEL, Self::real_folder()?);
+        let (launchctl, plutil) = ("/bin/launchctl".into(), "/usr/bin/plutil".into());
+        let mut agent = Self::named(LABEL, Self::real_folder()?, launchctl, plutil);
         agent.program = program;
         agent.state = state;
         agent.path = std::env::var_os("PATH").unwrap_or_default();
@@ -108,7 +131,7 @@ impl Agent {
 
     /// Enough to start, stop, remove and look at an agent. To install one or to replace its program, the
     /// other fields are needed too.
-    pub fn named(label: &str, folder: PathBuf) -> Self {
+    pub fn named(label: &str, folder: PathBuf, launchctl: PathBuf, plutil: PathBuf) -> Self {
         Self {
             label: label.into(),
             folder,
@@ -117,12 +140,19 @@ impl Agent {
             path: OsString::new(),
             session: Session::Screen,
             extra_env: Vec::new(),
+            launchctl,
+            plutil,
         }
     }
 
     /// The agent as its plist describes it, without `path` and `extra_env`.
-    pub fn installed(label: &str, folder: PathBuf) -> Result<Self> {
-        let mut agent = Self::named(label, folder);
+    pub fn installed(
+        label: &str,
+        folder: PathBuf,
+        launchctl: PathBuf,
+        plutil: PathBuf,
+    ) -> Result<Self> {
+        let mut agent = Self::named(label, folder, launchctl, plutil);
         let plist = agent.plist_path()?;
         ensure!(
             plist.try_exists()?,
@@ -130,13 +160,14 @@ impl Agent {
             plist.display()
         );
         let value = |key: &str| -> Result<PathBuf> {
-            let text = extract(&plist, key)?
+            let text = agent
+                .extract(&plist, key)?
                 .with_context(|| format!("{} has no {key}", plist.display()))?;
             Ok(text.into())
         };
-        agent.program = value("ProgramArguments.0")?;
-        agent.state = value("ProgramArguments.3")?;
-        agent.session = session_of(&plist)?;
+        let (program, state) = (value("ProgramArguments.0")?, value("ProgramArguments.3")?);
+        agent.session = agent.session_of(&plist)?;
+        (agent.program, agent.state) = (program, state);
         Ok(agent)
     }
 
@@ -183,25 +214,46 @@ impl Agent {
         ))
     }
 
-    /// Writes the plist and starts the agent. An agent that is there is stopped first.
+    /// Writes the plist and starts the agent. An agent that is there is stopped first. If the new one cannot
+    /// be started, the old plist comes back, and the old agent too if launchd had it.
     pub fn install(&self) -> Result<()> {
         // Everything that can be refused is checked while an older daemon still runs.
         check_program(&self.program)?;
         refuse_bad_place(&self.program, &home()?)?;
         let plist = self.plist()?;
         let path = self.plist_path()?;
-        let was_loaded = self.loaded()?.is_some();
+        let old = read_if_there(&path)?;
+        let before = self.loaded_and_clear()?.map(|(_, job)| job.process);
 
-        self.stop()?;
-        let written =
-            prepare_state(&self.state).and_then(|()| write_plist(&self.folder, &path, &plist));
-        if let Err(e) = written {
-            if was_loaded {
-                let _ = self.start();
-            }
-            return Err(e);
+        let taken = (|| {
+            self.stop()?;
+            prepare_state(&self.state)?;
+            write_plist(&self.folder, &path, plist.as_bytes())?;
+            self.start()
+        })();
+        let Err(why) = taken else {
+            return Ok(());
+        };
+        // Each step also if the one before it failed: without a start there is no daemon at all.
+        let stopped = self.stop();
+        let restored = self.restore_plist(old.as_deref());
+        let started = match before {
+            None => Ok(()),
+            Some(Process::Runs(_)) => self.start().and_then(|()| self.has_process(AGAIN_TIME)),
+            Some(_) => self.start(),
+        };
+        match all_of([stopped, restored, started]) {
+            Ok(()) => Err(why.context(match before {
+                None => "the agent was not installed",
+                Some(Process::Runs(_)) => "the agent was not installed, the old one runs again",
+                Some(_) => "the agent was not installed, the old one is loaded again",
+            })),
+            Err(e) => bail!(
+                "the agent was not installed: {why:#}. Going back to what was there before failed too: \
+                 {e:#}. {}",
+                self.what_is_left_installed()
+            ),
         }
-        self.start()
     }
 
     /// Stops the agent and deletes its plist. Fine if there is nothing.
@@ -213,17 +265,18 @@ impl Agent {
     /// Loads the agent, or starts its process again if it is loaded and does not run.
     pub fn start(&self) -> Result<()> {
         if let Some((target, job)) = self.loaded()? {
-            if job.pid.is_none() {
-                launchctl(&["kickstart".as_ref(), target.as_ref()])?;
+            // It does nothing to a process that runs, so it is right also if that is not known.
+            if !matches!(job.process, Process::Runs(_)) {
+                self.launchctl(&["kickstart".as_ref(), target.as_ref()])?;
             }
             return Ok(());
         }
         let plist = self.plist_path()?;
         ensure!(plist.try_exists()?, "{} is not installed", self.label);
-        let session = session_of(&plist)?;
+        let session = self.session_of(&plist)?;
         let domain = domain(session);
         let args = ["bootstrap".as_ref(), domain.as_ref(), plist.as_os_str()];
-        launchctl(&args).with_context(|| match session {
+        self.launchctl(&args).with_context(|| match session {
             Session::Screen => {
                 "without a login at the screen, only a background agent can start".into()
             }
@@ -232,16 +285,37 @@ impl Agent {
     }
 
     /// Takes the agent out of launchd and waits until its process has ended. The plist stays, so the next
-    /// login starts it again.
+    /// login starts it again. Without the number of the process nobody could tell when it has ended, so then
+    /// this is an error, and the agent stays as it is.
     pub fn stop(&self) -> Result<()> {
-        while let Some((target, job)) = self.loaded()? {
+        while let Some((target, job)) = self.loaded_and_clear()? {
+            let mut process = job.process;
             let deadline = Instant::now() + STOP_TIME;
             // It can fail although it works, so what counts is what launchd knows afterwards.
-            let asked = launchctl(&["bootout".as_ref(), target.as_ref()]);
+            let asked = self.launchctl(&["bootout".as_ref(), target.as_ref()]);
             loop {
-                let known = job_at(&target)?.is_some();
-                if !known && !job.pid.is_some_and(is_alive) {
-                    break;
+                let known = self.job_at(&target, CALL_TIME)?;
+                match known.as_ref().map(|job| job.process) {
+                    // launchd may have started one since it was asked first.
+                    Some(Process::Runs(pid)) => process = Process::Runs(pid),
+                    Some(Process::Unknown) if process == Process::No => process = Process::Unknown,
+                    _ => {}
+                }
+                let ended = match process {
+                    Process::Runs(pid) => !is_alive(pid),
+                    Process::No => true,
+                    Process::Unknown => false,
+                };
+                if known.is_none() {
+                    if ended {
+                        break;
+                    }
+                    ensure!(
+                        process != Process::Unknown,
+                        "launchd has let go of {}, but did not say which process it ran, so that one may \
+                         still run",
+                        self.label
+                    );
                 }
                 if Instant::now() > deadline {
                     asked?;
@@ -254,37 +328,67 @@ impl Agent {
     }
 
     pub fn status(&self) -> Result<Status> {
-        self.status_with(Path::new(LAUNCHCTL), CALL_TIME)
+        self.status_with(CALL_TIME)
     }
 
     /// [`Self::status`] for who must not wait long: `launchctl` gets at most `limit` for each call.
-    pub(crate) fn status_with(&self, launchctl: &Path, limit: Duration) -> Result<Status> {
-        Ok(match self.loaded_with(launchctl, limit)? {
-            Some((_, job)) => match job.pid {
-                Some(pid) => Status::Running { pid },
-                None => Status::NotRunning {
+    pub(crate) fn status_with(&self, limit: Duration) -> Result<Status> {
+        Ok(match self.loaded_with(limit)? {
+            Some((_, job)) => match job.process {
+                Process::Runs(pid) => Status::Running { pid },
+                Process::No => Status::NotRunning {
                     last_exit: job.last_exit,
                 },
+                Process::Unknown => Status::Unknown,
             },
             None if self.plist_path()?.try_exists()? => Status::NotLoaded,
             None => Status::NotInstalled,
         })
     }
 
-    /// That the agent runs and that the daemon answers on its socket, waiting for both at most `limit`.
+    /// Waits at most `limit` until launchd names a process of the agent.
+    fn has_process(&self, limit: Duration) -> Result<()> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let status = self.status()?;
+            if matches!(status, Status::Running { .. }) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "launchd names no process of {}: {status:?}",
+                self.label
+            );
+            thread::sleep(PAUSE);
+        }
+    }
+
+    /// That the agent runs and that its own daemon answers on the socket, not one that was started by hand.
+    /// Waits for both at most `limit`.
     pub fn check(&self, limit: Duration) -> Result<()> {
         let deadline = Instant::now() + limit;
         loop {
             let status = self.status()?;
             let running = matches!(status, Status::Running { .. });
             let left = deadline.saturating_duration_since(Instant::now());
-            if running
-                && admin::daemon_answers(&self.state, left.clamp(ANSWER_TIME.0, ANSWER_TIME.1))
-            {
+            let time = left.clamp(ANSWER_TIME.0, ANSWER_TIME.1);
+            let answers = running && admin::daemon_answers(&self.state, time);
+            let by = answers.then(|| process_behind(&self.state)).flatten();
+            if matches!(status, Status::Running { pid } if by == Some(pid)) {
                 return Ok(());
             }
             if left.is_zero() {
+                ensure!(
+                    status != Status::Unknown,
+                    "launchd does not say clearly whether {} runs",
+                    self.label
+                );
                 ensure!(running, "{} does not run: {status:?}", self.label);
+                ensure!(
+                    !answers,
+                    "{} runs, but another daemon answers in its place",
+                    self.label
+                );
                 bail!("{} runs, but the daemon does not answer", self.label);
             }
             thread::sleep(PAUSE);
@@ -300,7 +404,12 @@ impl Agent {
 
     /// [`Self::replace_program`] with another time for the new program to answer.
     pub fn replace_program_within(&self, new: &Path, limit: Duration) -> Result<()> {
-        let installed = Self::installed(&self.label, self.folder.clone())?;
+        let installed = Self::installed(
+            &self.label,
+            self.folder.clone(),
+            self.launchctl.clone(),
+            self.plutil.clone(),
+        )?;
         ensure!(
             installed.program == self.program && installed.state == self.state,
             "the installed agent runs {} with the state folder {}",
@@ -330,8 +439,9 @@ impl Agent {
                 new.display()
             );
         }
-        // While the daemon still runs: what cannot be cleared away stops nothing.
-        remove_if_there(&old)?;
+        // While the daemon still runs: what cannot be cleared away, or cannot be stopped, stops nothing.
+        self.loaded_and_clear()?;
+        self.remove_kept(&old)?;
         let copied = copy_program(new, &fresh);
         if copied.is_err() {
             let _ = std::fs::remove_file(&fresh);
@@ -363,27 +473,120 @@ impl Agent {
             return Ok(());
         };
         let _ = std::fs::remove_file(&fresh);
-        let back = (|| {
-            // Also if this fails, the old program has to be in its place for the next start.
-            let stopped = self.stop();
-            let restored = if changed {
-                std::fs::rename(&old, &self.program)
-                    .context("cannot put the old program back")
-                    .and_then(|()| sync_folder(&self.program))
-            } else {
-                remove_if_there(&old)
-            };
-            // Whatever failed until here: without a start there is no daemon at all.
-            self.start()?;
-            self.check(REPLACE_TIME)?;
-            // Otherwise it can be the new one that answers.
-            stopped.and(restored)
-        })();
-        match back {
-            Ok(()) => Err(why.context("the new program was not taken, the old one runs again")),
-            Err(e) => Err(why.context(format!(
-                "the new program was not taken, and going back to the old one failed too ({e:#})"
-            ))),
+        // Each step also if the one before it failed: the old program has to be in its place for the next
+        // start, and without a start there is no daemon at all.
+        let stopped = self.stop();
+        let restored = if changed {
+            std::fs::rename(&old, &self.program)
+                .context("cannot put the old program back")
+                .and_then(|()| sync_folder(&self.program))
+        } else if is_same_file(&self.program, &old) {
+            remove_if_there(&old)
+        } else {
+            Ok(())
+        };
+        let answers = self.start().and_then(|()| self.check(REPLACE_TIME));
+        // Without the first two it can be the new one that answers.
+        let Err(e) = all_of([stopped, restored, answers]) else {
+            return Err(why.context("the new program was not taken, the old one runs again"));
+        };
+        let first = if changed && old.symlink_metadata().is_ok() {
+            format!(
+                "The old program is now {}: move it to {} first. ",
+                old.display(),
+                self.program.display()
+            )
+        } else {
+            String::new()
+        };
+        bail!(
+            "the new program was not taken: {why:#}. Going back to the old one failed too: {e:#}. {}",
+            self.what_is_left(&first)
+        )
+    }
+
+    /// Deletes the copy that an earlier replacement left behind. If that one could not go back, the copy is
+    /// the only program that works, so it goes only if the program in its place is seen to work now.
+    fn remove_kept(&self, old: &Path) -> Result<()> {
+        // Two names of one file: nothing is lost with one of them.
+        if old.symlink_metadata().is_ok() && !is_same_file(&self.program, old) {
+            self.check(PROOF_TIME).with_context(|| {
+                let (old, program) = (old.display(), self.program.display());
+                format!(
+                    "{old} was left by an earlier replacement and may be the only program that works, \
+                     because the installed daemon, {program}, does not show that it does. Nothing was \
+                     changed. If {old} is the good one, move it to {program}; if not, move it elsewhere. Then \
+                     try again"
+                )
+            })?;
+        }
+        remove_if_there(old)
+    }
+
+    /// The plist as it was before. `None` if there was none.
+    fn restore_plist(&self, old: Option<&[u8]>) -> Result<()> {
+        let path = self.plist_path()?;
+        if read_if_there(&path)?.as_deref() == old {
+            return Ok(());
+        }
+        match old {
+            Some(old) => write_plist(&self.folder, &path, old),
+            None => remove_if_there(&path),
+        }
+        .context("cannot put the old plist back")
+    }
+
+    /// [`Self::what_is_left`] for the agent that the plist describes now. After a failed [`Self::install`]
+    /// that can be the old one, with another program and another state folder.
+    fn what_is_left_installed(&self) -> String {
+        let (launchctl, plutil) = (self.launchctl.clone(), self.plutil.clone());
+        let installed = Self::installed(&self.label, self.folder.clone(), launchctl, plutil);
+        let status = self.status();
+        match installed {
+            Ok(installed) => {
+                if matches!(status, Ok(Status::Running { .. })) {
+                    // It was only just started. What came of it is looked at below.
+                    let _ = installed.check(REPLACE_TIME);
+                }
+                installed.what_is_left("")
+            }
+            Err(e) => {
+                let runs = match status {
+                    Ok(Status::Running { .. }) => "launchd runs a process for it",
+                    Ok(Status::Unknown) | Err(_) => {
+                        "Whether launchd runs a daemon could not be checked"
+                    }
+                    Ok(_) => "launchd runs no daemon now",
+                };
+                format!(
+                    "{runs}. Which program and which state folder are installed cannot be read ({e:#}). \
+                     Install the agent again, or start a daemon by hand with `jack-pilot run` and the \
+                     --state that you use"
+                )
+            }
+        }
+    }
+
+    /// After a way back that failed: whether a daemon runs now, and what to do. `first` comes before the rest
+    /// of what to do.
+    fn what_is_left(&self, first: &str) -> String {
+        let start = format!(
+            "{first}Log in again, or start a daemon by hand: '{}' run --state '{}'",
+            self.program.display(),
+            self.state.display()
+        );
+        if admin::daemon_answers(&self.state, ANSWER_TIME.1) {
+            return format!("A daemon answers all the same. {first}`jack-pilot doctor` says more");
+        }
+        match self.status() {
+            Ok(Status::Running { .. }) => format!(
+                "launchd runs a process for it, but no daemon answers in {}. {first}Look at {LOG} there",
+                self.state.display()
+            ),
+            Ok(Status::Unknown) | Err(_) => format!(
+                "No daemon answers, and whether launchd runs one could not be checked. {start}"
+            ),
+            Ok(_) => format!("No daemon runs now. {start}"),
         }
     }
 
@@ -402,18 +605,101 @@ impl Agent {
     /// Where launchd has the label, if it has it. Both domains, so that no other call needs to know which
     /// session the agent was installed for.
     fn loaded(&self) -> Result<Option<(String, Job)>> {
-        self.loaded_with(Path::new(LAUNCHCTL), CALL_TIME)
+        self.loaded_with(CALL_TIME)
     }
 
-    fn loaded_with(&self, launchctl: &Path, limit: Duration) -> Result<Option<(String, Job)>> {
+    fn loaded_with(&self, limit: Duration) -> Result<Option<(String, Job)>> {
         self.plist_path()?;
         for session in [Session::Screen, Session::Background] {
             let target = format!("{}/{}", domain(session), self.label);
-            if let Some(job) = job_at_with(launchctl, &target, limit)? {
+            if let Some(job) = self.job_at(&target, limit)? {
                 return Ok(Some((target, job)));
             }
         }
         Ok(None)
+    }
+
+    /// [`Self::loaded`], and an error if it stays unknown whether the job has a process, or which one.
+    fn loaded_and_clear(&self) -> Result<Option<(String, Job)>> {
+        let deadline = Instant::now() + NUMBER_TIME;
+        loop {
+            let loaded = self.loaded()?;
+            if !matches!(&loaded, Some((_, job)) if job.process == Process::Unknown) {
+                return Ok(loaded);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "launchd knows {}, but which process it runs cannot be read. So nobody could tell when it \
+                 has ended, and it was not stopped",
+                self.label
+            );
+            thread::sleep(PAUSE);
+        }
+    }
+
+    /// `None` if launchd does not know `target`.
+    fn job_at(&self, target: &str, limit: Duration) -> Result<Option<Job>> {
+        let args = ["print".as_ref(), target.as_ref()];
+        let out = call_within(&self.launchctl, &args, limit)?;
+        match out.code {
+            Some(0) => {}
+            Some(code) if UNKNOWN.contains(&code) => return Ok(None),
+            _ => bail!("launchctl cannot say whether there is {target}"),
+        }
+        // Only the lines of the job itself, which have one tab; what is inside of it has more.
+        let value = |name: &str| {
+            out.stdout.lines().find_map(|line| {
+                let line = line.strip_prefix('\t')?.strip_prefix(name)?;
+                line.strip_prefix(" = ")
+            })
+        };
+        let process = match (value("pid"), value("state")) {
+            // Zero and negative numbers mean more than one process to `kill`.
+            (Some(pid), _) => match pid.parse::<i32>() {
+                Ok(pid) if pid > 0 => Process::Runs(pid.unsigned_abs()),
+                _ => Process::Unknown,
+            },
+            (None, Some(state)) if NO_PROCESS.contains(&state) => Process::No,
+            (None, _) => Process::Unknown,
+        };
+        Ok(Some(Job {
+            process,
+            last_exit: value("last exit code").and_then(|v| v.parse().ok()),
+        }))
+    }
+
+    fn launchctl(&self, args: &[&OsStr]) -> Result<()> {
+        let out = call_within(&self.launchctl, args, CALL_TIME)?;
+        ensure!(
+            out.code == Some(0),
+            "launchctl {} failed: {}",
+            args[0].to_string_lossy(),
+            out.stderr.lines().next().unwrap_or("without a word")
+        );
+        Ok(())
+    }
+
+    /// One value of a plist, or `None` if it is not there.
+    fn extract(&self, plist: &Path, key: &str) -> Result<Option<String>> {
+        let args = ["-extract", key, "raw", "-o", "-"].map(OsStr::new);
+        let args = [&args[..], &[plist.as_os_str()]].concat();
+        let out = call_within(&self.plutil, &args, CALL_TIME)?;
+        let value = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+        Ok((out.code == Some(0)).then(|| value.into()))
+    }
+
+    fn session_of(&self, plist: &Path) -> Result<Session> {
+        // A file that cannot be read must not pass for one without the key.
+        ensure!(
+            self.extract(plist, "Label")?.is_some(),
+            "{} is damaged",
+            plist.display()
+        );
+        let session = self.extract(plist, "LimitLoadToSessionType")?;
+        Ok(match session.as_deref() {
+            Some("Background") => Session::Background,
+            _ => Session::Screen,
+        })
     }
 }
 
@@ -522,8 +808,24 @@ fn prepare_state(dir: &Path) -> Result<()> {
         .with_context(failed)
 }
 
+/// All that failed, as one error.
+fn all_of<const N: usize>(steps: [Result<()>; N]) -> Result<()> {
+    let failed = steps.into_iter().filter_map(Result::err);
+    let failed: Vec<_> = failed.map(|e| format!("{e:#}")).collect();
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+fn read_if_there(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 /// A new file beside it and then a rename, so that launchd never reads half of one.
-fn write_plist(folder: &Path, path: &Path, text: &str) -> Result<()> {
+fn write_plist(folder: &Path, path: &Path, text: &[u8]) -> Result<()> {
     std::fs::create_dir_all(folder)
         .with_context(|| format!("cannot create {}", folder.display()))?;
     let fresh = path.with_extension(format!("plist.tmp{}", std::process::id()));
@@ -533,7 +835,7 @@ fn write_plist(folder: &Path, path: &Path, text: &str) -> Result<()> {
             .write(true)
             .create_new(true)
             .open(&fresh)?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(text)?;
         // Whatever the umask is.
         file.set_permissions(Permissions::from_mode(0o644))?;
         file.sync_all()?;
@@ -583,67 +885,28 @@ fn remove_if_there(path: &Path) -> Result<()> {
     }
 }
 
+/// The process that listens on the socket of this state folder.
+fn process_behind(state: &Path) -> Option<u32> {
+    let stream = UnixStream::connect(state.join("admin.sock")).ok()?;
+    let mut pid: libc::pid_t = 0;
+    let mut size = std::mem::size_of_val(&pid) as libc::socklen_t;
+    // SAFETY: the socket is open, and the buffer is valid for `size` bytes.
+    let asked = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut size,
+        )
+    };
+    (asked == 0 && pid > 0).then(|| pid.unsigned_abs())
+}
+
 fn is_alive(pid: u32) -> bool {
     // SAFETY: signal 0 only asks whether there is such a process.
     let found = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
     found || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
-/// `None` if launchd does not know `target`.
-fn job_at(target: &str) -> Result<Option<Job>> {
-    job_at_with(Path::new(LAUNCHCTL), target, CALL_TIME)
-}
-
-fn job_at_with(launchctl: &Path, target: &str, limit: Duration) -> Result<Option<Job>> {
-    let out = call_within(launchctl, &["print".as_ref(), target.as_ref()], limit)?;
-    match out.code {
-        Some(0) => {}
-        Some(code) if UNKNOWN.contains(&code) => return Ok(None),
-        _ => bail!("launchctl cannot say whether there is {target}"),
-    }
-    // Only the lines of the job itself, which have one tab; what is inside of it has more.
-    let value = |name: &str| {
-        out.stdout.lines().find_map(|line| {
-            let line = line.strip_prefix('\t')?.strip_prefix(name)?;
-            line.strip_prefix(" = ")
-        })
-    };
-    Ok(Some(Job {
-        pid: value("pid").and_then(|v| v.parse().ok()),
-        last_exit: value("last exit code").and_then(|v| v.parse().ok()),
-    }))
-}
-
-fn launchctl(args: &[&OsStr]) -> Result<()> {
-    let out = call(LAUNCHCTL, args)?;
-    ensure!(
-        out.code == Some(0),
-        "launchctl {} failed: {}",
-        args[0].to_string_lossy(),
-        out.stderr.lines().next().unwrap_or("without a word")
-    );
-    Ok(())
-}
-
-/// One value of a plist, or `None` if it is not there.
-fn extract(plist: &Path, key: &str) -> Result<Option<String>> {
-    let args = ["-extract", key, "raw", "-o", "-"].map(OsStr::new);
-    let out = call(PLUTIL, &[&args[..], &[plist.as_os_str()]].concat())?;
-    let value = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
-    Ok((out.code == Some(0)).then(|| value.into()))
-}
-
-fn session_of(plist: &Path) -> Result<Session> {
-    // A file that cannot be read must not pass for one without the key.
-    ensure!(
-        extract(plist, "Label")?.is_some(),
-        "{} is damaged",
-        plist.display()
-    );
-    Ok(match extract(plist, "LimitLoadToSessionType")?.as_deref() {
-        Some("Background") => Session::Background,
-        _ => Session::Screen,
-    })
 }
 
 struct Output {
@@ -654,10 +917,6 @@ struct Output {
 }
 
 /// Runs a program of the system, with a time limit.
-fn call(program: &str, args: &[&OsStr]) -> Result<Output> {
-    call_within(Path::new(program), args, CALL_TIME)
-}
-
 fn call_within(program: &Path, args: &[&OsStr], limit: Duration) -> Result<Output> {
     let mut command = Command::new(program);
     command.args(args);
@@ -677,6 +936,8 @@ mod tests {
 
     use super::*;
 
+    const PLUTIL: &str = "/usr/bin/plutil";
+
     /// A test's agent, never the real label or folder, and a `jack` of its own.
     fn agent(root: &Path) -> Agent {
         let jack = root.join("tools & <more>");
@@ -684,7 +945,9 @@ mod tests {
         std::fs::write(jack.join("jack"), "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(jack.join("jack"), Permissions::from_mode(0o755)).unwrap();
         let label = format!("dev.jackpilot.test-{}", uuid::Uuid::new_v4().simple());
-        let mut agent = Agent::named(&label, root.join("agents"));
+        // None of these tests may ask launchd.
+        let launchctl = root.join("no-launchctl");
+        let mut agent = Agent::named(&label, root.join("agents"), launchctl, PLUTIL.into());
         agent.program = root.join("bin & <co>/jack-pilot");
         agent.state = root.join("state");
         agent.path = std::env::join_paths([&jack, Path::new("/usr/bin")]).unwrap();
@@ -697,7 +960,8 @@ mod tests {
         std::fs::write(&file, plist).unwrap();
         let run = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(OsStr::new).collect();
-            call(PLUTIL, &[&args[..], &[file.as_os_str()]].concat()).unwrap()
+            let args = [&args[..], &[file.as_os_str()]].concat();
+            call_within(Path::new(PLUTIL), &args, CALL_TIME).unwrap()
         };
         let lint = run(&["-lint"]);
         assert_eq!(lint.code, Some(0), "{}{}", lint.stdout, lint.stderr);

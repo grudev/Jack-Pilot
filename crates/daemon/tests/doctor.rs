@@ -1,5 +1,9 @@
-//! `jack-pilot doctor`: the built program with a home folder of its own, and the report with other programs in
-//! place of the system's.
+//! `jack-pilot doctor`: the built program with a home folder of its own, and the report as the library makes
+//! it.
+//!
+//! The built program gives each program that it starts, and the daemon, a short time. On a busy Mac that is
+//! not always enough, so what depends on it is only looked at in the report of the library, with a long
+//! limit: see [`checks`] and [`found`].
 
 mod common;
 
@@ -34,6 +38,22 @@ const IDS: [&str; 12] = [
     "vpn",
     "remote_login",
     "sleep",
+];
+
+/// The checks that start a program or wait for an answer.
+const TIMED: [&str; 7] = [
+    "macos",
+    "jack",
+    "daemon",
+    "listening",
+    "filevault",
+    "remote_login",
+    "sleep",
+];
+
+const MODEL: [(&str, &str); 2] = [
+    ("JACK_BASE_URL", "http://192.0.2.10"),
+    ("JACK_MODEL", "example"),
 ];
 
 type Checks = BTreeMap<String, Value>;
@@ -89,6 +109,11 @@ impl Fresh {
         command
     }
 
+    /// The same for the library.
+    fn library(&self, env: &[(&str, &str)]) -> doctor::Setup {
+        library(&self.root, self.home().join(".jack-pilot"), env)
+    }
+
     /// A state folder in the home folder, with these projects in its config.
     fn projects(&self, home: &Path, projects: Vec<PathBuf>) -> PathBuf {
         let dir = home.join(".jack-pilot");
@@ -117,9 +142,23 @@ fn output(command: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The checks of the JSON form, by their ids, with what holds for every report.
+/// What the built program finds, without the checks that its short limit can spoil: a test that asks for one
+/// of them fails always and not only on a busy Mac.
 fn checks(command: &mut Command) -> Checks {
-    let report: Value = serde_json::from_str(&output(command.arg("--json"))).unwrap();
+    let mut all = all_checks(&output(command.arg("--json")));
+    all.retain(|id, _| !TIMED.contains(&id.as_str()));
+    all
+}
+
+/// What the library finds with a long limit.
+fn found(mut setup: doctor::Setup) -> Checks {
+    assert!(setup.limit >= PATIENCE, "too short for a busy Mac");
+    all_checks(&doctor::report(&mut setup).json().unwrap())
+}
+
+/// The checks of the JSON form, by their ids, with what holds for every report.
+fn all_checks(json: &str) -> Checks {
+    let report: Value = serde_json::from_str(json).unwrap();
     assert_eq!(report["version"], 1);
     let checks = report["checks"].as_array().unwrap();
     let ids: Vec<_> = checks.iter().map(|c| c["id"].as_str().unwrap()).collect();
@@ -154,36 +193,48 @@ fn doctor_of(setup: &Setup) -> Command {
     setup.daemon_command("doctor", &[])
 }
 
+/// The same for the library.
+fn library_of(setup: &Setup) -> doctor::Setup {
+    library(&setup.root, setup.root.join("state"), &MODEL)
+}
+
+/// What `doctor` looks at with this folder's `alex` as the home folder and its `bin` as `PATH`, and with this
+/// environment. Nothing of the owner's Mac but the programs of the system.
+fn library(root: &Path, state: PathBuf, env: &[(&str, &str)]) -> doctor::Setup {
+    let mut setup = doctor::Setup::real(state).unwrap();
+    setup.home = Some(root.join("alex"));
+    setup.agents = root.join("alex/Library/LaunchAgents");
+    setup.env = env.iter().map(|(n, v)| (n.into(), v.into())).collect();
+    setup.jack = Some(root.join("bin/jack")).filter(|jack| jack.exists());
+    setup.limit = PATIENCE;
+    setup
+}
+
 #[test]
 fn doctor_works_with_nothing_set_up() {
     let mac = Fresh::new();
-    let found = checks(&mut mac.doctor());
-    for id in [
-        "jack",
-        "model_settings",
-        "key",
-        "projects",
-        "daemon",
-        "devices",
-    ] {
-        assert_eq!(state(&found, id), "attention", "{id}");
+    let wrong = ["model_settings", "key", "projects", "devices"];
+    let built = checks(&mut mac.doctor());
+    let all = found(mac.library(&[]));
+    for id in wrong {
+        assert_eq!(built[id], all[id], "{id}");
     }
-    assert!(text(&found, "model_settings").contains("JACK_BASE_URL and JACK_MODEL"));
-    assert_eq!(state(&found, "listening"), "not_needed");
+    for id in wrong.into_iter().chain(["jack", "daemon"]) {
+        assert_eq!(state(&all, id), "attention", "{id}");
+    }
+    assert!(text(&all, "model_settings").contains("JACK_BASE_URL and JACK_MODEL"));
+    assert_eq!(state(&all, "listening"), "not_needed");
 
     // With Jack and its settings, the first thing to do is to start the daemon once.
     script(&mac.root.join("bin/jack"), "echo 'jack 1.2.3'");
-    let mut command = mac.doctor();
-    command.env("JACK_BASE_URL", "http://192.0.2.10");
-    command.env("JACK_MODEL", "example");
-    let found = checks(&mut command);
-    assert_eq!(state(&found, "jack"), "ok");
-    assert_eq!(text(&found, "jack"), "Found jack 1.2.3.");
-    assert_eq!(state(&found, "model_settings"), "ok");
-    let first = IDS.iter().find(|id| found[**id].get("next").is_some());
+    let all = found(mac.library(&MODEL));
+    assert_eq!(state(&all, "jack"), "ok");
+    assert_eq!(text(&all, "jack"), "Found jack 1.2.3.");
+    assert_eq!(state(&all, "model_settings"), "ok");
+    let first = IDS.iter().find(|id| all[**id].get("next").is_some());
     // The checks before it can only speak of the system.
-    assert_eq!(first, Some(&"key"), "{found:?}");
-    let next = found["key"]["next"].as_str().unwrap();
+    assert_eq!(first, Some(&"key"), "{all:?}");
+    let next = all["key"]["next"].as_str().unwrap();
     assert!(next.contains("jack-pilot run"), "{next}");
 
     // Only spaces are no value.
@@ -194,12 +245,18 @@ fn doctor_works_with_nothing_set_up() {
     let found = checks(&mut command);
     assert!(text(&found, "model_settings").starts_with("Missing here: JACK_BASE_URL;"));
 
-    let shown = output(&mut mac.doctor());
-    for line in ["Jack: ok", "Daemon: needs attention", "  Next: "] {
-        assert!(shown.contains(line), "{shown}");
+    let library = doctor::report(&mut mac.library(&[])).text();
+    assert!(library.contains("Jack: ok"), "{library}");
+    for shown in [library, output(&mut mac.doctor())] {
+        for line in [
+            "Daemon: needs attention",
+            "  Next: ",
+            "Listening addresses: not needed",
+        ] {
+            assert!(shown.contains(line), "{shown}");
+        }
+        assert!(!shown.contains('\u{1b}'), "{shown}");
     }
-    assert!(shown.contains("Listening addresses: not needed"), "{shown}");
-    assert!(!shown.contains('\u{1b}'), "{shown}");
     assert!(!mac.home().join(".jack-pilot").exists());
     assert!(!mac.home().join("Library").exists());
 }
@@ -215,7 +272,11 @@ async fn doctor_works_with_the_daemon_stopped() {
     devices.add(phone).unwrap();
     drop(devices);
 
-    let found = checks(&mut doctor_of(&setup));
+    let built = checks(&mut doctor_of(&setup));
+    let found = found(library_of(&setup));
+    for id in ["model_settings", "key", "projects", "devices"] {
+        assert_eq!(built[id], found[id], "{id}");
+    }
     for id in ["jack", "model_settings", "key", "projects", "devices"] {
         assert_eq!(state(&found, id), "ok", "{id}: {found:?}");
     }
@@ -233,7 +294,7 @@ async fn doctor_works_with_the_daemon_stopped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn doctor_sees_a_running_daemon() {
     let setup = Setup::new(json!([])).await;
-    let found = checks(&mut doctor_of(&setup));
+    let found = found(library_of(&setup));
     assert_eq!(state(&found, "daemon"), "ok", "{found:?}");
     assert_eq!(state(&found, "listening"), "ok", "{found:?}");
     assert_eq!(
@@ -352,19 +413,30 @@ fn doctor_shows_no_secret_in_either_format() {
         mode(&dir.join(name), 0o600);
     }
     // A version that names the home folder, further on than the text is cut.
-    script(&mac.root.join("bin/jack"), "echo \"jack 1.0 $HOME/x\"");
+    let jack = mac.root.join("bin/jack");
+    script(&jack, &format!("echo 'jack 1.0 {}/x'", home.display()));
+    // The first start of a new file takes longest, and the built program does not wait long.
+    assert!(Command::new(&jack).status().unwrap().success());
 
+    let env = [
+        ("JACK_BASE_URL", "http://Fe0aUi-model-server"),
+        ("JACK_API_KEY", "Jo2tMz-api-key"),
+        ("JACK_MODEL", "Ck6yPs-model-name"),
+    ];
     let command = || {
         let mut command = mac.doctor();
-        command
-            .env("HOME", &home)
-            .env("JACK_BASE_URL", "http://Fe0aUi-model-server")
-            .env("JACK_API_KEY", "Jo2tMz-api-key")
-            .env("JACK_MODEL", "Ck6yPs-model-name");
+        command.env("HOME", &home).envs(env);
         command
     };
+    let library = || {
+        let mut setup = mac.library(&env);
+        setup.state = dir.clone();
+        setup.home = Some(home.clone());
+        setup.agents = home.join("Library/LaunchAgents");
+        setup
+    };
     // Each file was looked at.
-    let found = checks(&mut command());
+    let found = found(library());
     assert_eq!(text(&found, "jack"), "Found jack 1.0 ~/x.");
     assert_eq!(
         text(&found, "projects"),
@@ -392,8 +464,9 @@ fn doctor_shows_no_secret_in_either_format() {
         home.to_str().unwrap(),
     ]
     .map(String::from);
-    let json = output(command().arg("--json"));
-    let plain = output(&mut command());
+    let report = doctor::report(&mut library());
+    let json = output(command().arg("--json")) + &report.json().unwrap();
+    let plain = output(&mut command()) + &report.text();
     for secret in &secrets {
         let chars: Vec<char> = secret.chars().collect();
         for part in chars.windows(8) {
@@ -521,16 +594,35 @@ fn setup_with(mac: &Fresh, program: &Path, limit: u64) -> doctor::Setup {
     setup
 }
 
+/// A `jack` that takes longer than the built program waits, as a new one does on a busy Mac.
+#[test]
+fn doctor_tests_do_not_depend_on_the_load() {
+    let mac = Fresh::new();
+    let jack = mac.root.join("bin/jack");
+    script(&jack, "/bin/sleep 6\necho 'jack 1.2.3'");
+    let (built, all) = thread::scope(|scope| {
+        let built = scope.spawn(|| checks(&mut mac.doctor()));
+        let all = found(mac.library(&MODEL));
+        (built.join().unwrap(), all)
+    });
+    assert_eq!(text(&all, "jack"), "Found jack 1.2.3.");
+    // Nobody can ask the built program for what depends on the time.
+    for id in TIMED {
+        assert!(!built.contains_key(id), "{id}");
+    }
+    assert_eq!(built.len() + TIMED.len(), IDS.len());
+}
+
 #[test]
 fn doctor_a_program_that_hangs_ends_in_time() {
     let mac = Fresh::new();
     let hangs = mac.root.join("bin/jack");
     // A child of its own, which holds the pipes too.
     script(&hangs, "/bin/sleep 1000\n:");
-    // The real program, with the real limit.
+    // The real program, with the real limit, which is what this is about.
     let (done, ended) = mpsc::channel();
     let mut command = mac.doctor();
-    thread::spawn(move || done.send(checks(&mut command)));
+    thread::spawn(move || done.send(all_checks(&output(command.arg("--json")))));
     let found = ended.recv_timeout(PATIENCE).expect("it does not end");
     assert_eq!(text(&found, "jack"), "This could not be checked.");
     assert_eq!(state(&found, "jack"), "attention");
