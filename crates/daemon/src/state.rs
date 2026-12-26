@@ -255,18 +255,8 @@ impl Drop for Folder {
 
 impl Folder {
     fn open(dir: &Path) -> Result<Self> {
-        // Without a trailing slash: with one, the system would follow a symlink.
-        let path: PathBuf = std::path::absolute(dir)?.components().collect();
-        let mut options = OpenOptions::new();
-        options.read(true);
-        let handle = match open_checked(&path, &mut options, libc::O_DIRECTORY)? {
-            Some(handle) => handle,
-            None => {
-                create_private_dir(&path)?;
-                open_checked(&path, &mut options, libc::O_DIRECTORY)?
-                    .with_context(|| format!("{} disappeared", path.display()))?
-            }
-        };
+        let (path, handle) =
+            open_dir(dir, true)?.with_context(|| format!("{} disappeared", dir.display()))?;
 
         match handle.try_lock() {
             Ok(()) => Ok(Self { path, handle }),
@@ -433,7 +423,7 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], path: &Path) -> Result<T> {
 }
 
 /// Far more than any file of the daemon has.
-const MOST_TO_LOOK_AT: u64 = 1 << 20;
+pub(crate) const MOST_TO_LOOK_AT: u64 = 1 << 20;
 
 /// Reads a JSON file of a state folder for who only looks: the folder is not opened as [`State`] does it,
 /// so nothing is created, repaired, locked or kept out of backups. `None` if there is no such file.
@@ -498,6 +488,29 @@ fn is_leftover(name: &str) -> bool {
             .iter()
             .any(|file| file.split_once('.').is_some_and(|(s, _)| s == stem));
     ours && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Opens a state folder without locking it, and returns its full path too. `None` if it does not exist and
+/// is not to be created either.
+pub(crate) fn open_dir(dir: &Path, create: bool) -> Result<Option<(PathBuf, File)>> {
+    // Without a trailing slash: with one, the system would follow a symlink.
+    let path: PathBuf = std::path::absolute(dir)?.components().collect();
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let mut handle = open_checked(&path, &mut options, libc::O_DIRECTORY)?;
+    if handle.is_none() && create {
+        create_private_dir(&path)?;
+        handle = open_checked(&path, &mut options, libc::O_DIRECTORY)?;
+    }
+    Ok(handle.map(|handle| (path, handle)))
+}
+
+/// Opens a file that exists only to be locked. `None` if it does not exist and is not to be created either.
+pub(crate) fn open_lock(path: &Path, create: bool) -> Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(create).mode(0o600);
+    let file = open_checked(path, &mut options, 0)?;
+    file.map(|file| only_one_file(file, path)).transpose()
 }
 
 /// Open a file or folder of ours, without following a symlink. `None` if it does not exist.
