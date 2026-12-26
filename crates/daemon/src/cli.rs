@@ -1,6 +1,6 @@
 //! The command line.
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, OsStr};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -169,8 +169,12 @@ fn run(dir: &Path) -> Result<()> {
 /// The first `jack` in `PATH`. A relative entry does not count: it would mean another folder for each
 /// place from which the daemon is started.
 fn find_jack() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let programs = std::env::split_paths(&path).map(|dir| dir.join("jack"));
+    find_jack_in(&std::env::var_os("PATH")?)
+}
+
+/// [`find_jack`] with a `PATH` of the caller's choice.
+pub(crate) fn find_jack_in(path: &OsStr) -> Option<PathBuf> {
+    let programs = std::env::split_paths(path).map(|dir| dir.join("jack"));
     let mut programs = programs.filter(|program| program.is_absolute());
     programs.find(|program| {
         let meta = std::fs::metadata(program);

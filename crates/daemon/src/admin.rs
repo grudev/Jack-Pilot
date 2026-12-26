@@ -487,6 +487,30 @@ pub(crate) fn ask(dir: &Path, request: &Request) -> Result<Reply> {
     }
 }
 
+/// Whether a daemon answers on the socket of this folder. Unlike [`ask`] this never opens or locks the
+/// state and creates nothing, so it cannot answer in the daemon's place or keep one from starting.
+pub(crate) fn daemon_answers(dir: &Path, limit: Duration) -> bool {
+    let answers = || -> Result<bool> {
+        let path = socket_path(&same_path(dir)?)?;
+        let mut stream = UnixStream::connect(path)?;
+        ensure!(is_user(&stream, this_user()), "another user's daemon");
+        // A limit of nothing is refused.
+        let limit = limit.max(Duration::from_millis(1));
+        stream.set_write_timeout(Some(limit))?;
+        stream.set_read_timeout(Some(limit))?;
+        stream.write_all(&encode(&Request::Devices)?)?;
+        let mut line = Vec::new();
+        BufReader::new(stream)
+            .take(MAX_REPLY)
+            .read_until(b'\n', &mut line)?;
+        Ok(matches!(
+            serde_json::from_slice(&line)?,
+            Reply::Devices { .. }
+        ))
+    };
+    answers().unwrap_or(false)
+}
+
 /// As `State` does it, so that both find the same socket.
 fn same_path(dir: &Path) -> Result<PathBuf> {
     Ok(std::path::absolute(dir)?.components().collect())
@@ -603,6 +627,7 @@ fn converse(mut stream: UnixStream, request: &Request) -> Result<Reply> {
 mod tests {
     use super::*;
     use crate::state::tests::{open, private_tempdir, refusal};
+    use crate::state::NO_BACKUP_MARK;
 
     fn device(n: u8, name: &str) -> Device {
         Device::new(Fingerprint([n; 32]), name.into(), "alex".into())
@@ -732,6 +757,41 @@ mod tests {
             _ => panic!("it must go on"),
         }
         admin.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn launchd_check_says_no_without_a_daemon() {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let tmp = private_tempdir();
+        // So that `ask` below starts no `tmutil`.
+        let marked = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"])
+            .arg(tmp.path())
+            .status()
+            .unwrap();
+        assert!(marked.success());
+        drop(open(tmp.path()).unwrap());
+        // `ask` answers here by itself, so it cannot tell whether a daemon runs.
+        let asked = ask(tmp.path(), &Request::Devices);
+        assert!(matches!(asked, Ok(Reply::Devices { .. })));
+        assert!(!daemon_answers(tmp.path(), LIMIT));
+        let missing = tmp.path().join("none");
+        assert!(!daemon_answers(&missing, LIMIT));
+        assert!(!missing.exists());
+
+        // Somebody holds the lock, and there is no socket.
+        let state = open(tmp.path()).unwrap();
+        let begin = Instant::now();
+        assert!(!daemon_answers(tmp.path(), LIMIT));
+        assert!(begin.elapsed() < LIMIT);
+
+        let socket = Socket::bind(&state).unwrap();
+        // A socket that does not listen yet, and then the daemon.
+        assert!(!daemon_answers(tmp.path(), LIMIT));
+        let admin = Admin::open(socket, &state, Live::default()).unwrap();
+        assert!(daemon_answers(tmp.path(), LIMIT));
+        admin.close().await;
+        assert!(!daemon_answers(tmp.path(), LIMIT));
     }
 
     #[test]

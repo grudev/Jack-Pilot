@@ -10,5 +10,6 @@ pub mod jack;
 pub mod net;
 mod pair;
 pub mod push;
+pub mod service;
 pub mod session;
 pub mod state;
