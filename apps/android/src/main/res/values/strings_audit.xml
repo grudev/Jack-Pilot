@@ -4,7 +4,7 @@
     <string name="audit_asking">Asking your Mac…</string>
     <string name="audit_newer">Newer entries</string>
     <string name="audit_try_again">Try again</string>
-    <string name="audit_no_page">These entries didn’t come from your Mac.</string>
+    <string name="audit_no_page">These entries couldn’t be loaded from your Mac.</string>
     <string name="audit_another_log">Your Mac’s log is another one now. It’s shown again from the newest entry.</string>
     <string name="audit_close">Close</string>
 

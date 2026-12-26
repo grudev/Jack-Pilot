@@ -71,6 +71,17 @@ fn open(real: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(flags).open(real)
 }
 
+/// Whether the folder is the home folder or above it, so that no session ever runs in it. Compared by
+/// identity too, because macOS shows the same folder under more than one real path.
+pub(super) fn holds_home(real: &Path, identity: Identity, home: &Path) -> io::Result<bool> {
+    for above in home.canonicalize()?.ancestors() {
+        if real == above || identity == Identity::from(&std::fs::metadata(above)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Accepts `folder` if it is in one of the `projects` and Jack trusts it. The projects are real paths, from
 /// when the daemon started: see `project.rs`.
 pub(super) fn check(
@@ -94,14 +105,10 @@ pub(super) fn check(
     let this = open.metadata().map_err(|e| not_allowed(&e.to_string()))?;
     let identity = Identity::from(&this);
     // Compared by identity too, because macOS shows the same folder under more than one real path.
-    let home = home
-        .canonicalize()
+    let too_high = holds_home(&real, identity, home)
         .map_err(|e| not_allowed(&format!("the home folder is unclear: {e}")))?;
-    for above in home.ancestors() {
-        let found = std::fs::metadata(above).map_err(|e| not_allowed(&e.to_string()))?;
-        if real == above || identity == Identity::from(&found) {
-            return Err(not_allowed("the home folder, or above it"));
-        }
+    if too_high {
+        return Err(not_allowed("the home folder, or above it"));
     }
     // A project was a real path once. If it leads to another place now, it must not stand for that one,
     // not even if that is a project too.

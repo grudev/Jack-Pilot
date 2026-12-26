@@ -449,6 +449,55 @@ fn doctor_shows_names_of_projects_and_no_paths() {
     );
 }
 
+#[test]
+fn doctor_never_advises_to_trust_a_home_folder() {
+    let mac = Fresh::new();
+    let home = mac.home();
+    let shop = mac.root.join("srv/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    trust(&home, std::slice::from_ref(&shop));
+    let cases = [
+        (vec![home.clone()], "~"),
+        (vec![mac.root.clone()], ""),
+        (vec![shop, home.clone()], "~"),
+    ];
+    for (listed, name) in cases {
+        mac.projects(&home, listed);
+        let found = checks(&mut mac.doctor());
+        assert_eq!(state(&found, "projects"), "attention");
+        let said = text(&found, "projects");
+        assert!(said.contains("cannot be a project"), "{said}");
+        assert!(said.ends_with(&format!("{name}.")), "{said}");
+        assert!(!said.contains("not trusted"), "{said}");
+        assert!(!said.contains(mac.root.to_str().unwrap()), "{said}");
+        let next = found["projects"]["next"].as_str().unwrap();
+        assert!(!next.contains("trust"), "{next}");
+        assert!(next.contains("folders inside it"), "{next}");
+    }
+}
+
+#[test]
+fn doctor_blames_the_folder_that_is_open_to_others() {
+    let mac = Fresh::new();
+    let dir = mac.projects(&mac.home(), Vec::new());
+    mode(&dir, 0o755);
+    let found = checks(&mut mac.doctor());
+    for id in ["projects", "vpn"] {
+        assert_eq!(state(&found, id), "attention", "{id}");
+        assert_eq!(text(&found, id), text(&found, "key"), "{id}");
+        assert_eq!(found[id]["next"], found["key"]["next"], "{id}");
+    }
+
+    // A config that is at fault itself is still named.
+    mode(&dir, 0o700);
+    std::fs::write(dir.join("config.json"), "{").unwrap();
+    let found = checks(&mut mac.doctor());
+    for id in ["projects", "vpn"] {
+        let next = found[id]["next"].as_str().unwrap();
+        assert!(next.contains("config.json"), "{id}: {next}");
+    }
+}
+
 /// The report with other programs in place of the system's, and nothing of the owner's Mac.
 fn setup_with(mac: &Fresh, program: &Path, limit: u64) -> doctor::Setup {
     let mut setup = doctor::Setup::real(mac.home().join(".jack-pilot")).unwrap();
@@ -460,6 +509,7 @@ fn setup_with(mac: &Fresh, program: &Path, limit: u64) -> doctor::Setup {
         &mut setup.fdesetup,
         &mut setup.pmset,
         &mut setup.launchctl,
+        &mut setup.plutil,
     ] {
         *slot = program.into();
     }

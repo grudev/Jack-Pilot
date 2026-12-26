@@ -50,6 +50,13 @@ pub(crate) fn find_projects(
     (found, missing)
 }
 
+/// Whether no session can ever run in the folder with this real path, because it is the home folder or above
+/// it.
+pub(crate) fn holds_home(real: &Path, home: &Path) -> io::Result<bool> {
+    let identity = folder::Identity::from(&std::fs::metadata(real)?);
+    folder::holds_home(real, identity, home)
+}
+
 /// Whether Jack trusts the folder with this real path, as it is checked before a session starts.
 pub(crate) fn is_trusted(real: &Path, home: &Path) -> bool {
     folder::check_trust(real, &folder::jack_config(home)).is_ok()

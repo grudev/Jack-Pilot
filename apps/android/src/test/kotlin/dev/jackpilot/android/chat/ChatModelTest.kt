@@ -7,6 +7,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import dev.jackpilot.android.R
 import dev.jackpilot.android.net.OnSay
 import dev.jackpilot.android.service.Answer
+import dev.jackpilot.android.ui.components.shown
 import dev.jackpilot.core.chat.ChatLog
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.chat.Excerpt
@@ -465,6 +466,22 @@ class ChatModelTest {
         val card = items.filterIsInstance<ChatItem.Lost>().single()
         assertEquals(expected, card.prompts.single().preview)
         assertEquals(expected, items.filterIsInstance<ChatItem.Pending>().single().text)
+
+        // Names stay strict: a device's name wherever it is shown, and the session's as the screen's title does.
+        val name = "pc $warning"
+        val strict = "pc \u26a0\\u{fe0f}"
+        val theirs = ChatRow.LostPrompt("p2", "hi", null, name, false)
+        session.rows = listOf(
+            ChatRow.Prompt("5.0", 0, "hi", null, name, false),
+            turnLost(theirs),
+            note("6.0", ChatRow.Kind.Asked(isQuestion = false, subject = "ls", by = name)),
+        )
+        session.waiting = emptyList()
+        val named = model(session).seen()
+        assertEquals(strict, named.filterIsInstance<ChatItem.Said>().single().name)
+        assertEquals(strict, named.filterIsInstance<ChatItem.Lost>().single().prompts.single().name)
+        assertEquals(listOf("ls", strict), named.filterIsInstance<ChatItem.Note>().single().args)
+        assertEquals(strict, shown(name))
 
         // The same, however the parts of a long text fall.
         for (cut in 0..written.length) {

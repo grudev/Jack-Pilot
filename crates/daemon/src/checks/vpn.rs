@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::path::Path;
 
 use super::{About, Check};
 use crate::admin::printable;
@@ -12,9 +13,9 @@ use crate::state::{may_listen_on, Listen};
 const ABOUT: About = About("vpn", "WireGuard");
 const GATEWAY: &str = "the gateway was not checked";
 
-pub(crate) fn vpn(listen: Option<&Listen>, present: Option<&[Present]>) -> Check {
+pub(crate) fn vpn(listen: Option<&Listen>, state: &Path, present: Option<&[Present]>) -> Check {
     let Some(listen) = listen else {
-        return ABOUT.unknown("Correct config.json in the state folder.");
+        return ABOUT.no_config(state);
     };
     let Some(present) = present else {
         return ABOUT.unknown("See the addresses of this Mac with `ifconfig`.");
@@ -65,11 +66,16 @@ pub(crate) fn vpn(listen: Option<&Listen>, present: Option<&[Present]>) -> Check
         );
     }
     let all: Vec<_> = configured.iter().collect();
-    let tunnelled = all.iter().any(|a| holds(a).iter().any(|i| is_tunnel(i)));
-    if tunnelled {
+    // An address of the local network may stand beside the tunnel's.
+    let tunnelled: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|a| holds(a).iter().any(|i| is_tunnel(i)))
+        .collect();
+    if !tunnelled.is_empty() {
         ABOUT.ok(format!(
             "A tunnel has the configured address {}; {GATEWAY}.",
-            join(&all)
+            join(&tunnelled)
         ))
     } else {
         ABOUT.attention(
@@ -109,7 +115,7 @@ mod tests {
                 addr: addr.parse().unwrap(),
             })
             .collect();
-        vpn(Some(&listen), Some(&present))
+        vpn(Some(&listen), Path::new("/"), Some(&present))
     }
 
     #[test]
@@ -140,5 +146,16 @@ mod tests {
         let elsewhere = look(&["192.168.0.10"], &[HOME]);
         assert_eq!(elsewhere.state, Outcome::Attention);
         assert!(elsewhere.text.starts_with("No tunnel has"));
+    }
+
+    #[test]
+    fn doctor_names_only_the_addresses_on_a_tunnel() {
+        let present = [("en0", "192.168.0.10"), ("utun4", "10.8.0.2")];
+        let both = look(&["192.168.0.10", "10.8.0.2"], &present);
+        assert_eq!(both.state, Outcome::Ok);
+        assert_eq!(
+            both.text,
+            "A tunnel has the configured address 10.8.0.2; the gateway was not checked."
+        );
     }
 }

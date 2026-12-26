@@ -13,6 +13,7 @@ mod remote_login;
 mod sleep;
 mod vpn;
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -75,6 +76,14 @@ impl About {
     /// For what could not be found out. `next` says how a person can.
     fn unknown(self, next: impl Into<String>) -> Check {
         self.attention("This could not be checked.", next)
+    }
+
+    /// For a check that needs `config.json`, which could not be read. The fault can be the folder's.
+    fn no_config(self, state: &Path) -> Check {
+        match key::is_private(state) {
+            Ok(false) => key::open_folder(self),
+            _ => self.unknown("Correct config.json in the state folder."),
+        }
     }
 
     fn check(self, state: Outcome, text: String, next: Option<String>) -> Check {
