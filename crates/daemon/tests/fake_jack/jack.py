@@ -11,7 +11,9 @@ for the first Jack of a session, and `resumed` for every later one. With a text 
 writes that to standard error and ends at once. With true as `saves_at_end`, the first one saves the
 conversation when SIGTERM ends it, also in the middle of a turn. `init` changes the message at the start of
 each Jack: an object has fields that replace its own, or remove them with null, a text is a line in its
-place, and with false there is none. `init_after` is how many seconds each Jack waits before it. The steps:
+place, and with false there is none. `init_after` is how many seconds each Jack waits before it. With a
+number as `server`, each Jack first starts a command like an MCP server: it runs this many seconds in its own
+session, ignores SIGTERM, and its number is added to `servers` beside the script. The steps:
 
   {"say": "text"}         a message with this text
   {"many": 1000}          this many messages, with their numbers from 0 on as text
@@ -73,6 +75,18 @@ def open_files():
         except OSError:
             pass
     return found
+
+
+def serve(seconds):
+    null = subprocess.DEVNULL
+    # The new process keeps what its parent ignores.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    server = subprocess.Popen(
+        ["/bin/sleep", str(seconds)], stdin=null, stdout=null, stderr=null, start_new_session=True
+    )
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    with open(os.path.join(HERE, "servers"), "a") as file:
+        file.write(f"{server.pid}\n")
 
 
 def play(steps):
@@ -141,6 +155,8 @@ def session(args, files):
     if isinstance(script, dict):
         first_init = script.get("init", {})
         init_after = script.get("init_after", 0)
+        if "server" in script:
+            serve(script["server"])
         saves_at_end = not later and script.get("saves_at_end", False)
         if later and "fails" in script:
             sys.exit(script["fails"])

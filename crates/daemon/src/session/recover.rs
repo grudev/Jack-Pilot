@@ -22,7 +22,7 @@ use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::identity::write_private;
 use serde::{Deserialize, Serialize};
 
-use super::children::{self, Family, Leftover};
+use super::children::{self, Family, Leftover, Now};
 use super::{folder, log};
 use crate::state;
 
@@ -69,18 +69,15 @@ impl Note {
     /// Whether this Jack still runs. An error means that it is not certain.
     fn runs(&self) -> Result<bool> {
         let pid = self.pid;
-        let found = children::find(pid);
-        let found = found.with_context(|| format!("cannot look for process {pid}"))?;
-        let Some(process) = found.filter(|p| p.started == self.started) else {
-            return Ok(false);
-        };
-        ensure!(
-            process.program == self.program,
-            "process {pid} is as old as the last Jack of this session, but it is {:?} and not {:?}",
-            process.program,
-            self.program
-        );
-        Ok(true)
+        match children::now(pid, self.started, &self.program) {
+            Now::Same => Ok(true),
+            Now::Gone => Ok(false),
+            Now::Another(program) => bail!(
+                "process {pid} is as old as the last Jack of this session, but it is {program:?} and not {:?}",
+                self.program
+            ),
+            Now::Unknown(e) => Err(e).with_context(|| format!("cannot look for process {pid}")),
+        }
     }
 }
 

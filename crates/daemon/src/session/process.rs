@@ -54,7 +54,8 @@ pub(super) const REPLACED: i32 = libc::ESTALE;
 pub struct Times {
     /// From Jack's start to its first message. Jack writes it only when its MCP servers have answered, and
     /// one that has to be downloaded first can take a minute. A client waits two minutes for its answer,
-    /// and the checks before the start and the end of a Jack that says nothing need a part of that.
+    /// and the checks before the start and the end of a Jack that says nothing, with what it had started,
+    /// need a part of that.
     pub first: Duration,
     /// From closing standard input to SIGTERM.
     pub close: Duration,
@@ -140,7 +141,8 @@ pub struct End {
     /// `None` only if the system did not tell.
     pub status: Option<ExitStatus>,
     /// Processes that Jack started and that still run. Nobody stops them: some are meant to go on, and
-    /// other sessions may use them. After a crash, those that started just before it can be missing.
+    /// other sessions may use them. After a crash, those that started just before it can be missing. Only
+    /// what a refused start leaves behind is ended, see `children.rs`.
     pub leftovers: Vec<Leftover>,
 }
 
@@ -175,6 +177,11 @@ pub(super) enum Failed {
         /// For the log on this Mac.
         why: String,
     },
+    /// It did not say its first message in time.
+    Silent {
+        /// For the log on this Mac.
+        why: String,
+    },
 }
 
 impl From<std::io::Error> for Failed {
@@ -198,6 +205,9 @@ impl Failed {
                 version,
                 why: format!("{why}; it said: {said}"),
             },
+            Self::Silent { why } => Self::Silent {
+                why: format!("{why}; it said: {said}"),
+            },
         }
     }
 }
@@ -210,8 +220,9 @@ pub(super) struct Process {
 
 impl Process {
     /// Fails with [`REPLACED`] if the command's folder is not `folder`. What Jack writes goes to `log`,
-    /// after `started`. `dir` is the own folder of the session `id`. After an error Jack does not run, and
-    /// nothing is in the log.
+    /// after `started`. `dir` is the own folder of the session `id`. After an error Jack does not run,
+    /// and nothing is in the log. What Jack had started is ended or named in the log on this Mac, if it was
+    /// seen while Jack ran. One that starts between the last look and Jack's end is missed.
     ///
     /// Returns when Jack has said its first message and the daemon understands it, so no prompt gets to
     /// one that was not checked. One that ends by itself without a message is a session that has ended.
@@ -259,10 +270,12 @@ impl Process {
         let tail = Tail::default();
         let mut stderr = tokio::spawn(keep_tail(stderr, tail.clone()));
         let mut lines = Lines::new(stdout, LINE_LIMIT);
+        let mut family = Family::new(pid);
         let mut begin = || {
             // First, so that the next daemon finds this Jack if this one dies while it waits.
             recover::write_down(dir, pid)?;
-            let first = runtime.block_on(first_message(&mut child, &mut lines, &times, id))?;
+            let first = first_message(&mut child, &mut lines, &mut family, &times, id);
+            let first = runtime.block_on(first)?;
             if first.is_some() {
                 // If `jack` is a script, it can have become another program since its start. Now it is the
                 // one that stays.
@@ -276,12 +289,15 @@ impl Process {
             Ok(ready) => ready,
             Err(failed) => {
                 drop(stdin);
-                runtime.block_on(async {
-                    // It has no prompt, so there is nothing that it would have to finish.
-                    let mut family = Family::new(pid);
-                    let _ = end(&mut child, &mut family, None, times.term, times.term).await;
-                    let _ = timeout(times.settle, &mut stderr).await;
-                });
+                // It has no prompt, so there is nothing that it would have to finish.
+                let ended = end(&mut child, &mut family, None, times.term, times.term);
+                let _ = runtime.block_on(ended);
+                family.look_without_jack();
+                for line in family.end(times.term) {
+                    note(&format!("after the refused start of session {id}: {line}"));
+                }
+                // Last, because one of those can hold the pipe.
+                let _ = runtime.block_on(async { timeout(times.settle, &mut stderr).await });
                 let failed: Failed = failed;
                 return Err(failed.with(&shorten(&text(&tail))));
             }
@@ -531,22 +547,30 @@ fn parse(line: Vec<u8>, bytes: usize) -> (Line, Effect) {
     (Line::Message(text.trim().into()), effect)
 }
 
-/// Waits for Jack's first message. `None` if Jack ended by itself and said nothing.
+/// Waits for Jack's first message. `None` if Jack ended by itself and said nothing. Meanwhile it looks for
+/// what Jack starts, its MCP servers first of all.
 async fn first_message(
     child: &mut Child,
     lines: &mut Lines<ChildStdout>,
+    family: &mut Family,
     times: &Times,
     session: Uuid,
 ) -> Result<Option<String>, Failed> {
+    let mut look = interval(times.look);
+    look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let first = async {
         let line = {
             let line = lines.next();
             tokio::pin!(line);
-            tokio::select! {
-                biased;
-                line = &mut line => line,
-                // A process that it started can hold the pipe, and then there is no end to read.
-                _ = child.wait() => timeout(times.settle, line).await.ok().flatten(),
+            loop {
+                tokio::select! {
+                    biased;
+                    line = &mut line => break line,
+                    // A process that it started can hold the pipe, and then there is no end to read. And no
+                    // more looks, because the number is not Jack's any more.
+                    _ = child.wait() => break timeout(times.settle, line).await.ok().flatten(),
+                    _ = look.tick() => family.look(),
+                }
             }
         };
         if line.is_none() {
@@ -563,7 +587,7 @@ async fn first_message(
                  because Jack waits for those first",
                 times.first
             );
-            Err(not_supported(None, why))
+            Err(Failed::Silent { why })
         }
         Ok(None) => Ok(None),
         Ok(Some((Line::Message(first), _))) => match version::check(&first, session) {
@@ -730,7 +754,10 @@ async fn wait(
 ) -> Option<std::io::Result<ExitStatus>> {
     let deadline = Instant::now() + patience;
     loop {
-        family.look();
+        // No number means that its end was seen already, and then the number may be another one's.
+        if child.id().is_some() {
+            family.look();
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         match timeout(left.min(LOOK_WHILE_ENDING), child.wait()).await {
             Ok(status) => return Some(status),

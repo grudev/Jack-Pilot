@@ -1,7 +1,10 @@
 //! In which folders a session may run.
 
+use std::ffi::{CStr, OsStr};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind::NotFound};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -73,13 +76,31 @@ fn open(real: &Path) -> io::Result<File> {
 
 /// Whether the folder is the home folder or above it, so that no session ever runs in it. Compared by
 /// identity too, because macOS shows the same folder under more than one real path.
+///
+/// There is more than one way up from the home folder. `/Users` is a firmlink into the volume that macOS
+/// mounts at `/System/Volumes/Data`, so that folder is above the home folder too, and nothing in the real
+/// path says so. An error means that one of the ways is not known.
 pub(super) fn holds_home(real: &Path, identity: Identity, home: &Path) -> io::Result<bool> {
-    for above in home.canonicalize()?.ancestors() {
+    let home = home.canonicalize()?;
+    let on_its_volume = without_firmlinks(&File::open(&home)?)?;
+    for above in home.ancestors().chain(on_its_volume.ancestors()) {
         if real == above || identity == Identity::from(&std::fs::metadata(above)?) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The path of an open folder that goes through the volumes as they are mounted.
+fn without_firmlinks(folder: &File) -> io::Result<PathBuf> {
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    let buffer = path.as_mut_ptr();
+    // SAFETY: the call writes at most `PATH_MAX` bytes, and the buffer has that many.
+    if unsafe { libc::fcntl(folder.as_raw_fd(), libc::F_GETPATH_NOFIRMLINK, buffer) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
+    Ok(OsStr::from_bytes(path.to_bytes()).into())
 }
 
 /// Accepts `folder` if it is in one of the `projects` and Jack trusts it. The projects are real paths, from
@@ -319,9 +340,61 @@ mod tests {
             let answer = place.check(folder, &above);
             assert_eq!(answer, Err(ErrorKind::FolderNotAllowed), "{folder:?}");
         }
-        // Below it, a listed home folder counts like any other.
+        // Under a name that no way up from the home folder has, only the identity tells what it is.
+        for folder in above {
+            let identity = Identity::from(&std::fs::metadata(folder).unwrap());
+            let other_name = Path::new("/another/name");
+            let found = holds_home(other_name, identity, &place.home);
+            assert!(found.unwrap(), "{folder:?}");
+        }
+        // This check only compares with the list. That a listed home folder is no project is up to
+        // `project.rs`.
         place.trust(&[&place.shop]);
         assert!(place.check(&place.shop, &[&place.home]).is_ok());
+    }
+
+    /// With the real home folder, because only that is behind a firmlink on every Mac. Reads only.
+    #[test]
+    fn no_folder_above_the_home_folder_holds_a_session() {
+        let home = std::env::home_dir().unwrap();
+        let config = home.join(".jack");
+        let refusal = |folder: &Path| {
+            let projects = [folder.canonicalize().unwrap()];
+            let refused = check(folder, &projects, &home, &config).unwrap_err();
+            assert_eq!(refused.kind, ErrorKind::FolderNotAllowed, "{folder:?}");
+            refused.detail().to_string()
+        };
+        let mut above: Vec<PathBuf> = ["/System/Volumes/Data", "/System/Volumes", "/", "/Users"]
+            .map(PathBuf::from)
+            .into();
+        above.push(home.clone());
+        // The home folder by its other name.
+        above.push(without_firmlinks(&File::open(&home).unwrap()).unwrap());
+        for folder in above {
+            let why = refusal(&folder);
+            // And not for another reason, such as a missing trust.
+            assert!(why.ends_with("the home folder, or above it"), "{why}");
+        }
+
+        // Beside the ways to it, nothing is refused for this reason.
+        for folder in ["/Applications", "/System/Library", "/usr"] {
+            let folder = Path::new(folder);
+            let identity = Identity::from(&std::fs::metadata(folder).unwrap());
+            assert!(!holds_home(folder, identity, &home).unwrap(), "{folder:?}");
+        }
+    }
+
+    #[test]
+    fn an_unclear_home_folder_allows_no_session() {
+        let place = Place::new();
+        place.trust(&[&place.shop]);
+        assert!(place.check(&place.shop, &[&place.shop]).is_ok());
+        let missing = place.root.join("missing");
+        let config = place.home.join(".jack");
+        let projects = std::slice::from_ref(&place.shop);
+        let refused = check(&place.shop, projects, &missing, &config).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::FolderNotAllowed);
+        assert!(refused.detail().contains("the home folder is unclear"));
     }
 
     #[test]

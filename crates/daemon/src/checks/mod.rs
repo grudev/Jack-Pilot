@@ -1,6 +1,7 @@
 //! The checks of `doctor`, one file for each subject. A check only reads, never asks for a password, and
-//! writes no secret, key, path of the user or value from a setting. What somebody else wrote goes through
-//! `printable`.
+//! writes no secret, no key and no path of the home folder. From `config.json` it writes the addresses to
+//! listen on and the names of the project folders. Of the model settings it writes which are missing, and
+//! never a value. What somebody else wrote goes through `printable`.
 
 mod daemon;
 mod devices;

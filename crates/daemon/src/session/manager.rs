@@ -478,6 +478,10 @@ impl Manager {
                 ));
                 e
             }
+            Failed::Silent { why } => {
+                note(&format!("the Jack of session {id} was stopped: {why}"));
+                Error::new(ErrorKind::JackSilent, why)
+            }
         })
     }
 

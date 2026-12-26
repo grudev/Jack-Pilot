@@ -22,7 +22,7 @@ use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 
 use super::tests::{
     again, begins_with, frames, jacks, runs, turn_is_over, unsupported, wait_for, within, Setup,
-    CHILD_DIR, TIMES,
+    CHILD_DIR, SILENT, TIMES,
 };
 use super::{serve, Error, Session, Times};
 use crate::devices::Device;
@@ -833,7 +833,11 @@ async fn contract_a_refused_resume_leaves_the_session_as_it_was() {
     };
 
     let other = json!({ "session_id": null, "jack_code_version": "jack 9.0.0" });
-    for (init, version) in [(other, "jack 9.0.0"), (json!(false), "jack 1.2.3")] {
+    let expected = [
+        (other, unsupported("jack 9.0.0")),
+        (json!(false), SILENT.into()),
+    ];
+    for (init, text) in expected {
         let silent = init == json!(false);
         plays(begins_with(&init));
         let ran = jacks(&daemon.setup).len();
@@ -850,7 +854,7 @@ async fn contract_a_refused_resume_leaves_the_session_as_it_was() {
             assert!(!resumed.is_finished());
         }
         let refused = within(resumed).await.unwrap().map(|_| ()).unwrap_err();
-        assert_eq!(refused.to_string(), unsupported(version));
+        assert_eq!(refused.to_string(), text);
         let jacks = jacks(&daemon.setup);
         assert_eq!(jacks.len(), ran + 1);
         assert!(!runs(jacks[ran]));

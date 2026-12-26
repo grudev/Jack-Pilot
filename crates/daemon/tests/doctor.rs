@@ -460,6 +460,9 @@ fn doctor_never_advises_to_trust_a_home_folder() {
         (vec![home.clone()], "~"),
         (vec![mac.root.clone()], ""),
         (vec![shop, home.clone()], "~"),
+        // Above every home folder on this Mac, the second one only by way of a firmlink.
+        (vec!["/".into()], "/"),
+        (vec!["/System/Volumes/Data".into()], "Data"),
     ];
     for (listed, name) in cases {
         mac.projects(&home, listed);
