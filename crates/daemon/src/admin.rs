@@ -12,6 +12,7 @@
 
 use std::fs::{File, Permissions, TryLockError};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixSocket};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{spawn_blocking, JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
@@ -61,6 +62,8 @@ const STOP_TIME: Duration = Duration::from_secs(1);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Request {
     Devices,
+    /// Where the daemon listens now. It only reads.
+    Status,
     Revoke {
         /// A name, or a fingerprint in its short or its full form.
         device: String,
@@ -82,6 +85,9 @@ pub(crate) struct Answer {
 pub(crate) enum Reply {
     Devices {
         devices: Vec<Listed>,
+    },
+    Status {
+        listening: Vec<SocketAddr>,
     },
     Revoked {
         device: Listed,
@@ -152,14 +158,20 @@ struct Desk {
     audit: Audit,
     /// `None` without a daemon.
     live: Option<Live>,
+    /// Where the daemon listens now. `None` without a daemon.
+    listening: Option<Listening>,
 }
 
+/// The addresses of the open entrance, as they change.
+type Listening = watch::Receiver<Vec<SocketAddr>>;
+
 impl Desk {
-    fn new(state: &State, live: Option<Live>) -> Self {
+    fn new(state: &State, live: Option<Live>, listening: Option<Listening>) -> Self {
         Self {
             devices: state.devices(),
             audit: state.audit(),
             live,
+            listening,
         }
     }
 
@@ -168,6 +180,14 @@ impl Desk {
         match request {
             Request::Devices => Reply::Devices {
                 devices: self.listed(self.devices.list()),
+            },
+            Request::Status => match &self.listening {
+                Some(listening) => Reply::Status {
+                    listening: listening.borrow().clone(),
+                },
+                None => Reply::Failed {
+                    reason: "no daemon runs".into(),
+                },
             },
             Request::Revoke { device } => self.revoke(device),
             Request::Pair => Reply::Failed {
@@ -317,17 +337,23 @@ pub(crate) struct Admin {
 }
 
 impl Admin {
-    pub fn open(socket: Socket, state: &State, live: Live) -> Result<Self> {
-        Self::open_for(this_user(), socket, state, live)
+    pub fn open(socket: Socket, state: &State, live: Live, listening: Listening) -> Result<Self> {
+        Self::open_for(this_user(), socket, state, live, listening)
     }
 
     /// Only `user` gets an answer. It is an argument because a test cannot be somebody else.
-    fn open_for(user: u32, socket: Socket, state: &State, live: Live) -> Result<Self> {
+    fn open_for(
+        user: u32,
+        socket: Socket,
+        state: &State,
+        live: Live,
+        listening: Listening,
+    ) -> Result<Self> {
         let Socket { socket, file } = socket;
         let listener = socket
             .listen(MAX_TALKS as u32)
             .with_context(|| format!("cannot listen on {}", file.0.display()))?;
-        let desk = Desk::new(state, Some(live));
+        let desk = Desk::new(state, Some(live), Some(listening));
         let pairs = Arc::new(Pairs::new(state)?);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(serve(listener, file, desk, pairs, user, stopped));
@@ -479,12 +505,46 @@ pub(crate) fn ask(dir: &Path, request: &Request) -> Result<Reply> {
             );
         }
         if let Some(state) = try_open(&dir)? {
-            return Ok(Desk::new(&state, None).answer(request));
+            return Ok(Desk::new(&state, None, None).answer(request));
         }
         if let Some(stream) = connect(&dir, deadline)? {
             return converse(stream, request);
         }
     }
+}
+
+/// Whether a daemon answers on the socket of this folder. Unlike [`ask`] this never opens or locks the
+/// state and creates nothing, so it cannot answer in the daemon's place or keep one from starting.
+pub(crate) fn daemon_answers(dir: &Path, limit: Duration) -> bool {
+    let reply = ask_running(dir, &Request::Devices, limit);
+    matches!(reply, Ok(Reply::Devices { .. }))
+}
+
+/// Where the daemon of this folder listens, asked like [`daemon_answers`]. `None` if none answers, and
+/// `Some(None)` if one does that does not know the question, because it is older than this program.
+pub(crate) fn daemon_status(dir: &Path, limit: Duration) -> Option<Option<Vec<SocketAddr>>> {
+    match ask_running(dir, &Request::Status, limit) {
+        Ok(Reply::Status { listening }) => Some(Some(listening)),
+        Ok(Reply::Failed { .. }) => Some(None),
+        _ => None,
+    }
+}
+
+/// One question to a daemon that runs, and nothing else.
+fn ask_running(dir: &Path, request: &Request, limit: Duration) -> Result<Reply> {
+    let path = socket_path(&same_path(dir)?)?;
+    let mut stream = UnixStream::connect(path)?;
+    ensure!(is_user(&stream, this_user()), "another user's daemon");
+    // A limit of nothing is refused.
+    let limit = limit.max(Duration::from_millis(1));
+    stream.set_write_timeout(Some(limit))?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.write_all(&encode(request)?)?;
+    let mut line = Vec::new();
+    BufReader::new(stream)
+        .take(MAX_REPLY)
+        .read_until(b'\n', &mut line)?;
+    Ok(serde_json::from_slice(&line)?)
 }
 
 /// As `State` does it, so that both find the same socket.
@@ -592,7 +652,7 @@ fn converse(mut stream: UnixStream, request: &Request) -> Result<Reply> {
         Ok(serde_json::from_slice(&line_back)?)
     };
     exchange().context(match request {
-        Request::Devices | Request::Pair => "no answer from the daemon",
+        Request::Devices | Request::Status | Request::Pair => "no answer from the daemon",
         Request::Revoke { .. } => {
             "no answer from the daemon, so the device may still be paired. See: jack-pilot devices"
         }
@@ -603,9 +663,14 @@ fn converse(mut stream: UnixStream, request: &Request) -> Result<Reply> {
 mod tests {
     use super::*;
     use crate::state::tests::{open, private_tempdir, refusal};
+    use crate::state::NO_BACKUP_MARK;
 
     fn device(n: u8, name: &str) -> Device {
         Device::new(Fingerprint([n; 32]), name.into(), "alex".into())
+    }
+
+    fn nowhere() -> Listening {
+        watch::channel(Vec::new()).1
     }
 
     fn mode(path: &Path) -> u32 {
@@ -633,7 +698,7 @@ mod tests {
         let refused = UnixStream::connect(&path).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
 
-        let admin = Admin::open(socket, &state, Live::default()).unwrap();
+        let admin = Admin::open(socket, &state, Live::default(), nowhere()).unwrap();
         assert!(UnixStream::connect(&path).is_ok());
         admin.close().await;
         assert!(!path.exists());
@@ -686,7 +751,7 @@ mod tests {
         // shows that the same request works.
         for (user, let_in) in [(this_user() + 1, false), (this_user(), true)] {
             let socket = Socket::bind(&state).unwrap();
-            let admin = Admin::open_for(user, socket, &state, Live::default()).unwrap();
+            let admin = Admin::open_for(user, socket, &state, Live::default(), nowhere()).unwrap();
             let mut stream = UnixStream::connect(tmp.path().join(SOCKET)).unwrap();
             stream.set_read_timeout(Some(ANSWER_TIME)).unwrap();
             // Both can fail when the daemon hangs up.
@@ -709,7 +774,7 @@ mod tests {
         state.devices().add(device(1, "Phone")).unwrap();
         let path = tmp.path().join(SOCKET);
         let socket = Socket::bind(&state).unwrap();
-        let admin = Admin::open(socket, &state, Live::default()).unwrap();
+        let admin = Admin::open(socket, &state, Live::default(), nowhere()).unwrap();
 
         let long = vec![b'a'; MAX_REQUEST + 1];
         let begin = Instant::now();
@@ -732,6 +797,41 @@ mod tests {
             _ => panic!("it must go on"),
         }
         admin.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn launchd_check_says_no_without_a_daemon() {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let tmp = private_tempdir();
+        // So that `ask` below starts no `tmutil`.
+        let marked = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"])
+            .arg(tmp.path())
+            .status()
+            .unwrap();
+        assert!(marked.success());
+        drop(open(tmp.path()).unwrap());
+        // `ask` answers here by itself, so it cannot tell whether a daemon runs.
+        let asked = ask(tmp.path(), &Request::Devices);
+        assert!(matches!(asked, Ok(Reply::Devices { .. })));
+        assert!(!daemon_answers(tmp.path(), LIMIT));
+        let missing = tmp.path().join("none");
+        assert!(!daemon_answers(&missing, LIMIT));
+        assert!(!missing.exists());
+
+        // Somebody holds the lock, and there is no socket.
+        let state = open(tmp.path()).unwrap();
+        let begin = Instant::now();
+        assert!(!daemon_answers(tmp.path(), LIMIT));
+        assert!(begin.elapsed() < LIMIT);
+
+        let socket = Socket::bind(&state).unwrap();
+        // A socket that does not listen yet, and then the daemon.
+        assert!(!daemon_answers(tmp.path(), LIMIT));
+        let admin = Admin::open(socket, &state, Live::default(), nowhere()).unwrap();
+        assert!(daemon_answers(tmp.path(), LIMIT));
+        admin.close().await;
+        assert!(!daemon_answers(tmp.path(), LIMIT));
     }
 
     #[test]

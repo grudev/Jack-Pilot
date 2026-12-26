@@ -14,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -21,6 +22,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.jackpilot.android.R
 import dev.jackpilot.android.ui.theme.ColorPair
+import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackPairs
 import dev.jackpilot.android.ui.theme.JackPilotTheme
 import dev.jackpilot.android.ui.theme.JackShapes
@@ -49,21 +51,37 @@ enum class Sender(
     ),
 }
 
-/** Side and corner show who wrote it; a screen reader hears the sender's name first. */
+/**
+ * Side and corner show who wrote it; a screen reader hears the sender's name first. A [name] is
+ * shown above, for a prompt of another device.
+ */
 @Composable
-fun Bubble(text: String, sender: Sender, modifier: Modifier = Modifier) {
-    val name = stringResource(sender.label)
-    Box(modifier.fillMaxWidth(), contentAlignment = sender.alignment) {
-        Text(
-            text = text,
-            modifier = Modifier
-                .maxWidthFraction(0.9f)
-                .semantics { contentDescription = "$name: $text" }
-                .background(sender.colors.container, sender.shape)
-                .padding(horizontal = 15.dp, vertical = 11.dp),
-            color = sender.colors.content,
-            style = sender.style,
-        )
+fun Bubble(text: String, sender: Sender, modifier: Modifier = Modifier, name: String? = null) {
+    val spoken = name ?: stringResource(sender.label)
+    Column(modifier.fillMaxWidth()) {
+        if (name != null) {
+            Text(
+                text = name,
+                modifier = Modifier
+                    .align(if (sender == Sender.Jack) Alignment.Start else Alignment.End)
+                    // Said with the text.
+                    .clearAndSetSemantics {},
+                color = JackColors.SecondaryText,
+                style = JackType.Small,
+            )
+        }
+        Box(Modifier.fillMaxWidth(), contentAlignment = sender.alignment) {
+            Text(
+                text = text,
+                modifier = Modifier
+                    .maxWidthFraction(0.9f)
+                    .semantics { contentDescription = "$spoken: $text" }
+                    .background(sender.colors.container, sender.shape)
+                    .padding(horizontal = 15.dp, vertical = 11.dp),
+                color = sender.colors.content,
+                style = sender.style,
+            )
+        }
     }
 }
 

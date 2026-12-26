@@ -32,9 +32,11 @@ fun ListRow(
     modifier: Modifier = Modifier,
     detail: String? = null,
     selected: Boolean = false,
+    enabled: Boolean = true,
 ) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier
             .fillMaxWidth()
             .semantics { role = Role.Button },
@@ -51,7 +53,9 @@ fun ListRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, color = JackColors.Text, style = JackType.Body)
+                // Grey, so that a row that does nothing doesn't look like one that does.
+                val color = if (enabled) JackColors.Text else JackColors.SecondaryText
+                Text(title, color = color, style = JackType.Body)
                 if (detail != null) {
                     Text(detail, color = JackColors.SecondaryText, style = JackType.Small)
                 }

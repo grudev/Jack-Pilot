@@ -276,6 +276,7 @@ impl Tagged for ControlRequest {
             "resume_session",
             "list_devices",
             "revoke_device",
+            "list_audit",
         ],
     )];
 }
@@ -311,6 +312,17 @@ pub enum ControlOp {
         /// In full. Names and short fingerprints of two devices can look the same.
         fingerprint: Fingerprint,
     },
+    /// Read the audit log, newest first, in pages. Any paired device may, and nothing changes it.
+    ListAudit {
+        /// The `next` of the page before this one. Without it, the page begins with the newest entry.
+        /// A number that only the daemon understands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u64>,
+        /// The most entries in the page: 1 to 100, and 50 without it. A page can have fewer and still
+        /// not be the last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+    },
 }
 
 /// Daemon to client, on a control connection. Each kind names its type in a field of its own, so an
@@ -335,7 +347,7 @@ impl Tagged for ControlMessage {
             "result",
             &[
                 "projects", "sessions", "started", "resumed", "renamed", "stopped", "devices",
-                "revoked", "error",
+                "revoked", "audit", "error",
             ],
         ),
         ("event", &["addresses"]),
@@ -395,6 +407,13 @@ pub enum ControlResult {
     },
     /// A device that revoked itself gets this as its last message, or only sees the connection close.
     Revoked,
+    /// A page of the audit log, newest first.
+    Audit {
+        entries: Vec<AuditEntry>,
+        /// What to send as `before` for the page after this one. Absent at the end of the log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<u64>,
+    },
     /// See [`error_code`].
     Error {
         code: String,
@@ -431,6 +450,55 @@ pub struct DeviceInfo {
     pub connected: bool,
     /// It is the one that asks.
     pub this_device: bool,
+}
+
+/// One entry of the audit log. It says that something was about to happen, not that it worked. Which of
+/// the optional fields it has depends on `action`. The texts are escaped by the daemon, so that
+/// invisible and direction-changing characters show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// Unique, and larger for a newer entry. A number that only the daemon understands.
+    pub id: u64,
+    /// Milliseconds since the Unix epoch. 0 for `unreadable`.
+    pub ts: u64,
+    /// The list is open: show one you don't know with its name.
+    pub action: String,
+    /// The device that did it. Absent means at the Mac itself, except for `unreadable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<AuditDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<AuditSession>,
+    /// The device that was revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<AuditDevice>,
+    /// The prompt. Line breaks and tabs stay in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// The short form of the key of the last device that is counted in `count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+}
+
+/// A device in an [`AuditEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditDevice {
+    /// Absent if it was refused before it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub fingerprint: Fingerprint,
+}
+
+/// A session in an [`AuditEntry`], with the name it had then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditSession {
+    pub id: String,
+    pub name: String,
 }
 
 /// Client to daemon, on a session connection.
@@ -669,7 +737,9 @@ pub enum PilotMessage {
     /// A device sent this prompt. The frame's `author` says which one; `id` is from its `Say`.
     #[serde(rename = "pilot_prompt")]
     Prompt { id: String, text: String },
-    /// Jack ended in the middle of a turn, and the rest of that turn will never come.
+    /// Jack ended in the middle of a turn. This stands for the running turn and for every accepted
+    /// prompt that waited behind it: their answers never come, and nobody sends them again by itself.
+    /// Jack may have done a part of the work already.
     #[serde(rename = "pilot_turn_lost")]
     TurnLost,
     /// Jack runs now. `resumed` is false only the first time.

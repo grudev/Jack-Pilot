@@ -90,6 +90,17 @@ class SessionClient internal constructor(
     }
 
     /**
+     * Sends a prompt that an earlier [SessionClient] had, with its old id, so that the Mac runs it
+     * once even if it has it already. Nothing happens if it is in the list.
+     */
+    fun prompt(prompt: Prompt) {
+        if (prompts.any { it.id == prompt.id }) return
+        prompts += prompt
+        listener.onPrompts(prompts.toList())
+        sendNextPrompt()
+    }
+
+    /**
      * Gives a prompt up. False if its answer is just awaited, or if it is not here any more. If a
      * connection broke while it was sent, the Mac may have it all the same.
      */

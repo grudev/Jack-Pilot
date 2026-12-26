@@ -1,5 +1,6 @@
 //! The audit log: who sent, approved or denied what, and when. `audit.log` in the state folder, one
-//! JSON object per line, only ever added to.
+//! JSON object per line, only ever added to. Paired devices can read it in pages,
+//! without the name of who approved a pairing; nothing can change or delete an entry.
 //!
 //! An action that cannot be recorded must not happen. So [`Audit::record`] comes first, and the
 //! function that acts asks for the [`Recorded`] that only it can give:
@@ -35,16 +36,34 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{ensure, Context, Result};
-use jack_pilot_proto::Fingerprint;
+use jack_pilot_proto::wire::{AuditDevice, AuditEntry, AuditSession};
+use jack_pilot_proto::{Fingerprint, MAX_DAEMON_FRAME};
 use serde::{Serialize, Serializer};
+use serde_json::Value;
 
+use crate::admin::printable;
 use crate::devices::{self, now};
 use crate::state::Folder;
 
 pub(crate) const FILE: &str = "audit.log";
+
+/// A page ends before its entries pass this together, but has at least one.
+const PAGE_BYTES: usize = 256 << 10;
+/// A longer line was not written by a daemon: a prompt has at most 1 MiB, and escaped six times that.
+const MAX_LINE: u64 = 8 << 20;
+/// How much is read at a time while looking backwards for the start of a line.
+const BLOCK: u64 = 64 << 10;
+
+/// Entries, newest first.
+pub(crate) struct Page {
+    pub entries: Vec<AuditEntry>,
+    /// Where the page after this one begins. `None` at the end of the log.
+    pub next: Option<u64>,
+}
 
 /// Who asked for an action.
 #[derive(Clone, Copy, Serialize)]
@@ -191,6 +210,49 @@ impl Audit {
         Ok(Recorded(()))
     }
 
+    /// Up to `limit` entries that are older than `before`, or the newest ones without it. `None` if no
+    /// line begins at `before`. An entry's id is where its line begins, and the log is only ever added
+    /// to, so it stays the same.
+    ///
+    /// Reads files, so async code calls it through `spawn_blocking`.
+    pub(crate) fn page(&self, before: Option<u64>, limit: usize) -> Result<Option<Page>> {
+        let file = self.0.folder.open_to_read(FILE)?;
+        // Only to ask for the length: then no entry is in the middle of being written.
+        let len = {
+            let lock = self.0.writing.lock();
+            let _writing = lock.unwrap_or_else(PoisonError::into_inner);
+            file.metadata()?.len()
+        };
+        let mut back = Backwards {
+            file: &file,
+            start: 0,
+            block: Vec::new(),
+        };
+        let mut end = match before {
+            None => back.line_start(len)?,
+            Some(at) if at <= len && back.line_start(at)? == at => at,
+            Some(_) => return Ok(None),
+        };
+
+        let home = home_paths();
+        let mut entries: Vec<AuditEntry> = Vec::new();
+        let mut bytes = 0;
+        while end > 0 && entries.len() < limit {
+            // Without the line end that is at `end - 1`.
+            let start = back.line_start(end - 1)?;
+            let entry = read_entry(&file, start, end - 1, &home)?;
+            let size = serde_json::to_string(&entry)?.len();
+            if !entries.is_empty() && bytes + size > PAGE_BYTES {
+                break;
+            }
+            bytes += size;
+            entries.push(entry);
+            end = start;
+        }
+        let next = (end > 0).then_some(end);
+        Ok(Some(Page { entries, next }))
+    }
+
     fn append(&self, who: Who<'_>, action: Action<'_>) -> Result<()> {
         // It guards no data, so there is nothing a panic could have left half-done.
         let lock = self.0.writing.lock();
@@ -200,6 +262,143 @@ impl Audit {
         // old handle would not notice.
         write_entry(&mut open_log(&self.0.folder)?, who, action)
     }
+}
+
+/// Finds the starts of lines from the end of a file, a block at a time.
+struct Backwards<'a> {
+    file: &'a File,
+    /// Where `block` begins in the file.
+    start: u64,
+    block: Vec<u8>,
+}
+
+impl Backwards<'_> {
+    /// Where the line begins that holds the byte at `at`: behind the last line end before it, or at 0.
+    fn line_start(&mut self, mut at: u64) -> std::io::Result<u64> {
+        while at > 0 {
+            if at <= self.start || at > self.start + self.block.len() as u64 {
+                self.start = at.saturating_sub(BLOCK);
+                self.block.resize((at - self.start) as usize, 0);
+                self.file.read_exact_at(&mut self.block, self.start)?;
+            }
+            let before = &self.block[..(at - self.start) as usize];
+            if let Some(found) = before.iter().rposition(|b| *b == b'\n') {
+                return Ok(self.start + found as u64 + 1);
+            }
+            at = self.start;
+        }
+        Ok(0)
+    }
+}
+
+/// The paths that stand for the home folder, the longest first.
+fn home_paths() -> Vec<String> {
+    let home = std::env::home_dir().filter(|h| h.is_absolute() && h.parent().is_some());
+    let Some(home) = home else { return Vec::new() };
+    let real = home.canonicalize().ok();
+    let paths = [Some(home), real].into_iter().flatten();
+    let mut paths: Vec<String> = paths.filter_map(|p| text_of(&p)).collect();
+    paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    paths
+}
+
+fn text_of(path: &Path) -> Option<String> {
+    // Without a slash at the end, so that what follows the path keeps its own.
+    let text = path.to_str()?.trim_end_matches('/');
+    (!text.is_empty()).then(|| text.into())
+}
+
+/// The entry in these bytes of the log. One that cannot be read says only that.
+fn read_entry(file: &File, start: u64, end: u64, home: &[String]) -> Result<AuditEntry> {
+    let mut entry = None;
+    if end - start <= MAX_LINE {
+        let mut line = vec![0; (end - start) as usize];
+        file.read_exact_at(&mut line, start)?;
+        entry = parse(start, &line, home);
+    }
+    // Only a log that somebody else wrote has such an entry: the reply must fit in one message.
+    let too_large = |e: &AuditEntry| {
+        serde_json::to_string(e).map_or(true, |json| json.len() > MAX_DAEMON_FRAME - (64 << 10))
+    };
+    let entry = entry.filter(|e| !too_large(e));
+    Ok(entry.unwrap_or_else(|| bare(start, 0, "unreadable".into())))
+}
+
+fn bare(id: u64, ts: u64, action: String) -> AuditEntry {
+    AuditEntry {
+        id,
+        ts,
+        action,
+        by: None,
+        session: None,
+        device: None,
+        text: None,
+        new_name: None,
+        reason: None,
+        count: None,
+        last: None,
+    }
+}
+
+/// Field by field, so that an entry of a newer version still shows what this one knows of it. What a
+/// phone must not see has no field here, so it cannot go out.
+fn parse(id: u64, line: &[u8], home: &[String]) -> Option<AuditEntry> {
+    /// Larger numbers are not exact in every JSON reader.
+    const EXACT: u64 = 1 << 53;
+    let line: Value = serde_json::from_slice(line).ok()?;
+    let number = |v: &Value| v.as_u64().filter(|n| *n < EXACT);
+    let clean = |v: &Value| {
+        let mut text = v.as_str()?.to_owned();
+        for path in home {
+            text = text.replace(path, "~");
+        }
+        Some(printable(&text))
+    };
+    let field = |name: &str| line.get(name).and_then(clean);
+    let device = |v: &Value| {
+        Some(AuditDevice {
+            name: v.get("name").and_then(clean),
+            fingerprint: serde_json::from_value(v.get("fingerprint")?.clone()).ok()?,
+        })
+    };
+
+    let mut entry = bare(id, number(line.get("ts")?)?, field("action")?);
+    // Without it, an entry would claim that somebody at the Mac did this.
+    entry.by = match line.get("who")? {
+        who if who == "this machine" => None,
+        who => Some(device(who.get("device")?)?),
+    };
+    entry.session = line.get("session").and_then(|s| {
+        Some(AuditSession {
+            id: clean(s.get("id")?)?,
+            name: clean(s.get("name")?)?,
+        })
+    });
+    entry.device = line.get("device").and_then(device);
+    entry.text = line.get("text").and_then(Value::as_str).map(prompt_text);
+    entry.new_name = field("new_name");
+    entry.reason = field("reason");
+    entry.count = line.get("count").and_then(number);
+    entry.last = field("last");
+    Some(entry)
+}
+
+/// A prompt as typed, except that what cannot be seen shows. Line breaks and tabs stay.
+fn prompt_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['\n', '\t', '\r']) {
+        let (before, after) = rest.split_at(at);
+        out.push_str(&printable(before));
+        // A return on its own would hide what is before it on a terminal.
+        match &after[..1] {
+            "\r" if !after.starts_with("\r\n") => out.push_str(&printable("\r")),
+            kept => out.push_str(kept),
+        }
+        rest = &after[1..];
+    }
+    out.push_str(&printable(rest));
+    out
 }
 
 /// Opens the log to add an entry. A new one gets its first entry here.

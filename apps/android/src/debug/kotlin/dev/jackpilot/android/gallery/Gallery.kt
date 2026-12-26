@@ -21,9 +21,12 @@ import dev.jackpilot.android.ui.components.ButtonKind
 import dev.jackpilot.android.ui.components.CodeBlock
 import dev.jackpilot.android.ui.components.ConnectionStatus
 import dev.jackpilot.android.ui.components.DecisionButtons
+import dev.jackpilot.android.ui.components.InlineIcon
 import dev.jackpilot.android.ui.components.InputBar
 import dev.jackpilot.android.ui.components.JackButton
+import dev.jackpilot.android.ui.components.JackIcons
 import dev.jackpilot.android.ui.components.JackSheet
+import dev.jackpilot.android.ui.components.JackTextField
 import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.components.KeyDisplay
 import dev.jackpilot.android.ui.components.KeyMatch
@@ -183,6 +186,15 @@ private fun BarsPage(samples: Samples) {
     InputBar(samples.typedLong, {}, {}, samples.placeholder)
     InputBar(samples.unbroken, {}, {}, samples.placeholder)
     InputBar("", {}, {}, samples.offlinePlaceholder, enabled = false)
+    JackTopBar(
+        samples.longSessionName,
+        ConnectionStatus.Connected,
+        windowInsets = NoInsets,
+        actions = { InlineIcon(JackIcons.More, description = null, tint = JackColors.Text) },
+    )
+    JackTextField("", {}, samples.nameLabel, hint = samples.nameHint)
+    JackTextField(samples.longSessionName, {}, samples.nameLabel, error = samples.nameError)
+    JackTextField(samples.sessionName, {}, samples.nameLabel, enabled = false)
 }
 
 @Composable

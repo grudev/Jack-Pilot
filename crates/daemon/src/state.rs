@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::Audit;
 use crate::devices::{self, Devices};
+use crate::own_log;
 
 /// The state folder, inside the home folder.
 pub const STATE_DIR: &str = ".jack-pilot";
@@ -296,38 +297,33 @@ impl Folder {
     /// Open a file to read it and to add to its end, creating it on first use.
     pub(crate) fn open_to_append(&self, name: &str) -> Result<File> {
         let path = self.path_of(name);
-        let file = match checked(self.open_here(name, 0), &path)? {
+        let flags = libc::O_RDWR | libc::O_APPEND;
+        let file = match checked(self.open_here(name, flags), &path)? {
             Some(file) => file,
             None => {
-                let new = self.open_here(name, libc::O_CREAT | libc::O_EXCL);
+                let new = self.open_here(name, flags | libc::O_CREAT | libc::O_EXCL);
                 let file = checked(new, &path)?
                     .with_context(|| format!("cannot create {}", path.display()))?;
                 self.sync()?;
                 file
             }
         };
-        let meta = file.metadata()?;
-        ensure!(meta.is_file(), "{} is not a regular file", path.display());
-        // Under a second name it could be read or changed where nobody looks for it.
-        ensure!(
-            meta.nlink() == 1,
-            "{} has {} hard links, and only one is allowed",
-            path.display(),
-            meta.nlink()
-        );
-        Ok(file)
+        only_one_file(file, &path)
+    }
+
+    /// Open a file only to read it, with the checks of [`Self::open_to_append`]. It is not created.
+    pub(crate) fn open_to_read(&self, name: &str) -> Result<File> {
+        let path = self.path_of(name);
+        let file = checked(self.open_here(name, libc::O_RDONLY), &path)?;
+        let file = file.with_context(|| format!("there is no {}", path.display()))?;
+        only_one_file(file, &path)
     }
 
     /// Looks in the folder that is locked, even if another one has taken its path since. The checks
     /// compare with the path, so then they refuse.
     fn open_here(&self, name: &str, flags: i32) -> io::Result<File> {
         let name = CString::new(name)?;
-        let flags = flags
-            | libc::O_RDWR
-            | libc::O_APPEND
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC;
+        let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         let mode: libc::c_uint = 0o600;
         // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
         let fd = unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, mode) };
@@ -340,11 +336,6 @@ impl Folder {
 
     /// Read a JSON file. `None` if there is no such file.
     pub(crate) fn load<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
-        #[derive(Deserialize)]
-        struct Header {
-            version: u32,
-        }
-
         let Some(mut file) = self.open_file(name)? else {
             return Ok(None);
         };
@@ -352,23 +343,7 @@ impl Folder {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .with_context(|| format!("cannot read {}", path.display()))?;
-        // serde_json's own message can quote the file, so only the position goes on.
-        let damaged = |e: serde_json::Error| {
-            anyhow::anyhow!(
-                "{} is damaged (line {}, column {})",
-                path.display(),
-                e.line(),
-                e.column()
-            )
-        };
-        // The version first: another version may well have fields that this one does not know.
-        let header: Header = serde_json::from_slice(&bytes).map_err(damaged)?;
-        ensure!(
-            header.version == VERSION,
-            "{} has a format version that this daemon does not know",
-            path.display()
-        );
-        serde_json::from_slice(&bytes).map_err(damaged).map(Some)
+        parse(&bytes, &path).map(Some)
     }
 
     /// Replace a JSON file in one step. After an error the new contents may still be in place, if only
@@ -431,22 +406,98 @@ impl Folder {
     }
 }
 
+/// The contents of one of the JSON files.
+fn parse<T: DeserializeOwned>(bytes: &[u8], path: &Path) -> Result<T> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u32,
+    }
+
+    // serde_json's own message can quote the file, so only the position goes on.
+    let damaged = |e: serde_json::Error| {
+        anyhow::anyhow!(
+            "{} is damaged (line {}, column {})",
+            path.display(),
+            e.line(),
+            e.column()
+        )
+    };
+    // The version first: another version may well have fields that this one does not know.
+    let header: Header = serde_json::from_slice(bytes).map_err(damaged)?;
+    ensure!(
+        header.version == VERSION,
+        "{} has a format version that this daemon does not know",
+        path.display()
+    );
+    serde_json::from_slice(bytes).map_err(damaged)
+}
+
+/// Far more than any file of the daemon has.
+const MOST_TO_LOOK_AT: u64 = 1 << 20;
+
+/// Reads a JSON file of a state folder for who only looks: the folder is not opened as [`State`] does it,
+/// so nothing is created, repaired, locked or kept out of backups. `None` if there is no such file.
+pub(crate) fn peek<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>> {
+    // Without a trailing slash, as in `Folder::open`.
+    let dir: PathBuf = std::path::absolute(dir)?.components().collect();
+    let mut options = OpenOptions::new();
+    options.read(true);
+    if open_checked(&dir, &mut options, libc::O_DIRECTORY)?.is_none() {
+        return Ok(None);
+    }
+    let path = dir.join(name);
+    let Some(file) = open_checked(&path, &mut options, 0)? else {
+        return Ok(None);
+    };
+    let regular = file.metadata()?.is_file();
+    ensure!(regular, "{} is not a regular file", path.display());
+    let mut bytes = Vec::new();
+    file.take(MOST_TO_LOOK_AT + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MOST_TO_LOOK_AT,
+        "{} is too large",
+        path.display()
+    );
+    parse(&bytes, &path).map(Some)
+}
+
+/// `config.json` read with [`peek`], with the defaults if there is none.
+pub(crate) fn peek_config(dir: &Path) -> Result<Config> {
+    let config: Config = peek(dir, CONFIG)?.unwrap_or_default();
+    config.check()?;
+    Ok(config)
+}
+
+fn only_one_file(file: File, path: &Path) -> Result<File> {
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    // Under a second name it could be read or changed where nobody looks for it.
+    ensure!(
+        meta.nlink() == 1,
+        "{} has {} hard links, and only one is allowed",
+        path.display(),
+        meta.nlink()
+    );
+    Ok(file)
+}
+
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
-/// The names `write_private` uses for its temporary files: `devices.tmp4242` for `devices.json`.
+/// The names `write_private` uses for its temporary files: `devices.tmp4242` for `devices.json`. And the one
+/// of `own_log.rs`: `daemon.log.1.tmp4242`.
 fn is_leftover(name: &str) -> bool {
     let Some((stem, pid)) = name.split_once(".tmp") else {
         return false;
     };
-    [CONFIG, CLEANING, devices::FILE, IDENTITY[0]]
-        .iter()
-        .any(|file| file.split_once('.').is_some_and(|(s, _)| s == stem))
-        && !pid.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
+    let ours = stem == own_log::OLD
+        || [CONFIG, CLEANING, devices::FILE, IDENTITY[0]]
+            .iter()
+            .any(|file| file.split_once('.').is_some_and(|(s, _)| s == stem));
+    ours && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Open a file or folder of ours, without following a symlink. `None` if it does not exist.

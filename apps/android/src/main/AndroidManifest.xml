@@ -14,6 +14,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- For the pairing code. Without a camera, or without the permission, it can be pasted. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- To ask for a fingerprint or the screen lock before a device is removed. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />

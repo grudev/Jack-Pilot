@@ -1,12 +1,19 @@
 package dev.jackpilot.android.service
 
 import android.content.SharedPreferences
+import dev.jackpilot.android.chat.OpenSession
+import dev.jackpilot.android.chat.ReadyTap
+import dev.jackpilot.android.chat.SavedPrompts
+import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.MacClient
+import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.Transport
+import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlResult
+import java.io.File
 import java.net.InetAddress
 import java.security.SecureRandom
 
@@ -26,6 +33,8 @@ internal class MacLink(
     private val scheduler: Scheduler,
     private val main: (() -> Unit) -> Unit,
     private val listener: Listener,
+    /** Where the unsent prompts of all sessions are. Without it no chat can be opened. */
+    private val prompts: SharedPreferences? = null,
 ) {
     interface Listener {
         /** With [LinkState.NotPaired], what was stored is gone already. */
@@ -48,8 +57,25 @@ internal class MacLink(
     private val strangers = mutableSetOf<InetAddress>()
     private val random = SecureRandom()
 
+    /** The one chat that is open. Written on the main thread. */
+    @Volatile
+    private var session: OpenSession? = null
+    private var hasAskedName = false
+
+    /** Who waits for each request. Only on the thread of the [scheduler]. */
+    private val waiting = mutableMapOf<Long, (Answer) -> Unit>()
+
     private val mac = MacClient(
-        saved.daemon, saved.port, saved.addresses, clientName, transport, scheduler,
+        saved.daemon, saved.port, saved.addresses, clientName,
+        // The core says neither up to where the history went when a connection began, nor which
+        // prompts have gone out.
+        ReadyTap(
+            transport,
+            onReady = { path, seq -> scheduler.post { session?.readyAt(path, seq) } },
+            // Already on the thread of the scheduler, and a withdrawal must not overtake it.
+            onSaid = { path, id -> session?.said(path, id) },
+        ),
+        scheduler,
         newId = { ByteArray(16).also(random::nextBytes).toHexString() },
         listener = Events(),
         allowLoopback = allowLoopback,
@@ -60,9 +86,47 @@ internal class MacLink(
         mac.start()
     }
 
+    /**
+     * Opens a chat, and closes the one that was open. Its large texts go into a folder of its own
+     * below [texts]. Null after [stop].
+     */
+    fun openSession(id: String, name: String, texts: File): OpenSession? {
+        val unsent = prompts ?: return null
+        if (isOver) return null
+        session?.close()
+        val folder = File(texts, random.nextLong().toULong().toString(16))
+        val new = OpenSession(
+            id, name, mac, scheduler, main, SavedPrompts(unsent), folder, saved.myName,
+            onClosed = { if (session === it) session = null },
+        )
+        session = new
+        askName()
+        return new
+    }
+
+    /** Whether a chat is open that a new link would end, although this one is for the same Mac. */
+    fun isKeeping(daemon: Fingerprint) = session != null && saved.daemon == daemon
+
+    /** Once for each connection, and only when a chat needs it. */
+    private fun askName() {
+        if (hasAskedName) return
+        hasAskedName = true
+        request(ControlOp.ListDevices) { answer ->
+            val result = (answer as? Answer.Result)?.result as? ControlResult.Devices
+            val name = result?.devices?.firstOrNull { it.thisDevice }?.name
+            if (result == null) hasAskedName = false
+            if (isOver || name == null) return@request
+            saved = saved.copy(myName = name)
+            SavedConnection.save(preferences, saved)
+            session?.setName(name)
+        }
+    }
+
     /** For good. The listener hears nothing more. */
     fun stop() {
         isOver = true
+        session?.end(LinkState.Offline(OfflineReason.Off))
+        session = null
         scheduler.post(mac::stop)
     }
 
@@ -73,13 +137,30 @@ internal class MacLink(
 
     fun networkLost() = scheduler.post(mac::networkLost)
 
+    /** [onAnswer] is called once, on the main thread. */
+    fun request(op: ControlOp, onAnswer: (Answer) -> Unit) = scheduler.post {
+        val id = mac.request(op)
+        if (id == null) answer(onAnswer, Answer.NotSent) else waiting[id] = onAnswer
+    }
+
     private fun tell(action: () -> Unit) = main { if (!isOver) action() }
+
+    /** Unlike [tell], never dropped: somebody waits for it. */
+    private fun answer(onAnswer: (Answer) -> Unit, answer: Answer) =
+        main { onAnswer(if (isOver) Answer.Unknown else answer) }
 
     private inner class Events : MacClient.Listener {
         override fun onState(state: LinkState) {
             if (!isOver) listener.onTrying(state.isTrying)
             tell {
-                if (state == LinkState.NotPaired) SavedConnection.forget(preferences, removed = true)
+                if (state == LinkState.NotPaired) {
+                    SavedConnection.forget(preferences, removed = true)
+                    session?.end(state)
+                    session = null
+                    prompts?.let(SavedPrompts::clear)
+                }
+                // Not Live when the chat was opened, so nobody could be asked.
+                if (state == LinkState.Live && session != null) askName()
                 listener.onState(state)
             }
         }
@@ -93,8 +174,10 @@ internal class MacLink(
             if (strangers.add(address)) listener.onWrongKey()
         }
 
-        // Nothing asks the Mac for anything yet.
-        override fun onReply(requestId: Long, result: ControlResult?) = Unit
+        override fun onReply(requestId: Long, result: ControlResult?) {
+            val onAnswer = waiting.remove(requestId) ?: return
+            answer(onAnswer, result?.let { Answer.Result(it) } ?: Answer.Unknown)
+        }
     }
 }
 

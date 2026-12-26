@@ -19,13 +19,21 @@ import dev.jackpilot.core.session.Transport
 import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlHello
 import dev.jackpilot.core.wire.ControlLink
+import dev.jackpilot.core.wire.ControlOp
+import dev.jackpilot.core.wire.ControlReply
+import dev.jackpilot.core.wire.ControlRequest
+import dev.jackpilot.core.wire.ControlResult
+import dev.jackpilot.core.wire.Incoming
 import java.net.InetAddress
 import java.net.Socket
 import java.time.Duration
+import java.util.concurrent.Callable
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLProtocolException
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -49,6 +57,7 @@ class MacLinkTest {
     private val screen = Screen()
     private val hellos = LinkedBlockingQueue<Pair<String, String>>()
     private val sockets = LinkedBlockingQueue<WebSocket>()
+    private val requests = LinkedBlockingQueue<Pair<WebSocket, ControlRequest>>()
     private var announced = emptyList<InetAddress>()
     private var link: MacLink? = null
     private val daemons = mutableListOf<FakeDaemon>()
@@ -206,17 +215,79 @@ class MacLinkTest {
         assertNotNull(SavedConnection.load(preferences))
     }
 
+    @Test
+    fun requests_get_one_answer_on_the_main_thread() {
+        val main = Executors.newSingleThreadExecutor()
+        val mainThread = main.submit(Callable { Thread.currentThread() }).get()
+        val answers = LinkedBlockingQueue<Pair<String, Answer>>()
+        val wrongThreads = AtomicInteger()
+        fun ask(name: String, op: ControlOp = ControlOp.ListProjects) = main.execute {
+            checkNotNull(link).request(op) {
+                if (Thread.currentThread() !== mainThread) wrongThreads.incrementAndGet()
+                answers += name to it
+            }
+        }
+        fun answer() = assertNotNull(answers.poll(10, TimeUnit.SECONDS))
+        fun heard() = assertNotNull(requests.poll(10, TimeUnit.SECONDS))
+        fun reply(to: Pair<WebSocket, ControlRequest>, result: ControlResult) =
+            to.first.send(ControlReply(to.second.id, result).encode())
+
+        val daemon = serve()
+
+        // No connection: nothing is sent.
+        connect(daemon.port, hasNetwork = false, main = { main.execute(it) })
+        ask("early")
+        assertEquals("early" to Answer.NotSent, answer())
+        checkNotNull(link).networkChanged()
+        screen.waitFor(LinkState.Live)
+
+        ask("one")
+        val projects = ControlResult.Projects(listOf("shop-api"))
+        reply(heard(), projects)
+        assertEquals("one" to Answer.Result(projects), answer())
+
+        // Two at once, answered the other way round.
+        ask("first")
+        ask("second", ControlOp.ListSessions)
+        val first = heard()
+        val second = heard()
+        val sessions = ControlResult.Sessions(emptyList())
+        reply(second, sessions)
+        reply(first, projects)
+        assertEquals("second" to Answer.Result(sessions), answer())
+        assertEquals("first" to Answer.Result(projects), answer())
+
+        // The connection breaks before the answer.
+        ask("broken")
+        heard()
+        daemon.breakAll()
+        assertEquals("broken" to Answer.Unknown, answer())
+
+        // The app lets go of the connection before the answer.
+        screen.waitFor(LinkState.Live)
+        ask("left")
+        heard()
+        main.submit { checkNotNull(link).stop() }.get()
+        assertEquals("left" to Answer.Unknown, answer())
+
+        assertNull(answers.poll(500, TimeUnit.MILLISECONDS))
+        assertNull(requests.poll())
+        assertEquals(0, wrongThreads.get())
+        main.shutdown()
+    }
+
     private fun connect(
         port: Int,
         hasNetwork: Boolean = true,
         transport: Transport = DaemonClient(phone, refusal = JAVAS_REFUSAL),
+        main: (() -> Unit) -> Unit = scheduler::post,
     ) {
         val key = mac.certificate.keyFingerprint()
         val saved = SavedConnection(key, AddressBook(listOf(loopback)), port)
         SavedConnection.save(preferences, saved)
         val new = MacLink(
             saved, "test phone", transport, allowLoopback = true,
-            preferences, scheduler, main = scheduler::post, screen,
+            preferences, scheduler, main, screen,
         )
         link = new
         screen.forgetNews()
@@ -263,6 +334,12 @@ class MacLinkTest {
 
     private inner class Control(private val path: String) : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
+            // A request, which the test answers when it likes.
+            if ("\"op\"" in text) {
+                val request = (ControlRequest.decode(text) as Incoming.Known).message
+                requests += webSocket to request
+                return
+            }
             hellos += path to text
             webSocket.send(ControlLink.Ready(PROTO).encode())
             webSocket.send(ControlEvent.Addresses(announced).encode())

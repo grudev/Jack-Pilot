@@ -33,6 +33,9 @@ class Samples(
     val onNetwork: String,
     val phoneKey: String,
     val question: String,
+    val nameLabel: String,
+    val nameHint: String,
+    val nameError: String,
 ) {
     val sessionName = "login-fix"
     val longSessionName = "login-fix-with-a-name-that-goes-on-and-on-until-it-needs-a-second-line"
@@ -79,6 +82,9 @@ val EnglishSamples = Samples(
     onNetwork = "On the network",
     phoneKey = "This phone’s key",
     question = "Run this on your Mac?",
+    nameLabel = "Name",
+    nameHint = "This name appears on your lock screen.",
+    nameError = "the name is taken",
 )
 
 val BulgarianSamples = Samples(
@@ -116,4 +122,7 @@ val BulgarianSamples = Samples(
     onNetwork = "В мрежата",
     phoneKey = "Ключът на този телефон",
     question = "Да се изпълни ли това на компютъра?",
+    nameLabel = "Име",
+    nameHint = "Това име се вижда на заключения екран.",
+    nameError = "името е заето",
 )

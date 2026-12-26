@@ -6,11 +6,11 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use jack_pilot_proto::wire::{
-    drop_reason, dropped_type, error_code, resolved_by, AgentFrame, ClientFrame, ControlEvent,
-    ControlHello, ControlLink, ControlMessage, ControlOp, ControlReply, ControlRequest,
-    ControlResult, Decision, DeviceInfo, Incoming, PairReply, PairRequest, PendingRequest,
-    PermissionRequest, PilotMessage, Question, QuestionOption, QuestionRequest, SessionInfo,
-    Tagged,
+    drop_reason, dropped_type, error_code, resolved_by, AgentFrame, AuditDevice, AuditEntry,
+    AuditSession, ClientFrame, ControlEvent, ControlHello, ControlLink, ControlMessage, ControlOp,
+    ControlReply, ControlRequest, ControlResult, Decision, DeviceInfo, Incoming, PairReply,
+    PairRequest, PendingRequest, PermissionRequest, PilotMessage, Question, QuestionOption,
+    QuestionRequest, SessionInfo, Tagged,
 };
 use jack_pilot_proto::{Fingerprint, PairingCode, PROTO};
 use serde::de::DeserializeOwned;
@@ -97,6 +97,71 @@ fn devices() -> Vec<DeviceInfo> {
             connected: false,
             this_device: false,
         },
+    ]
+}
+
+/// An entry with only what every one has.
+fn entry(id: u64, ts: u64, action: &str) -> AuditEntry {
+    AuditEntry {
+        id,
+        ts,
+        action: action.into(),
+        by: None,
+        session: None,
+        device: None,
+        text: None,
+        new_name: None,
+        reason: None,
+        count: None,
+        last: None,
+    }
+}
+
+/// One entry for each set of fields.
+fn audit_entries() -> Vec<AuditEntry> {
+    let device = |name: &str, key| AuditDevice {
+        name: Some(name.into()),
+        fingerprint: Fingerprint([key; 32]),
+    };
+    let by = |mut entry: AuditEntry| {
+        entry.by = Some(device("My Android", 3));
+        entry
+    };
+    let session = |mut entry: AuditEntry| {
+        entry.session = Some(AuditSession {
+            id: "s-0001".into(),
+            name: "login-fix".into(),
+        });
+        entry
+    };
+    vec![
+        AuditEntry {
+            text: Some("Fix the login test.\nThen run it.".into()),
+            ..session(by(entry(1800, 1_700_000_500_000, "prompt")))
+        },
+        AuditEntry {
+            new_name: Some("login".into()),
+            ..session(by(entry(1500, 1_700_000_400_000, "renamed")))
+        },
+        AuditEntry {
+            device: Some(device("My tablet", 4)),
+            ..by(entry(1200, 1_700_000_300_000, "revoked"))
+        },
+        AuditEntry {
+            by: Some(AuditDevice {
+                name: None,
+                fingerprint: Fingerprint([9; 32]),
+            }),
+            reason: Some("The code has expired.".into()),
+            ..entry(900, 1_700_000_200_000, "pairing_refused")
+        },
+        AuditEntry {
+            count: Some(12),
+            last: Some(Fingerprint([9; 32]).short()),
+            ..entry(600, 1_700_000_100_000, "refused_keys_left_out")
+        },
+        session(by(entry(450, 1_700_000_050_000, "from_the_future"))),
+        entry(300, 0, "unreadable"),
     ]
 }
 
@@ -216,6 +281,26 @@ fn control_requests() -> Samples<Incoming<ControlRequest>> {
             ),
         ),
         (
+            "control_request.list_audit.json",
+            request(
+                13,
+                ControlOp::ListAudit {
+                    before: Some(300),
+                    limit: Some(20),
+                },
+            ),
+        ),
+        (
+            "control_request.list_audit.newest.json",
+            request(
+                14,
+                ControlOp::ListAudit {
+                    before: None,
+                    limit: None,
+                },
+            ),
+        ),
+        (
             "control_request.unknown.json",
             unknown(json!({"id": 8, "op": "from_the_future", "detail": "example"})),
         ),
@@ -283,6 +368,26 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
         (
             "control_reply.revoked.json",
             reply(11, ControlResult::Revoked),
+        ),
+        (
+            "control_reply.audit.json",
+            reply(
+                14,
+                ControlResult::Audit {
+                    entries: audit_entries(),
+                    next: Some(300),
+                },
+            ),
+        ),
+        (
+            "control_reply.audit.last.json",
+            reply(
+                13,
+                ControlResult::Audit {
+                    entries: vec![entry(0, 1_700_000_000_000, "log_created")],
+                    next: None,
+                },
+            ),
         ),
         (
             "control_reply.error.no_such_device.json",
@@ -729,6 +834,7 @@ variants!(ControlOp, control_op, CONTROL_OPS, {
     ControlOp::ResumeSession { .. } => "resume_session",
     ControlOp::ListDevices => "list_devices",
     ControlOp::RevokeDevice { .. } => "revoke_device",
+    ControlOp::ListAudit { .. } => "list_audit",
 });
 variants!(ControlLink, control_link, CONTROL_LINKS, {
     ControlLink::Ready { .. } => "ready",
@@ -743,6 +849,7 @@ variants!(ControlResult, control_result, CONTROL_RESULTS, {
     ControlResult::Stopped => "stopped",
     ControlResult::Devices { .. } => "devices",
     ControlResult::Revoked => "revoked",
+    ControlResult::Audit { .. } => "audit",
     ControlResult::Error { .. } => "error",
 });
 variants!(ControlEvent, control_event, CONTROL_EVENTS, {

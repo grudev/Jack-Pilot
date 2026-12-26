@@ -7,28 +7,25 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.Surface
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.jackpilot.android.home.HomeModel
+import dev.jackpilot.android.nav.Navigator
+import dev.jackpilot.android.nav.Screens
 import dev.jackpilot.android.pairing.AndroidHost
 import dev.jackpilot.android.pairing.PairingModel
 import dev.jackpilot.android.pairing.PairingScreens
 import dev.jackpilot.android.service.Connection
-import dev.jackpilot.android.service.isTrying
-import dev.jackpilot.android.ui.components.ConnectionStatus
-import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.theme.JackPilotTheme
-import dev.jackpilot.core.session.LinkState
 
 class MainActivity : ComponentActivity() {
     private val pairing by viewModels<PairingModel> {
         viewModelFactory { initializer { PairingModel(AndroidHost(application)) } }
+    }
+    private val home by viewModels<HomeModel> {
+        viewModelFactory { initializer { HomeModel(Connection::request) } }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,8 +37,18 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             JackPilotTheme {
+                val navigator = rememberSaveable(saver = Navigator.Saver) { Navigator() }
                 val state = pairing.stateWith(Connection.state)
-                if (state != null) PairingScreens(pairing, state) else HomeScreen(Connection.state)
+                if (state == null) {
+                    Screens(navigator, home, Connection.state)
+                } else {
+                    // What was open belongs to a Mac that this phone may not have any more.
+                    LaunchedEffect(Unit) {
+                        navigator.reset()
+                        home.forget()
+                    }
+                    PairingScreens(pairing, state)
+                }
             }
         }
     }
@@ -51,28 +58,5 @@ class MainActivity : ComponentActivity() {
         // After a reboot, for example, nothing else starts the service again.
         if (Connection.state == Connection.Off) Connection.resume(this)
         pairing.refresh()
-    }
-}
-
-@Composable
-fun HomeScreen(connection: LinkState) {
-    Surface(modifier = Modifier.fillMaxSize()) {
-        Column {
-            JackTopBar(stringResource(R.string.app_name), statusOf(connection))
-        }
-    }
-}
-
-private fun statusOf(state: LinkState): ConnectionStatus = when {
-    state == LinkState.Live -> ConnectionStatus.Connected
-    state.isTrying -> ConnectionStatus.Connecting
-    else -> ConnectionStatus.Offline
-}
-
-@Preview
-@Composable
-private fun HomeScreenPreview() {
-    JackPilotTheme {
-        HomeScreen(LinkState.Live)
     }
 }

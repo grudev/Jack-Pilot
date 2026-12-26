@@ -7,11 +7,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -46,7 +48,7 @@ enum class ConnectionStatus(
 
 /**
  * [title] is usually a session name. The status moves below it when both don't fit on a line. It is
- * null where there is no connection yet that could have one.
+ * null where there is no connection yet that could have one. [actions] sit at the end of the bar.
  */
 @Composable
 fun JackTopBar(
@@ -54,7 +56,11 @@ fun JackTopBar(
     status: ConnectionStatus?,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
-    windowInsets: WindowInsets = WindowInsets.statusBars,
+    // Also the sides: in landscape the navigation buttons or a cutout are there.
+    windowInsets: WindowInsets = WindowInsets.safeDrawing.only(
+        WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
+    ),
+    actions: (@Composable () -> Unit)? = null,
 ) {
     Row(
         modifier = modifier
@@ -62,7 +68,10 @@ fun JackTopBar(
             .background(JackColors.TopBar)
             .windowInsetsPadding(windowInsets)
             .heightIn(min = 56.dp)
-            .padding(start = if (onBack == null) 17.dp else 4.dp, end = 17.dp),
+            .padding(
+                start = if (onBack == null) 17.dp else 4.dp,
+                end = if (actions == null) 17.dp else 4.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onBack != null) {
@@ -92,6 +101,7 @@ fun JackTopBar(
             )
             if (status != null) StatusLabel(status)
         }
+        actions?.invoke()
     }
 }
 

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="audit_title">Audit log</string>
+    <string name="audit_asking">Asking your Mac…</string>
+    <string name="audit_newer">Newer entries</string>
+    <string name="audit_try_again">Try again</string>
+    <string name="audit_no_page">These entries couldn’t be loaded from your Mac.</string>
+    <string name="audit_another_log">Your Mac’s log is another one now. It’s shown again from the newest entry.</string>
+    <string name="audit_close">Close</string>
+
+    <string name="audit_this_phone">This phone</string>
+    <string name="audit_your_mac">Your Mac</string>
+
+    <string name="audit_log_created">the log was created</string>
+    <string name="audit_paired">paired, approved at your Mac</string>
+    <string name="audit_pairing_refused">pairing refused</string>
+    <string name="audit_connected">connected</string>
+    <string name="audit_refused_key">a device that isn’t paired was refused</string>
+    <plurals name="audit_refused_keys_left_out">
+        <item quantity="one">%1$d more device that isn’t paired was refused</item>
+        <item quantity="other">%1$d more devices that aren’t paired were refused</item>
+    </plurals>
+    <string name="audit_started">started</string>
+    <string name="audit_resumed">resumed</string>
+    <string name="audit_stopped">stopped</string>
+    <string name="audit_renamed">renamed “%1$s” to “%2$s”</string>
+    <string name="audit_prompt">sent a prompt</string>
+    <string name="audit_approved">approved a request</string>
+    <string name="audit_denied">denied a request</string>
+    <string name="audit_answered">answered a question</string>
+    <string name="audit_interrupt">interrupted Jack</string>
+    <string name="audit_revoked">removed %1$s</string>
+    <string name="audit_revoked_unknown">removed a device</string>
+    <string name="audit_unreadable">An entry that can’t be read.</string>
+
+    <string name="audit_fact_time">Time</string>
+    <string name="audit_fact_device">Device</string>
+    <string name="audit_fact_fingerprint">Its fingerprint</string>
+    <string name="audit_fact_session">Session</string>
+    <string name="audit_fact_session_id">Session id</string>
+    <string name="audit_fact_new_name">New name</string>
+    <string name="audit_fact_removed">Removed device</string>
+    <string name="audit_fact_removed_fingerprint">Removed fingerprint</string>
+    <string name="audit_fact_reason">Reason</string>
+    <string name="audit_fact_last">Last key refused</string>
+</resources>

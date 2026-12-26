@@ -59,9 +59,23 @@ In the last two cases, an `oldest_seq` above 1 in `ready` means that older histo
 - **What happens to a revoked device:** all its connections close at once, those of its sessions too, with the WebSocket code 1008. Its sessions go on. A request of it that has begun is still carried out, but gets no reply. The daemon begins nothing new for it, and a `revoke_device` that still waits for another one to finish does nothing any more: if two devices revoke each other, the first one wins.
 - **A device that revokes itself:** `revoked` is the last message on the connection that asked, just before it closes. If the message does not arrive, the phone sees only the close, and the next connection ends with `access_denied`.
 - **No such device:** code `no_such_device`, also for one that was revoked a moment ago. A `fingerprint` that cannot be read is a wrong field, code `bad_frame`.
-- **Code `busy` for `revoke_device`:** the daemon could not write to its disk. The `message` says whether the device is refused already. Send the request again.
+- **Code `busy` for `revoke_device`:** the daemon could not write to its disk. The `message` says whether the device is refused already. Send the request again. A device that revoked itself and is refused already cannot: the daemon takes nothing from it any more, so only another paired device can send it.
 
 **Not paired any more:** on the main port, only the TLS alert `access_denied` means that the daemon does not know the phone's key, and only then may the phone forget its pairing. With TLS 1.3 it can come after the phone's side of the handshake is finished. Any other alert or close is a failure to try again after, for example `handshake_failure` when the daemon cannot read its own list of devices.
+
+### The audit log
+
+`list_audit` is a control request that reads the log of who did what. Any paired device may read it, as it may list devices. Nothing in the protocol changes or deletes an entry, and reading makes none.
+
+- **Pages:** newest first. Without `before`, the reply begins with the newest entry. It has `next` if there may be older ones: send it as `before` for the page after this one. Without `next` this was the last page. Entries that are written meanwhile are newer, so they neither shift a page nor appear in a later one.
+- **`limit`:** 1 to 100 entries, 50 without it. More means 100, and 0 means 1. A page also ends before its entries pass 256 KiB together, so it can have fewer entries than `limit` and still have a `next`. It always has at least one, unless there is none left.
+- **`id`, `before`, `next`:** numbers that only the daemon understands. An `id` is unique and larger for a newer entry. If the daemon answers a `before` with `bad_frame`, the log is another one now: load it again from the newest entry.
+- **`action`:** `log_created`, `paired`, `pairing_refused`, `connected`, `refused_key`, `refused_keys_left_out`, `started`, `resumed`, `stopped`, `renamed`, `prompt`, `interrupt`, `revoked` or `unreadable`. More will come: show an unknown one with its name. An entry says that something was about to happen, not that it worked.
+- **`by`:** the device that did it. Absent means at the Mac itself. A `paired` entry has the new device in `by`, and the person at the Mac approved it.
+- **`unreadable`:** the line in the log is damaged or cut off. It has no other field, and its `ts` is 0, so show no time and no device for it.
+- **Fields:** `session` (its `id`, and the `name` it had then), `device` (the revoked one), `text` (a prompt), `new_name`, `reason`, `count` and `last` (the short fingerprint of the last device that `count` counts). Each is there only for the actions that have it. A device may have no `name`.
+- **Escaping:** the daemon has made invisible and direction-changing characters visible, as `\u202e` and the like. Line breaks and tabs stay in `text`. In every field but `text`, the path of the home folder is `~`. A prompt can hold anything a person typed, also a password.
+- **Code `busy`:** the Mac cannot read its log now.
 
 ### Permission requests and questions
 
@@ -83,6 +97,12 @@ When a line from Jack cannot be passed on, the daemon sends `pilot_line_dropped`
 - **`bytes`:** the length of the line.
 - **`was`:** `result` means that the turn is over, although its `result` never comes. `init` means that a turn began. For any other line, or if the daemon could not tell, the field is absent. Treat an unknown value like an absent one.
 
+### A lost turn
+
+When Jack ends in the middle of a turn, the daemon sends `pilot_turn_lost`. It stands for the running turn **and** for every accepted prompt that waited behind it. Their answers never come, and nobody sends them again by itself. "Lost" is about the answer: Jack may have done a part of the work already.
+
+Jack runs the prompts one after the other, one turn each, so the lost ones are those after the prompt of the last turn that ended. A prompt can be sent during an earlier turn, so go by their order and not by where the end of a turn stands: among the `pilot_prompt` messages since `pilot_session_started`, one is answered for each turn that has ended. A turn begins with Jack's `system` message of subtype `init` and ends with a `result`; a `result` without a new `init` before it is about work in the background and ends no further turn. A prompt whose `say` got an `error` can be in the history too; it never ran and does not count.
+
 ### After an error
 
 These errors close the connection:
@@ -100,7 +120,7 @@ The pairing connection has no error message. The daemon sends `refused` and clos
 
 ## Rules for all messages
 
-- **Numbers:** a number in `id`, `seq`, `ts`, `timeout_ms`, `bytes`, `started_at`, `paired_at` or `last_seen` is always below 2^53, so every JSON reader can hold it exactly.
+- **Numbers:** a number in `id`, `seq`, `ts`, `timeout_ms`, `bytes`, `started_at`, `paired_at`, `last_seen`, `before`, `next`, `limit` or `count` is always below 2^53, so every JSON reader can hold it exactly.
 - **Times:** `ts`, `started_at`, `paired_at` and `last_seen` are milliseconds since the Unix epoch.
 - **Optional fields:** an absent field is left out. It is never sent as `null`.
 - **Repeated keys:** a sender never puts the same key twice in one object. A receiver takes the last one or refuses the message.
@@ -116,7 +136,7 @@ A newer app or daemon can send a type that the other side does not know. This mu
 - **Unknown `op` in a control request:** the daemon reads the `id` and answers with an error, code `unknown_op`.
 - **Unknown `result` in a control reply:** the phone reads the `id` and treats that request as failed.
 - **An `id` anywhere else:** only an unknown `op` or `result` has the `id` of a request. An unknown `event` or `type` can have an `id` that means something else. Ignore the whole message, and do not touch the request with that number. The sample is `control_event.unknown.with_id.json`.
-- **Unknown `msg.type` that starts with `pilot_`:** ignore `msg`, but count the frame's `seq` as received. Other `msg` types come from Jack.
+- **Unknown `msg.type` that starts with `pilot_`:** count the frame's `seq` as received and read nothing else from `msg`. A client may ignore it or show that something unknown came, but never as an error. Other `msg` types come from Jack.
 - **Unknown `type` inside `pending`:** ignore that entry, and use the rest of `ready`. The sample is `agent_frame.ready.unknown_pending.json`.
 - **Unknown field in a known type:** ignore the field.
 - **Known type with a missing or wrong field:** this is an error, code `bad_frame`. It is not an unknown type.
@@ -134,9 +154,11 @@ A newer app or daemon can send a type that the other side does not know. This mu
 | `no_such_project` | There is no project with this name. |
 | `no_such_session` | There is no session with this id. A session connection closes. |
 | `no_such_device` | No paired device has this fingerprint. |
-| `not_running` | The session exists, but Jack does not run in it. |
+| `not_running` | The session exists, but Jack does not run in it. Also an answer to `start_session` and `resume_session`: see below. |
 | `busy` | The session or the daemon cannot do this now. Try again later. |
 | `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. |
+
+`start_session` and `resume_session` get `not_running` when Jack is of a kind that the daemon does not support: what it wrote first is not what the daemon expects, or it wrote nothing for too long. The daemon has stopped it, there is no new session, and a resumed one is as before. `message` says that this version of Jack isn't supported; don't try again by itself. A Jack that ends by itself without writing anything is not this error: the reply is `started` or `resumed`, and `pilot_session_stopped` with `requested` false follows in the session.
 
 More codes can come later. Treat an unknown code as a plain failure and show `message`.
 

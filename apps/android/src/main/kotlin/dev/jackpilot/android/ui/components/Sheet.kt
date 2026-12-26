@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
@@ -61,6 +63,45 @@ fun JackSheet(
     onDismiss: () -> Unit,
     actions: @Composable () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
+) {
+    SheetFrame(visible, title, onDismiss) { modifier ->
+        SheetBody(title = title, actions = actions, modifier = modifier, content = content)
+    }
+}
+
+/**
+ * A [JackSheet] for a long text: it lays out only the items that are in view. [actions] stay in
+ * view.
+ */
+@Composable
+fun JackListSheet(
+    visible: Boolean,
+    title: String,
+    onDismiss: () -> Unit,
+    actions: @Composable () -> Unit,
+    content: LazyListScope.() -> Unit,
+) {
+    SheetFrame(visible, title, onDismiss) { modifier ->
+        Column(
+            modifier = modifier.padding(start = 17.dp, end = 17.dp, top = 20.dp, bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            LazyColumn(Modifier.weight(1f, fill = false)) {
+                item { SheetTitle(title) }
+                content()
+            }
+            actions()
+        }
+    }
+}
+
+/** The window, the scrim and the movement of a sheet. */
+@Composable
+private fun SheetFrame(
+    visible: Boolean,
+    title: String,
+    onDismiss: () -> Unit,
+    body: @Composable (Modifier) -> Unit,
 ) {
     val state = remember { MutableTransitionState(false) }
     state.targetState = visible
@@ -109,13 +150,10 @@ fun JackSheet(
                     color = JackColors.Sheet,
                     contentColor = JackColors.Text,
                 ) {
-                    SheetBody(
-                        title = title,
-                        actions = actions,
-                        modifier = Modifier.windowInsetsPadding(
+                    body(
+                        Modifier.windowInsetsPadding(
                             WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom),
                         ),
-                        content = content,
                     )
                 }
             }
@@ -151,16 +189,21 @@ private fun SheetBody(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text(
-                text = title,
-                modifier = Modifier.semantics { heading() },
-                color = JackColors.Text,
-                style = JackType.SheetTitle,
-            )
+            SheetTitle(title)
             content()
         }
         actions()
     }
+}
+
+@Composable
+private fun SheetTitle(title: String) {
+    Text(
+        text = title,
+        modifier = Modifier.semantics { heading() },
+        color = JackColors.Text,
+        style = JackType.SheetTitle,
+    )
 }
 
 /** A command or other exact text. Long lines wrap, so nothing hides past the edge. */

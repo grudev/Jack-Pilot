@@ -1,0 +1,129 @@
+package dev.jackpilot.android.chat
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import dev.jackpilot.android.R
+import dev.jackpilot.android.ui.components.ButtonKind
+import dev.jackpilot.android.ui.components.InputBar
+import dev.jackpilot.android.ui.components.JackButton
+import dev.jackpilot.android.ui.components.shown
+import dev.jackpilot.android.ui.theme.JackColors
+import dev.jackpilot.android.ui.theme.JackPairs
+import dev.jackpilot.android.ui.theme.JackShapes
+import dev.jackpilot.android.ui.theme.JackType
+
+/** Below the list: what needs a word, and the field. */
+@Composable
+internal fun Writing(model: ChatModel) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            // The keyboard is one of these.
+            .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(
+                    WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal,
+                ),
+            )
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ResumeBar(model)
+        model.notice?.let {
+            Card {
+                Said(stringResource(it))
+                JackButton(stringResource(R.string.chat_close), model::closeNotice)
+            }
+        }
+        // One at a time, the oldest first.
+        model.returned.firstOrNull()?.let { ReturnedCard(model, it) }
+        model.fieldProblem?.let { Hint(stringResource(it)) }
+        if (model.saysGoesLater) Hint(stringResource(R.string.chat_goes_later))
+        InputBar(
+            value = model.field,
+            onValueChange = model::write,
+            onSend = model::send,
+            placeholder = stringResource(R.string.chat_placeholder),
+        )
+    }
+}
+
+@Composable
+private fun ResumeBar(model: ChatModel) {
+    LaunchedEffect(model, model.showsResume) { model.forgetResumeProblem() }
+    if (!model.showsResume) return
+    Card {
+        Said(stringResource(R.string.chat_not_running))
+        model.resumeProblem?.let {
+            Said(stringResource(it.why, it.message.orEmpty()))
+        }
+        if (model.isResuming) Said(stringResource(R.string.home_starting))
+        JackButton(
+            stringResource(R.string.home_resume),
+            model::resume,
+            enabled = !model.isResuming,
+        )
+    }
+}
+
+@Composable
+private fun ReturnedCard(model: ChatModel, one: Returned) {
+    Card {
+        Said(stringResource(one.why, one.message.orEmpty()))
+        val text = one.text
+        if (text != null && !one.isInField) Said(shown(text, PREVIEW, keepLines = true, keepEmoji = true))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (text != null && !one.isInField) {
+                JackButton(
+                    stringResource(R.string.chat_put_back),
+                    { model.putBack(one) },
+                    enabled = model.field.isEmpty(),
+                )
+            }
+            JackButton(
+                stringResource(R.string.chat_close),
+                { model.seen(one) },
+                kind = ButtonKind.Deny,
+            )
+        }
+    }
+}
+
+@Composable
+private fun Card(content: @Composable () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(JackPairs.Deny.container, JackShapes.Row)
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .padding(horizontal = 15.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) { content() }
+}
+
+@Composable
+private fun Said(text: String) {
+    Text(text, color = JackPairs.Deny.content, style = JackType.Body)
+}
+
+@Composable
+private fun Hint(text: String) {
+    Text(text, color = JackColors.SecondaryText, style = JackType.Small)
+}

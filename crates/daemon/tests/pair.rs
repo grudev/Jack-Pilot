@@ -332,6 +332,8 @@ impl Setup {
         std::fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
 
         let mut command = self.command("run");
+        command.env("JACK_BASE_URL", "http://192.0.2.10");
+        command.env("JACK_MODEL", "example");
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = start(&mut command);

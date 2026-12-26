@@ -1,6 +1,6 @@
 //! The command line.
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, OsStr};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,8 +19,10 @@ use tokio::signal::unix::{signal, SignalKind};
 
 use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Socket};
 use crate::control;
-use crate::jack::guard;
+use crate::doctor;
+use crate::jack::{guard, launch};
 use crate::net::{Entrance, Options};
+use crate::own_log;
 use crate::pair;
 use crate::session::{Manager, Settings, Times};
 use crate::state::State;
@@ -72,6 +74,14 @@ enum Command {
         #[command(flatten)]
         state: StateDir,
     },
+    /// Report every step of the setup, what needs attention and what to do next. It changes nothing.
+    Doctor {
+        /// For programs
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        state: StateDir,
+    },
     /// Jack runs this before every tool call; people never do.
     #[command(hide = true)]
     Guard {
@@ -100,6 +110,7 @@ pub fn main() -> ExitCode {
         Command::Devices { state } => state.dir().and_then(|dir| devices(&dir)),
         Command::Revoke { device, state } => revoke(state, device),
         Command::Pair { state } => pair(state),
+        Command::Doctor { json, state } => state.dir().and_then(|dir| doctor(dir, json)),
         Command::Guard { git } => return guard::run(&git),
     };
     match result {
@@ -113,7 +124,11 @@ pub fn main() -> ExitCode {
 }
 
 fn run(dir: &Path) -> Result<()> {
+    // Before anything is written. Also before the start can fail: launchd starts a daemon that failed
+    // again and again, and each one adds to the log.
+    own_log::watch(dir, own_log::Limits::default(), own_log::EVERY);
     let state = open_to_run(dir)?;
+    say_missing_model_settings();
     let settings = Settings {
         jack: find_jack().unwrap_or_else(|| {
             // Not the end: the devices can still be managed, and old sessions read.
@@ -143,7 +158,7 @@ fn run(dir: &Path) -> Result<()> {
         manager.clean_logs(state.config());
         let handler = move |connection| control::handle(connection, manager.clone());
         let entrance = Entrance::open(&state, Options::new(state.config(), handler)).await?;
-        let admin = Admin::open(socket, &state, entrance.live())?;
+        let admin = Admin::open(socket, &state, entrance.live(), entrance.listening())?;
         let listening = entrance.listening().borrow().clone();
         let addrs: Vec<_> = listening.iter().map(ToString::to_string).collect();
         let line = if addrs.is_empty() {
@@ -166,11 +181,36 @@ fn run(dir: &Path) -> Result<()> {
     ended
 }
 
+/// It succeeds whenever the report was written, whatever is in it.
+fn doctor(dir: PathBuf, json: bool) -> Result<()> {
+    let report = doctor::report(&mut doctor::Setup::real(dir)?);
+    let text = if json { report.json()? } else { report.text() };
+    writeln!(io::stdout(), "{}", text.trim_end()).context("cannot write the report")
+}
+
+/// A daemon that launchd started has none of them. Only the names are written, never a value.
+fn say_missing_model_settings() {
+    let env: Vec<_> = std::env::vars_os().collect();
+    let missing = launch::missing_model_settings(&env);
+    if !missing.is_empty() {
+        let _ = writeln!(
+            io::stderr(),
+            "error: missing or empty in the environment of this daemon: {}. Jack can't reach a model \
+             without them",
+            missing.join(" and ")
+        );
+    }
+}
+
 /// The first `jack` in `PATH`. A relative entry does not count: it would mean another folder for each
 /// place from which the daemon is started.
 fn find_jack() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let programs = std::env::split_paths(&path).map(|dir| dir.join("jack"));
+    find_jack_in(&std::env::var_os("PATH")?)
+}
+
+/// [`find_jack`] with a `PATH` of the caller's choice.
+pub(crate) fn find_jack_in(path: &OsStr) -> Option<PathBuf> {
+    let programs = std::env::split_paths(path).map(|dir| dir.join("jack"));
     let mut programs = programs.filter(|program| program.is_absolute());
     programs.find(|program| {
         let meta = std::fs::metadata(program);
