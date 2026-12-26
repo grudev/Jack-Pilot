@@ -48,6 +48,9 @@ internal class MacLink(
          * thread of the scheduler: the alarm that begins a try keeps the phone awake only there.
          */
         fun onTrying(isTrying: Boolean)
+
+        /** What the open chat hears: whether Jack runs in its session. */
+        fun onRuns(session: String, runs: Boolean) = Unit
     }
 
     /** What is still on its way to the main thread then belongs to an older connection. */
@@ -61,6 +64,10 @@ internal class MacLink(
     @Volatile
     private var session: OpenSession? = null
     private var hasAskedName = false
+
+    /** The session whose chat is open, connected and caught up, so it says by itself when it ends. */
+    var heard: String? = null
+        private set
 
     /** Who waits for each request. Only on the thread of the [scheduler]. */
     private val waiting = mutableMapOf<Long, (Answer) -> Unit>()
@@ -94,10 +101,22 @@ internal class MacLink(
         val unsent = prompts ?: return null
         if (isOver) return null
         session?.close()
+        heard = null
         val folder = File(texts, random.nextLong().toULong().toString(16))
         val new = OpenSession(
             id, name, mac, scheduler, main, SavedPrompts(unsent), folder, saved.myName,
-            onClosed = { if (session === it) session = null },
+            onClosed = {
+                if (session === it) {
+                    session = null
+                    heard = null
+                }
+            },
+            onRuns = { runs ->
+                if (!isOver) {
+                    heard = id.takeIf { runs != null }
+                    runs?.let { listener.onRuns(id, it) }
+                }
+            },
         )
         session = new
         askName()
@@ -127,6 +146,7 @@ internal class MacLink(
         isOver = true
         session?.end(LinkState.Offline(OfflineReason.Off))
         session = null
+        heard = null
         scheduler.post(mac::stop)
     }
 
@@ -157,6 +177,7 @@ internal class MacLink(
                     SavedConnection.forget(preferences, removed = true)
                     session?.end(state)
                     session = null
+                    heard = null
                     prompts?.let(SavedPrompts::clear)
                 }
                 // Not Live when the chat was opened, so nobody could be asked.

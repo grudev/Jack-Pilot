@@ -1,6 +1,7 @@
 package dev.jackpilot.android.connect
 
 import android.app.Application
+import androidx.core.content.edit
 import dev.jackpilot.android.push.Push
 import dev.jackpilot.android.service.Connection
 import java.io.File
@@ -12,11 +13,25 @@ class DebugApp : Application() {
     lateinit var push: PushProbe
         private set
 
+    /** Stay connected without a session. Stored, because Android ends the process during a night. */
+    var isHeld: Boolean
+        get() = settings.getBoolean(HELD, false)
+        set(value) {
+            settings.edit { putBoolean(HELD, value) }
+            Connection.holdChanged()
+        }
+    private val settings get() = getSharedPreferences("connect", MODE_PRIVATE)
+
     override fun onCreate() {
         super.onCreate()
         log = ConnectionLog(File(filesDir, "connection.log"))
         Connection.observer = log
+        Connection.isHeld = { isHeld }
         push = PushProbe(this, log)
         Push.observer = push
+    }
+
+    private companion object {
+        const val HELD = "held"
     }
 }

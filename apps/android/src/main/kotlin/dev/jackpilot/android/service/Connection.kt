@@ -1,7 +1,12 @@
 package dev.jackpilot.android.service
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -11,7 +16,10 @@ import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.wire.ControlOp
 
-/** The one connection to a Mac, for the screens. [ConnectionService] owns it. Main thread only. */
+/**
+ * The one connection to a Mac, for the screens. [ConnectionService] owns it, and is there while a
+ * screen is open or a session is active. Main thread only.
+ */
 object Connection {
     /** Hears everything, also when no screen is open. */
     interface Observer {
@@ -31,9 +39,25 @@ object Connection {
 
     var observer: Observer? = null
 
+    /** Whether a session has become active while the app was in use, and one still is. */
+    internal var hasNewSession by mutableStateOf(false)
+
+    /** Whether to stay connected without a session. Only a debug build asks, for measurements. */
+    internal var isHeld: () -> Boolean = { false }
+
     internal var service: ConnectionService? = null
 
-    /** Call it while a screen is open: Android rarely lets the background start a service. */
+    /** Call it when an activity starts, and [screenClosed] when it stops. */
+    fun screenOpened(context: Context) = OpenScreens.opened(context.applicationContext)
+
+    fun screenClosed() = OpenScreens.closed()
+
+    /** What [isHeld] says has changed. */
+    internal fun holdChanged() {
+        service?.settle()
+    }
+
+    /** Without an open screen, the next one connects. */
     fun open(context: Context, connection: SavedConnection) {
         // The old one may not write over what is saved now.
         service?.disconnect()
@@ -43,16 +67,32 @@ object Connection {
             SavedPrompts.clear(SavedPrompts.preferences(context))
         }
         SavedConnection.save(preferences, connection)
-        start(context)
+        service?.connect()
     }
 
     /** Goes back to the saved connection, if there is one. */
     fun resume(context: Context) {
         val preferences = SavedConnection.preferences(context)
         if (SavedConnection.load(preferences) != null) {
-            start(context)
+            // If it is only just being made for the screen, it connects by itself.
+            service?.connect()
         } else if (SavedConnection.wasRemoved(preferences)) {
             state = LinkState.NotPaired
+        }
+    }
+
+    /**
+     * Connects for a moment after a push, also without a screen. Android may not allow that, and
+     * throws.
+     */
+    fun look(context: Context) {
+        val service = service
+        if (service != null) {
+            service.connect()
+        } else if (SavedConnection.load(SavedConnection.preferences(context)) != null) {
+            val look = Intent(context, ConnectionService::class.java)
+                .setAction(ConnectionService.LOOK)
+            context.startForegroundService(look)
         }
     }
 
@@ -61,9 +101,9 @@ object Connection {
         service?.disconnect()
         SavedConnection.forget(SavedConnection.preferences(context), removed = false)
         SavedPrompts.clear(SavedPrompts.preferences(context))
+        ActiveSessions.of(context).clear()
         state = Off
-        // If the service is only just starting, it finds nothing saved and ends by itself.
-        service?.stopSelf()
+        service?.forget()
     }
 
     /** Asks the Mac. [onAnswer] is called once, on the main thread. */
@@ -82,14 +122,55 @@ object Connection {
     fun showEvent() {
         service?.showEvent()
     }
+}
 
-    private fun start(context: Context) {
-        context.startForegroundService(Intent(context, ConnectionService::class.java))
+/** Whether opening the app has to connect: nothing else does it in these states. */
+internal fun needsNewTry(state: LinkState): Boolean =
+    state == Connection.Off || state == LinkState.WrongVersion
+
+/** Keeps the service bound while a screen is open. */
+private object OpenScreens {
+    /** The next screen opens in this time when the phone is turned, or one follows another. */
+    private const val PAUSE_MS = 2_000L
+
+    private val main = Handler(Looper.getMainLooper())
+    private var count = 0
+    private var boundBy: Context? = null
+    private val unbind = Runnable {
+        boundBy?.unbindService(binding)
+        boundBy = null
+    }
+
+    fun opened(app: Context) {
+        count++
+        main.removeCallbacks(unbind)
+        if (boundBy != null) return
+        boundBy = app
+        val service = Intent(app, ConnectionService::class.java)
+        app.bindService(service, binding, Context.BIND_AUTO_CREATE)
+    }
+
+    fun closed() {
+        count--
+        if (count == 0) main.postDelayed(unbind, PAUSE_MS)
+    }
+
+    /** Only holds on to the service: it is in the same process. */
+    private val binding = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) = Unit
+        override fun onServiceDisconnected(name: ComponentName) = Unit
     }
 }
 
 enum class ServiceEvent {
+    /** In the foreground now, so it lives on without a screen. */
     Started,
+
+    /** No reason to live on without a screen any more. */
+    LeftForeground,
+
+    /** The Mac was away for too long. */
+    GivenUp,
 
     /** Android had ended the process, and started the service again by itself. */
     Restarted,

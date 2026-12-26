@@ -378,6 +378,20 @@ class Setup(saved: SavedSession = SavedSession(), automatic: Boolean = true) {
         network.settle()
     }
 
+    /**
+     * Whether no try and no prompt waits for its time. A live connection has one timer: after that
+     * it has held for long enough, and nothing happens.
+     */
+    fun nothingWaits(): Boolean {
+        val before = network.sockets.toList()
+        repeat(network.live.size) {
+            if (scheduler.nextIn == null) return@repeat
+            check(scheduler.nextIn!! <= Duration.ofSeconds(30)) { "a longer wait" }
+            timePasses()
+        }
+        return scheduler.nextIn == null && network.sockets == before
+    }
+
     /** The connections break, and come back after the wait. */
     fun reconnect() {
         network.breakAll()

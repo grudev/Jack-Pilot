@@ -44,7 +44,7 @@ class PushReceiver : PushService() {
 
     private fun connect() {
         try {
-            Connection.resume(applicationContext)
+            Connection.look(applicationContext)
         } catch (e: ForegroundServiceStartNotAllowedException) {
             // Needs a distributor that raises us, or the battery exemption.
             Log.w(TAG, "a push may not start the connection", e)

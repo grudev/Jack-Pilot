@@ -94,6 +94,11 @@ class OpenSession internal constructor(
     folder: File,
     myName: String?,
     private val onClosed: (OpenSession) -> Unit,
+    /**
+     * Hears whether Jack runs, on the main thread: once all that the Mac had is read, and then each
+     * time that it changes. Null when the connection is lost: from then on it can't know.
+     */
+    private val onRuns: (Boolean?) -> Unit = {},
 ) : ChatSession {
     private var view by mutableStateOf(View())
     private var isClosed = false
@@ -141,6 +146,12 @@ class OpenSession internal constructor(
     private var caughtUp = false
     private var readySeq: Long? = null
     private var isRunning = false
+
+    /** Whether Jack runs, by the last start or end in the history. */
+    private var hasJack: Boolean? = null
+
+    /** What [onRuns] has heard on this connection. */
+    private var toldRuns: Boolean? = null
     private var unaccepted = emptyList<Prompt>()
     private val earlier = mutableListOf<Prompt>()
     private val again = LinkedHashSet<String>()
@@ -317,6 +328,19 @@ class OpenSession internal constructor(
         // The daemon knows of prompts that Jack never got. The history does not.
         log.setInTurn(isRunning)
         publish()
+        tellRuns()
+    }
+
+    private fun tellRuns() {
+        if (!caughtUp) return
+        // With neither in the history, its beginning is gone. An end would still be there.
+        val runs = hasJack ?: true
+        if (runs != toldRuns) tellRuns(runs)
+    }
+
+    private fun tellRuns(runs: Boolean?) {
+        toldRuns = runs
+        main { if (!isClosed) onRuns(runs) }
     }
 
     private fun publishSoon() {
@@ -367,9 +391,13 @@ class OpenSession internal constructor(
         override fun onState(state: LinkState) {
             if (isGone) return
             this@OpenSession.state = state
-            if (state != LinkState.Live) caughtUp = false
+            if (state != LinkState.Live) {
+                caughtUp = false
+                if (toldRuns != null) tellRuns(null)
+            }
             if (state == LinkState.Offline(OfflineReason.NoSuchSession)) {
                 trouble = ChatProblem.NoSuchSession
+                tellRuns(false)
             }
             publish()
         }
@@ -384,6 +412,7 @@ class OpenSession internal constructor(
             if (log.add(item).isNotEmpty()) haveRowsChanged = true
             notePilot(item)
             checkCaughtUp()
+            tellRuns()
             publishSoon()
         }
 
@@ -392,7 +421,11 @@ class OpenSession internal constructor(
             val msg = frame.msg as? JsonObject ?: return
             when (textOf(msg["type"])) {
                 "pilot_prompt" -> textOf(msg["id"])?.let(inHistory::add)
-                "pilot_session_started" -> isHeldForResume = false
+                "pilot_session_started" -> {
+                    isHeldForResume = false
+                    hasJack = true
+                }
+                "pilot_session_stopped" -> hasJack = false
             }
         }
 

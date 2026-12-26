@@ -26,7 +26,9 @@ data class SavedConnection(
         private const val DAEMON = "daemon"
         private const val ADDRESSES = "addresses"
         private const val PORT = "port"
-        private const val PING_SECONDS = "ping_seconds"
+
+        /** Not the usual one, or a phone that is paired already would never get a better one. */
+        private const val TEST_PING_SECONDS = "test_ping_seconds"
         private const val MY_NAME = "my_name"
         private const val REMOVED = "removed"
 
@@ -49,10 +51,12 @@ data class SavedConnection(
                 ?.let { AddressBook.decode(it, allowLoopback) }
             val port = (saved[PORT] as? Int)?.takeIf { it in 1..0xffff }
             // Zero would turn the pings off.
-            val ping = (saved[PING_SECONDS] as? Long)?.takeIf { it in 1..3600 }
-            if (daemon == null || addresses == null || port == null || ping == null) return null
+            val ping = (saved[TEST_PING_SECONDS] as? Long)?.takeIf { it in 1..3600 }
+                ?.let(Duration::ofSeconds)
+                ?: DaemonClient.DEFAULT_PING_INTERVAL
+            if (daemon == null || addresses == null || port == null) return null
             val name = saved[MY_NAME] as? String
-            return SavedConnection(daemon, addresses, port, Duration.ofSeconds(ping), name)
+            return SavedConnection(daemon, addresses, port, ping, name)
         }
 
         internal fun save(preferences: SharedPreferences, connection: SavedConnection) =
@@ -61,7 +65,8 @@ data class SavedConnection(
                 putString(DAEMON, connection.daemon.toString())
                 putString(ADDRESSES, connection.addresses.encode())
                 putInt(PORT, connection.port)
-                putLong(PING_SECONDS, connection.pingInterval.seconds)
+                connection.pingInterval.takeIf { it != DaemonClient.DEFAULT_PING_INTERVAL }
+                    ?.let { putLong(TEST_PING_SECONDS, it.seconds) }
                 connection.myName?.let { putString(MY_NAME, it) }
             }
 

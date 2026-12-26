@@ -178,9 +178,48 @@ class MacClientTest {
         setup.network.isAutomatic = true
         setup.network.settle()
         assertEquals(LinkState.Live, setup.app.states.last())
+        // It has held for a while.
+        setup.scheduler.timePasses()
         setup.network.breakAll()
         setup.network.settle()
         assertEquals(1, setup.scheduler.nextIn?.seconds)
+    }
+
+    @Test
+    fun session_a_mac_that_is_ready_and_then_drops_is_asked_less_and_less() {
+        val setup = Setup(automatic = false)
+        setup.network.isAutomatic = true
+        setup.client().start()
+        setup.network.settle()
+        val waits = List(8) {
+            assertEquals(LinkState.Live, setup.app.states.last())
+            setup.network.breakAll()
+            setup.network.settle()
+            val wait = setup.scheduler.nextIn?.seconds
+            setup.scheduler.timePasses()
+            setup.network.settle()
+            wait
+        }
+        assertEquals(listOf<Long?>(1, 2, 4, 8, 16, 32, 60, 60), waits)
+    }
+
+    @Test
+    fun session_a_connection_that_brought_something_new_is_tried_again_soon() {
+        val setup = Setup()
+        setup.start()
+        fun waitAfterDrop(): Long? {
+            setup.socket.breaks()
+            setup.network.settle()
+            val wait = (setup.screen.states.last() as LinkState.Reconnecting).retryIn
+            while (setup.screen.states.last() != LinkState.Live) setup.timePasses()
+            return wait?.seconds
+        }
+        assertEquals(listOf<Long?>(1, 2, 4), List(3) { waitAfterDrop() })
+        repeat(3) {
+            setup.daemon.write("news $it")
+            setup.network.settle()
+            assertEquals(1, waitAfterDrop())
+        }
     }
 
     @Test
@@ -270,7 +309,7 @@ class MacClientTest {
         setup.network.settle()
         assertEquals(LinkState.Live, setup.app.states.last())
         assertEquals(LinkState.Live, setup.screen.states.last())
-        assertNull(setup.scheduler.nextIn)
+        assertTrue(setup.nothingWaits())
 
         // Also when connected, and what the old connection still says does not count.
         val old = setup.socket
@@ -338,7 +377,7 @@ class MacClientTest {
         }
         setup.network.settle()
         assertEquals(before, setup.app.states)
-        assertNull(setup.scheduler.nextIn)
+        assertTrue(setup.nothingWaits())
     }
 
     @Test

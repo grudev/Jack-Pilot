@@ -1,6 +1,7 @@
 package dev.jackpilot.android.nav
 
 import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -86,9 +87,18 @@ internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
     }
 }
 
-/** What a paired phone shows. */
+/**
+ * What a paired phone shows.
+ *
+ * @param refused what does not work without a permission, for the home screen
+ */
 @Composable
-internal fun Screens(navigator: Navigator, home: HomeModel, connection: LinkState) {
+internal fun Screens(
+    navigator: Navigator,
+    home: HomeModel,
+    connection: LinkState,
+    @StringRes refused: Int?,
+) {
     // Before the screen, so that what it has open closes first.
     BackHandler(enabled = navigator.stack.size > 1, onBack = navigator::back)
     val screen = navigator.current
@@ -108,6 +118,7 @@ internal fun Screens(navigator: Navigator, home: HomeModel, connection: LinkStat
                 onChat = { navigator.open(Screen.Chat(it.session, it.name)) },
                 onDevices = { navigator.open(Screen.Devices) },
                 onAudit = { navigator.open(Screen.Audit) },
+                refused = refused,
             )
             is Screen.Chat -> ChatScreen(screen.session, screen.name, navigator::back)
             Screen.Devices -> DevicesScreen(navigator::back)
