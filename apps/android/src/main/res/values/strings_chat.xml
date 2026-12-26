@@ -1,4 +1,70 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="chat_title">Chat</string>
+    <string name="chat_loading">Loading the session…</string>
+    <string name="chat_new_messages">New messages</string>
+    <string name="chat_working">Jack is working</string>
+    <string name="chat_placeholder">Message Jack</string>
+    <string name="chat_another_device">Another device</string>
+    <string name="chat_from">From %1$s</string>
+    <string name="chat_show_all">Show all</string>
+    <string name="chat_close">Close</string>
+    <string name="chat_removed">This session was removed.</string>
+
+    <string name="chat_tool_running">Running</string>
+    <string name="chat_tool_failed">Failed</string>
+    <string name="chat_no_result">%1$s · No result</string>
+
+    <string name="chat_whole_text">The whole text</string>
+    <string name="chat_input">Input</string>
+    <string name="chat_output">Output</string>
+    <string name="chat_no_output">No output.</string>
+    <string name="chat_still_running">Still running.</string>
+    <string name="chat_without_result">No result.</string>
+    <string name="chat_output_cut">Jack cut this output. It was %1$s.</string>
+    <string name="chat_loading_piece">Loading</string>
+    <string name="chat_unreadable_rest">The rest of this can’t be read.</string>
+
+    <string name="chat_started">Jack started</string>
+    <string name="chat_resumed">Jack resumed</string>
+    <string name="chat_stopped">The session was stopped</string>
+    <string name="chat_stopped_by_itself">Jack stopped by itself</string>
+    <string name="chat_line_dropped">A message was too large and is left out (%1$s, %2$s).</string>
+    <string name="chat_gap">Some messages are missing here: your Mac no longer has them.</string>
+    <string name="chat_unreadable">A message that this app can’t read</string>
+    <string name="chat_unknown">A message that this app doesn’t know</string>
+    <string name="chat_turn_failed">Jack ended with an error: %1$s</string>
+    <string name="chat_asked_question">Jack asked: %1$s</string>
+    <string name="chat_asked_tool">Jack asked to use %1$s</string>
+    <string name="chat_asked">Jack asked for something</string>
+    <string name="chat_question_answered">“%1$s” was answered by %2$s</string>
+    <string name="chat_question_declined">“%1$s” was declined by %2$s</string>
+    <string name="chat_tool_allowed">%1$s was allowed by %2$s</string>
+    <string name="chat_tool_denied">%1$s was denied by %2$s</string>
+    <string name="chat_request_answered">A request was answered by %1$s</string>
+    <string name="chat_request_denied">A request was denied by %1$s</string>
+
+    <string name="chat_turn_lost">Jack stopped in the middle of this. The answer won’t come. Jack may already have done part of the work, so look before you send it again.</string>
+    <string name="chat_maybe_more">Messages are missing, so there may be more prompts than these.</string>
+    <string name="chat_send_again">Send again</string>
+    <string name="chat_sent_again">Sent again</string>
+
+    <string name="chat_waiting">Waiting for your Mac</string>
+    <string name="chat_not_sent_yet">Not sent yet</string>
+    <string name="chat_may_be_there">Your Mac may have it already. Sending it again won’t run it twice.</string>
+    <string name="chat_withdraw">Withdraw</string>
+    <string name="chat_delete">Delete</string>
+    <string name="chat_goes_later">This goes when your Mac is back, as long as this chat is open.</string>
+
+    <string name="chat_too_long">This is too long to send.</string>
+    <string name="chat_not_sent">It wasn’t sent.</string>
+    <string name="chat_refused">Your Mac didn’t take it: %1$s</string>
+    <string name="chat_not_saved">This phone couldn’t save it, so it wasn’t sent.</string>
+    <string name="chat_put_back">Put it in the field</string>
+    <string name="chat_not_withdrawn">Your Mac may have it already, so it stays here until your Mac answers.</string>
+    <string name="chat_may_still_run">Your Mac may have it already.</string>
+    <string name="chat_not_sent_again">It couldn’t be sent again.</string>
+
+    <string name="chat_not_running">Jack isn’t running in this session.</string>
+    <string name="chat_resume_refused">Your Mac couldn’t resume it: %1$s</string>
 </resources>

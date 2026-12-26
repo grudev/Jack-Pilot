@@ -24,4 +24,14 @@ class NavigatorTest {
         navigator.reset()
         assertEquals(listOf<Screen>(Screen.Home), navigator.stack)
     }
+
+    @Test
+    fun `only a screen that was left loses its place`() {
+        val chat = Screen.Chat("s1", "login-fix")
+        val under = listOf(Screen.Home, chat)
+
+        assertEquals(emptyList(), left(listOf(Screen.Home), under))
+        assertEquals(emptyList(), left(under, under + Screen.Audit))
+        assertEquals(listOf(chat.toString()), left(under, listOf(Screen.Home)))
+    }
 }

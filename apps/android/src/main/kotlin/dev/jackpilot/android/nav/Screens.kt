@@ -2,8 +2,10 @@ package dev.jackpilot.android.nav
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -24,6 +26,13 @@ internal sealed interface Screen {
 
     data object Audit : Screen
 }
+
+/** Under which the saved place of a screen is kept. */
+private val Screen.placeKey: String get() = toString()
+
+/** The places of the screens that are in [before] and no longer in [now]. */
+internal fun left(before: List<Screen>, now: List<Screen>): List<String> =
+    (before - now.toSet()).map { it.placeKey }
 
 /** The screens that are open, the one in front last. Home is always at the bottom. */
 internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
@@ -85,7 +94,13 @@ internal fun Screens(navigator: Navigator, home: HomeModel, connection: LinkStat
     val screen = navigator.current
     // So that a list keeps its place while another screen is in front of it.
     val places = rememberSaveableStateHolder()
-    places.SaveableStateProvider(screen.toString()) {
+    // A screen that was left starts afresh: a chat opened again is at its end, not where it was.
+    var open by remember { mutableStateOf(navigator.stack) }
+    LaunchedEffect(navigator.stack) {
+        left(open, navigator.stack).forEach(places::removeState)
+        open = navigator.stack
+    }
+    places.SaveableStateProvider(screen.placeKey) {
         when (screen) {
             Screen.Home -> HomeScreen(
                 home,

@@ -94,34 +94,35 @@ class OpenSession internal constructor(
     folder: File,
     myName: String?,
     private val onClosed: (OpenSession) -> Unit,
-) {
+) : ChatSession {
     private var view by mutableStateOf(View())
     private var isClosed = false
 
-    val rows: List<ChatRow> get() = view.rows
-    val inTurn: Boolean get() = view.inTurn
-    val link: LinkState get() = view.link
+    override val rows: List<ChatRow> get() = view.rows
+    override val inTurn: Boolean get() = view.inTurn
+    override val link: LinkState get() = view.link
+    override var onProblem: ((ChatProblem) -> Unit)? = null
 
     /** All that the Mac had when this connection began is in [rows]. */
-    val isCaughtUp: Boolean get() = view.isCaughtUp
+    override val isCaughtUp: Boolean get() = view.isCaughtUp
 
     /** Typed, or tapped, and not accepted yet. */
-    val waiting: List<Prompt> get() = view.waiting
+    override val waiting: List<Prompt> get() = view.waiting
 
     /** From an earlier opening. Nothing sends them but [sendLeftOver]. */
-    val leftOver: List<Prompt> get() = view.leftOver
+    override val leftOver: List<Prompt> get() = view.leftOver
 
     /** Ids of [leftOver] and [waiting] prompts that the history has: the Mac may have run them. */
-    val mayBeThere: Set<String> get() = view.mayBeThere
+    override val mayBeThere: Set<String> get() = view.mayBeThere
 
     /** The ids of lost prompts that [sendAgain] has sent. */
-    val sentAgain: Set<String> get() = view.sentAgain
+    override val sentAgain: Set<String> get() = view.sentAgain
 
-    val problem: ChatProblem?
+    override val problem: ChatProblem?
         get() = view.trouble ?: ChatProblem.NeedsResume.takeIf { view.needsResume }
 
     /** Also true while [problem] is about something else. */
-    val needsResume: Boolean get() = view.needsResume
+    override val needsResume: Boolean get() = view.needsResume
 
     // All from here on belongs to the thread of the scheduler.
     private val texts = FileTexts(folder)
@@ -170,7 +171,7 @@ class OpenSession internal constructor(
     }
 
     /** False if nothing was taken: no words, too long, or this chat has ended. */
-    fun send(text: String): Boolean {
+    override fun send(text: String): Boolean {
         if (isClosed || text.isBlank() || text.length > LONGEST_PROMPT) return false
         if (view.trouble == ChatProblem.NoSuchSession) return false
         act { it.prompt(text) }
@@ -178,7 +179,7 @@ class OpenSession internal constructor(
     }
 
     /** A tap on one of [leftOver]. It keeps its id, so the Mac runs it once. */
-    fun sendLeftOver(id: String) = act { client ->
+    override fun sendLeftOver(id: String) = act { client ->
         val prompt = earlier.firstOrNull { it.id == id } ?: return@act
         client.prompt(prompt)
     }
@@ -187,7 +188,7 @@ class OpenSession internal constructor(
      * Takes a prompt off the list, unless its answer is awaited. If the Mac may have it all the
      * same, [problem] says so.
      */
-    fun withdraw(id: String) = act { client ->
+    override fun withdraw(id: String) = act { client ->
         // An old one that the history does not have is only known to be new once all of it is here.
         val mayBeAtMac = id in gone || id in inHistory || (id in fromEarlier && !caughtUp)
         if (earlier.removeAll { it.id == id }) {
@@ -200,7 +201,7 @@ class OpenSession internal constructor(
     }
 
     /** A tap on a prompt that a lost turn took with it: a new prompt with its whole text. */
-    fun sendAgain(lost: ChatRow.LostPrompt) = act { client ->
+    override fun sendAgain(lost: ChatRow.LostPrompt) = act { client ->
         val isListed = (unaccepted + earlier).any { it.id == lost.id }
         if (lost.id in again || isListed) return@act
         val rest = lost.rest?.let { texts.read(it, 0, it.length) }.orEmpty()
@@ -217,19 +218,21 @@ class OpenSession internal constructor(
     }
 
     /** Does not wait any longer after a resume, or for a Mac that was busy. */
-    fun sendNow() = act {
+    override fun sendNow() = act {
         isHeldForResume = false
         it.sendPromptsNow()
     }
 
     /** Reads a part of a large text. [onRead] is not called once the chat has ended. */
-    fun read(ref: Ref, from: Int, count: Int, onRead: (String) -> Unit) = scheduler.post {
-        val text = texts.read(ref, from, count)
-        main { if (!isClosed) onRead(text) }
+    override fun read(ref: Ref, from: Int, count: Int, onRead: (String) -> Unit) {
+        scheduler.post {
+            val text = texts.read(ref, from, count)
+            main { if (!isClosed) onRead(text) }
+        }
     }
 
     /** The screen is left. */
-    fun close() {
+    override fun close() {
         if (isClosed) return
         isClosed = true
         onClosed(this)
@@ -327,7 +330,12 @@ class OpenSession internal constructor(
             trouble = trouble,
             needsResume = isHeldForResume,
         )
-        main { if (!isClosed) view = new }
+        main {
+            if (isClosed) return@main
+            val old = view.trouble
+            view = new
+            new.trouble?.takeIf { it !== old }?.let { onProblem?.invoke(it) }
+        }
     }
 
     /** [ChatRow.Prompt.isMine] is set here, because the name can come after the rows. */

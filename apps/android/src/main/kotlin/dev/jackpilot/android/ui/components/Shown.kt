@@ -2,18 +2,30 @@ package dev.jackpilot.android.ui.components
 
 /**
  * A text from the Mac or from Jack, for the screen: at most [longest] characters, and each sign that
- * can't be seen, or that turns the text around, written as its number.
+ * can't be seen, or that turns the text around, written as its number. With [keepLines], line breaks
+ * and tabs stay.
  */
-internal fun shown(text: String, longest: Int = 64): String = buildString {
-    val points = text.codePoints().iterator()
-    var count = 0
-    while (points.hasNext()) {
-        if (count++ == longest) {
-            append('…')
-            break
+internal fun shown(text: String, longest: Int = 64, keepLines: Boolean = false): String =
+    buildString {
+        val whole = if (keepLines) text.replace("\r\n", "\n") else text
+        val points = whole.codePoints().iterator()
+        var count = 0
+        while (points.hasNext()) {
+            if (count++ == longest) {
+                append('…')
+                break
+            }
+            appendShown(points.nextInt(), keepLines)
         }
-        val point = points.nextInt()
-        if (isUnseen(point)) append("\\u{${point.toString(16)}}") else appendCodePoint(point)
+    }
+
+/** One character as [shown] writes it. */
+internal fun StringBuilder.appendShown(point: Int, keepLines: Boolean) {
+    val isLayout = keepLines && (point == '\n'.code || point == '\t'.code)
+    if (!isLayout && isUnseen(point)) {
+        append("\\u{${point.toString(16)}}")
+    } else {
+        appendCodePoint(point)
     }
 }
 

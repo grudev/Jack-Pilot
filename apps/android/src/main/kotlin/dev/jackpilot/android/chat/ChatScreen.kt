@@ -1,32 +1,196 @@
 package dev.jackpilot.android.chat
 
+import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
 import dev.jackpilot.android.R
+import dev.jackpilot.android.service.Connection
+import dev.jackpilot.android.service.isTrying
+import dev.jackpilot.android.ui.components.ConnectionStatus
+import dev.jackpilot.android.ui.components.JackButton
 import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.components.shown
 import dev.jackpilot.android.ui.theme.JackColors
-import dev.jackpilot.android.ui.theme.JackPilotTheme
+import dev.jackpilot.android.ui.theme.JackType
+import dev.jackpilot.core.session.LinkState
+import kotlinx.coroutines.delay
+
+/** The longest that the list waits for the history before it shows what is there. */
+private const val LONGEST_LOADING_MS = 2_000L
+
+/** How long to wait before the chat is asked for again, while the phone's key loads. */
+private const val AGAIN_MS = 500L
 
 @Composable
 internal fun ChatScreen(session: String, name: String, onBack: () -> Unit) {
+    val activity = LocalContext.current as ComponentActivity
+    val holder = remember(activity) { ViewModelProvider(activity)[ChatHolder::class.java] }
+    val model = remember(holder, session) { holder.chat(session) }
+    DisposableEffect(model) {
+        onDispose { if (!activity.isChangingConfigurations) holder.leave() }
+    }
+    val connection = Connection.state
+    val link = model.session?.link
+    LaunchedEffect(model, connection, link) {
+        while (model.needsSession(connection)) {
+            val opened = Connection.openSession(session, name)
+            if (opened != null) model.attach(opened) else delay(AGAIN_MS)
+        }
+    }
     Column(
         Modifier
             .fillMaxSize()
             .background(JackColors.Screen),
     ) {
         val title = shown(name).ifEmpty { stringResource(R.string.chat_title) }
-        JackTopBar(title, status = null, onBack = onBack)
+        JackTopBar(title, statusOf(link ?: connection), onBack = onBack)
+        if (model.isRemoved) {
+            Removed(onBack)
+        } else {
+            History(model, Modifier.weight(1f))
+            Writing(model)
+        }
+    }
+    DetailSheet(model)
+}
+
+private fun statusOf(state: LinkState): ConnectionStatus = when {
+    state == LinkState.Live -> ConnectionStatus.Connected
+    state.isTrying -> ConnectionStatus.Connecting
+    else -> ConnectionStatus.Offline
+}
+
+/** As wide as the top bar's own padding, and clear of what is at the sides of the screen. */
+@Composable
+private fun listPadding(): PaddingValues {
+    val sides = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal).asPaddingValues()
+    val direction = LocalLayoutDirection.current
+    return PaddingValues(
+        start = sides.calculateLeftPadding(direction) + 14.dp,
+        end = sides.calculateRightPadding(direction) + 14.dp,
+        top = 12.dp,
+        bottom = 12.dp,
+    )
+}
+
+@Composable
+private fun History(model: ChatModel, modifier: Modifier) {
+    val caughtUp = model.session?.isCaughtUp == true
+    LaunchedEffect(model, model.session) {
+        delay(LONGEST_LOADING_MS)
+        model.reveal()
+    }
+    LaunchedEffect(model, caughtUp) { if (caughtUp) model.reveal() }
+    Box(modifier.fillMaxWidth()) {
+        if (model.isLoading) {
+            Text(
+                stringResource(R.string.chat_loading),
+                Modifier.align(Alignment.Center),
+                color = JackColors.SecondaryText,
+                style = JackType.Body,
+            )
+        } else {
+            Rows(model)
+        }
     }
 }
 
-@Preview
 @Composable
-private fun ChatScreenPreview() {
-    JackPilotTheme { ChatScreen("s1", "login-fix") {} }
+private fun Rows(model: ChatModel) {
+    val list = rememberLazyListState()
+    val items = model.items
+    LaunchedEffect(model, list) {
+        snapshotFlow {
+            Place(
+                list.firstVisibleItemIndex,
+                list.firstVisibleItemScrollOffset,
+                atEnd = !list.canScrollForward,
+                isMoving = list.isScrollInProgress,
+            )
+        }.collect { model.listAt(it.item, it.offset, it.atEnd, it.isMoving) }
+    }
+    // Also when the keyboard makes the list shorter.
+    val height by remember(list) { derivedStateOf { list.layoutInfo.viewportSize.height } }
+    // And when a movement is over, for the rows that came during it.
+    val isMoving = list.isScrollInProgress
+    LaunchedEffect(items, height, model.follows, isMoving) {
+        if (model.itemsChanged() && items.isNotEmpty() && !isMoving) {
+            list.scrollToItem(items.lastIndex, Int.MAX_VALUE / 2)
+            model.reachedEnd()
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = list,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = listPadding(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            items(items, key = { it.key }, contentType = { contentType(it) }) {
+                ItemRow(model, it)
+            }
+        }
+        if (!model.follows && model.hasNew) {
+            JackButton(
+                stringResource(R.string.chat_new_messages),
+                model::toEnd,
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp),
+            )
+        }
+    }
+}
+
+private data class Place(val item: Int, val offset: Int, val atEnd: Boolean, val isMoving: Boolean)
+
+private fun contentType(item: ChatItem): Any =
+    if (item is ChatItem.Said) item.who else item.javaClass
+
+@Composable
+private fun Removed(onBack: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .padding(horizontal = 14.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            stringResource(R.string.chat_removed),
+            color = JackColors.Text,
+            style = JackType.Body,
+        )
+        JackButton(stringResource(R.string.action_back), onBack)
+    }
 }
