@@ -34,6 +34,8 @@ pub use manager::{Manager, NewName, NewSession, Prompt, Session, Settings};
 pub use process::{End, State, Times};
 pub use serve::serve;
 
+use crate::jack::version;
+
 /// Why something was refused, for code that answers a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -46,6 +48,8 @@ pub enum ErrorKind {
     /// Another folder took its place while the session was starting. Jack did not run.
     FolderReplaced,
     CannotStart,
+    /// Jack's first message is not what the daemon expects. It got no prompt and was stopped.
+    JackNotSupported,
     /// The last Jack of this session may still be at work, and two must never share one.
     OldJackRuns,
     /// Not usable as the name of a session, for this reason.
@@ -79,6 +83,9 @@ impl ErrorKind {
             }
             Self::NoSuchSession => error_code::NO_SUCH_SESSION,
             Self::NotRunning => error_code::NOT_RUNNING,
+            // There is no code of its own for it. After `busy` a client tries again by itself, and each time
+            // a Jack would start that cannot be used.
+            Self::JackNotSupported => error_code::NOT_RUNNING,
             Self::EmptyPrompt | Self::BadPromptId | Self::BadName(_) => error_code::BAD_FRAME,
             // There is no code of their own for these. All of them can be over at the next try.
             Self::FolderReplaced
@@ -93,17 +100,31 @@ impl ErrorKind {
     }
 }
 
-/// `Display` has only the kind. The details can hold paths and names.
+/// `Display` has only the kind, and the version of a Jack that is not supported. The details can hold paths
+/// and names.
 #[derive(Clone, Debug)]
 pub struct Error {
     pub kind: ErrorKind,
     detail: String,
+    /// Safe to show. Empty for any other kind.
+    jack_version: String,
 }
 
 impl Error {
     pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
-        let detail = detail.into();
-        Self { kind, detail }
+        Self {
+            kind,
+            detail: detail.into(),
+            jack_version: String::new(),
+        }
+    }
+
+    fn jack_not_supported(version: &str, detail: String) -> Self {
+        let named = !version.trim().is_empty();
+        Self {
+            jack_version: version::shown(if named { version } else { "unknown" }),
+            ..Self::new(ErrorKind::JackNotSupported, detail)
+        }
     }
 
     /// For the log on this Mac only.
@@ -120,6 +141,10 @@ impl fmt::Display for Error {
             ErrorKind::FolderNotTrusted => "Jack does not trust this folder",
             ErrorKind::FolderReplaced => "the folder was replaced during the start",
             ErrorKind::CannotStart => "Jack could not be started",
+            ErrorKind::JackNotSupported => {
+                let version = &self.jack_version;
+                return write!(f, "This version of Jack isn't supported yet: {version}");
+            }
             ErrorKind::OldJackRuns => "the last Jack of this session may still be running",
             ErrorKind::BadName(why) => why,
             ErrorKind::NameTaken => "another open session has this name",

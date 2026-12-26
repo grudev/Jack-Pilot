@@ -549,11 +549,19 @@ impl Found {
         self.has(MARK)
     }
 
+    /// Whether the daemon would find a `session.json` now. For macOS `Session.json` is the same name, but the
+    /// list has it as a foreign file.
+    fn finds_about(&self) -> bool {
+        let found = at::stat(&self.dir, ABOUT.as_ref());
+        // If the system does not tell, there may be one.
+        !found.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    }
+
     /// Whether nothing makes a session of the folder once our files are gone.
     fn check_about(&self) -> Result<()> {
         ensure!(
-            !self.foreign_about,
-            "its {ABOUT} has a second name or another mode or owner than this daemon gives it"
+            !self.foreign_about && (self.has(ABOUT) || !self.finds_about()),
+            "its {ABOUT} has a second name, or another spelling, mode or owner than this daemon gives it"
         );
         Ok(())
     }
@@ -591,11 +599,20 @@ impl Found {
 
     /// From here on this is no session any more, also after a crash. After an error it still is one.
     fn mark(&self) -> Result<()> {
+        let mut is_new = false;
         if self.has(ABOUT) {
             at::rename(&self.dir, ABOUT, MARK)?;
         } else if !self.is_marked() {
             let new = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
             at::open(&self.dir, MARK, new)?;
+            is_new = true;
+        }
+        // Somebody can have put one there since the look, and with it this is a session.
+        if self.finds_about() {
+            if is_new {
+                at::remove_file(&self.dir, MARK)?;
+            }
+            bail!("there is another {ABOUT} now");
         }
         Ok(())
     }

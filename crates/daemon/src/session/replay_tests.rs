@@ -20,8 +20,11 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 
-use super::tests::{again, frames, turn_is_over, wait_for, within, Setup, CHILD_DIR, TIMES};
-use super::{serve, Session};
+use super::tests::{
+    again, begins_with, frames, jacks, runs, turn_is_over, unsupported, wait_for, within, Setup,
+    CHILD_DIR, TIMES,
+};
+use super::{serve, Error, Session, Times};
 use crate::devices::Device;
 use crate::net::{Entrance, Options, Present};
 use crate::state::tests::private_tempdir;
@@ -439,15 +442,29 @@ async fn replay_a_stalled_client_is_dropped_and_others_go_on() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_dropped_history_reports_the_oldest_seq() {
-    let daemon = Daemon::new(json!([[{ "many": 12_000 }]])).await;
+    // How many messages a file gets depends on how they come to the disk. So this goes on until the first
+    // file is gone, which has to happen long before the last turn.
+    const TURNS: usize = 20;
+    let script = vec![[json!({ "many": 1000 })]; TURNS];
+    let daemon = Daemon::new(json!(script)).await;
     let session = daemon.setup.start().await;
-    let (mut client, ready) = daemon.phone.follow(&session, None).await;
-    assert_eq!(ready["oldest_seq"], 1);
-    assert_eq!(client.ask("p-1", "go").await, "accepted");
-    turn_is_over(&session).await;
+    let first_file = daemon.newest_file(&session);
+    let mut turns = 0;
+    while first_file.exists() {
+        assert!(turns < TURNS, "nothing was dropped in {turns} turns");
+        turns += 1;
+        // A client of its own for each prompt, because nobody reads the answers.
+        let newest = session.newest().unwrap();
+        let (mut client, ready) = daemon.phone.follow(&session, Some(newest)).await;
+        assert_eq!(ready["oldest_seq"], 1);
+        let id = format!("p-{turns}");
+        assert_eq!(client.ask(&id, "go").await, "accepted");
+        turn_is_over(&session).await;
+    }
     daemon.setup.stop(&session).await.unwrap();
+    let newest = session.newest().unwrap();
     let id = session.id();
-    drop((session, client));
+    drop(session);
 
     let mut daemon = daemon;
     for restarted in [false, true] {
@@ -455,8 +472,6 @@ async fn replay_dropped_history_reports_the_oldest_seq() {
             daemon = daemon.restart().await;
         }
         let session = daemon.setup.manager.get(id).unwrap();
-        // Started, prompt, init, the messages, result, stopped.
-        let newest = 12_000 + 5;
         // Nothing, all, and a number from the dropped ones.
         for from in [None, Some(0), Some(500)] {
             let (mut client, ready) = daemon.phone.follow(&session, from).await;
@@ -477,7 +492,7 @@ async fn replay_dropped_history_reports_the_oldest_seq() {
         }
         // Its message is gone, and the id is not.
         assert_eq!(client.ask("p-1", "go").await, "accepted");
-        assert_eq!(daemon.received(), ["go"]);
+        assert_eq!(daemon.received(), vec!["go"; turns]);
     }
 }
 
@@ -765,6 +780,103 @@ impl Drop for InGap {
     }
 }
 
+/// Resumes a session as a person at this Mac.
+fn resume(
+    setup: &Setup,
+    id: uuid::Uuid,
+) -> impl std::future::Future<Output = Result<Arc<Session>, Error>> {
+    let (manager, audit) = (setup.manager.clone(), setup.state.audit());
+    let record = move |session: &Session| {
+        let id = session.id().to_string();
+        let session = super::tests::named(&id);
+        let action = crate::audit::Action::Resumed { session };
+        Ok(audit
+            .record(crate::audit::Who::ThisMachine, action)
+            .unwrap())
+    };
+    async move { manager.resume(id, record).await }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contract_a_refused_resume_leaves_the_session_as_it_was() {
+    let times = Times {
+        first: Duration::from_secs(10),
+        ..TIMES
+    };
+    let daemon = Daemon::open(Setup::new(json!([]), times), None).await;
+    let session = daemon.setup.start().await;
+    let (mut client, _) = daemon.phone.follow(&session, None).await;
+    assert_eq!(client.ask("p-1", "Fix the login").await, "accepted");
+    turn_is_over(&session).await;
+    daemon.setup.stop(&session).await.unwrap();
+    let mut all = on_disk(&session);
+    let id = session.id();
+    drop(session);
+    let dir = daemon
+        .setup
+        .root
+        .join("state/sessions")
+        .join(id.to_string());
+    let files = || {
+        let files = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+        // The note says which Jack was the last, and that is another one now.
+        let files = files.filter(|f| !f.ends_with("jack.json"));
+        let mut files: Vec<_> = files
+            .map(|f| (f.clone(), std::fs::read(f).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    let plays = |script: Value| {
+        std::fs::write(daemon.setup.root.join("script.json"), script.to_string()).unwrap();
+    };
+
+    let other = json!({ "session_id": null, "jack_code_version": "jack 9.0.0" });
+    for (init, version) in [(other, "jack 9.0.0"), (json!(false), "jack 1.2.3")] {
+        let silent = init == json!(false);
+        plays(begins_with(&init));
+        let ran = jacks(&daemon.setup).len();
+        let resumed = tokio::spawn(resume(&daemon.setup, id));
+        if silent {
+            // Jack runs, and nobody knows yet whether it can be used.
+            within(async {
+                while jacks(&daemon.setup).len() == ran {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert_eq!(client.ask("p-2", "Too early").await, "not_running");
+            assert!(!resumed.is_finished());
+        }
+        let refused = within(resumed).await.unwrap().map(|_| ()).unwrap_err();
+        assert_eq!(refused.to_string(), unsupported(version));
+        let jacks = jacks(&daemon.setup);
+        assert_eq!(jacks.len(), ran + 1);
+        assert!(!runs(jacks[ran]));
+        assert_eq!(client.ask("p-2", "Too late").await, "not_running");
+        assert!(files() == before, "the session has changed");
+    }
+
+    // With a Jack that it knows, the session goes on, and nobody has missed a number.
+    plays(json!([]));
+    let session = within(resume(&daemon.setup, id)).await.unwrap();
+    assert_eq!(client.ask("p-2", "Go on").await, "accepted");
+    turn_is_over(&session).await;
+    assert_eq!(daemon.received(), ["Fix the login", "Go on"]);
+    let more = on_disk(&session).split_off(all.len());
+    assert_eq!(more[0]["seq"], all.len() + 1);
+    assert_eq!(more[0]["msg"]["type"], "pilot_session_started");
+    all.extend(more);
+    let (mut late, _) = daemon.phone.follow(&session, None).await;
+    let mut got = Vec::new();
+    while got.len() < all.len() {
+        got.push(late.frame().await.unwrap());
+    }
+    same(&got, &all);
+    daemon.setup.stop(&session).await.unwrap();
+}
+
 /// A session that has ended after one prompt, a client that follows it, and its resume.
 async fn resume_in_gap(daemon: &Daemon) -> (Client, InGap) {
     let session = daemon.setup.start().await;
@@ -774,19 +886,8 @@ async fn resume_in_gap(daemon: &Daemon) -> (Client, InGap) {
     daemon.setup.stop(&session).await.unwrap();
     client.frames_until("pilot_session_stopped").await;
     assert_eq!(client.ask("p-2", "Too late").await, "not_running");
-    let manager = daemon.setup.manager.clone();
-    let gap = manager.hold_gap();
-    let audit = daemon.setup.state.audit();
-    let record = move |session: &Session| {
-        let id = session.id().to_string();
-        let session = super::tests::named(&id);
-        let action = crate::audit::Action::Resumed { session };
-        Ok(audit
-            .record(crate::audit::Who::ThisMachine, action)
-            .unwrap())
-    };
-    let id = session.id();
-    let resumed = tokio::spawn(async move { manager.resume(id, record).await });
+    let gap = daemon.setup.manager.hold_gap();
+    let resumed = tokio::spawn(resume(&daemon.setup, session.id()));
     let resuming = InGap { gap, resumed };
     client.frames_until("pilot_session_started").await;
     (client, resuming)

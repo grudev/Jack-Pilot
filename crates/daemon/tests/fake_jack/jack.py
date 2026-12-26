@@ -9,7 +9,9 @@ The script is `script.json` beside this program: a list with one entry per turn,
 A turn without an entry repeats the prompt. The script can also be an object with two such lists: `first`
 for the first Jack of a session, and `resumed` for every later one. With a text as `fails`, each later one
 writes that to standard error and ends at once. With true as `saves_at_end`, the first one saves the
-conversation when SIGTERM ends it, also in the middle of a turn. The steps:
+conversation when SIGTERM ends it, also in the middle of a turn. `init` changes the message at the start of
+each Jack: an object has fields that replace its own, or remove them with null, a text is a line in its
+place, and with false there is none. `init_after` is how many seconds each Jack waits before it. The steps:
 
   {"say": "text"}         a message with this text
   {"many": 1000}          this many messages, with their numbers from 0 on as text
@@ -134,7 +136,11 @@ def session(args, files):
         me = {"pid": os.getpid(), "session": id, "resumed": bool(args.resume)}
         file.write(json.dumps(me) + "\n")
     saves_at_end = False
+    first_init = {}
+    init_after = 0
     if isinstance(script, dict):
+        first_init = script.get("init", {})
+        init_after = script.get("init_after", 0)
         saves_at_end = not later and script.get("saves_at_end", False)
         if later and "fails" in script:
             sys.exit(script["fails"])
@@ -158,8 +164,8 @@ def session(args, files):
 
     signal.signal(signal.SIGTERM, terminated)
 
-    def init():
-        emit({
+    def init(changes):
+        message = {
             "type": "system",
             "subtype": "init",
             "cwd": os.getcwd(),
@@ -167,9 +173,15 @@ def session(args, files):
             # Not in Jack's own message.
             "open_files": files,
             "name": args.name,
-        })
+        }
+        message.update(changes)
+        emit({name: value for name, value in message.items() if value is not None})
 
-    init()
+    time.sleep(init_after)
+    if isinstance(first_init, str):
+        write(first_init)
+    elif first_init is not False:
+        init(first_init)
     # Like Jack, read ahead during a turn.
     prompts = queue.Queue()
 
@@ -194,7 +206,7 @@ def session(args, files):
         with open(conversation, "a") as file:
             file.write(json.dumps({"type": "user", "text": text}) + "\n")
         if turn > 0:
-            init()
+            init({})
         turn += 1
         later = play(steps)
         result(f"turn {turn}")

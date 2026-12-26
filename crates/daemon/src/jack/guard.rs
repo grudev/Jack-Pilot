@@ -94,6 +94,13 @@ const NOT_WRITERS: [&str; 32] = [
     "self_map",
 ];
 
+/// Whether the guard knows this tool of Jack's. It refuses any other, so a session cannot use it.
+pub fn knows(tool: &str) -> bool {
+    [&WRITERS[..], &REFUSED_TOOLS, &NOT_WRITERS]
+        .concat()
+        .contains(&tool)
+}
+
 /// The shell command Jack runs as the hook. `program` is this program's absolute path, `git` the
 /// one git is asked with.
 pub fn command(program: &str, git: &str) -> String {

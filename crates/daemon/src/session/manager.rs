@@ -26,7 +26,7 @@ use tokio::sync::{watch, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::log::{self, note, Entry, History, Known, Writer};
-use super::process::{Process, REPLACED};
+use super::process::{Failed, Process, REPLACED};
 use super::project::{self, Project};
 use super::{
     conversation, folder, name, old_logs, recover, End, Error, ErrorKind, Follower, Position,
@@ -37,6 +37,7 @@ use crate::audit::{self, Action, Audit, Recorded, Who};
 use crate::awake::Awake;
 use crate::devices::{now, Device, Devices};
 use crate::jack::launch::{self, Launch};
+use crate::jack::version::{NEWEST_TESTED, OLDEST_TESTED};
 use crate::state;
 
 /// Below the state folder, with one folder for each session.
@@ -414,7 +415,7 @@ impl Manager {
         let process = about
             .save(&dir)
             .map_err(cannot_start)
-            .and_then(|()| self.spawn(&launch, &folder, log, false, &dir))
+            .and_then(|()| self.spawn(&launch, &folder, log, false, &dir, id))
             .inspect_err(|_| {
                 // Only this call has used it, and there is no session.
                 let _ = std::fs::remove_dir_all(&dir);
@@ -443,6 +444,7 @@ impl Manager {
         launch::prepare(&request, std::env::vars_os()).map_err(cannot_start)
     }
 
+    /// Starts Jack and waits for its first message.
     fn spawn(
         &self,
         launch: &Launch,
@@ -450,19 +452,31 @@ impl Manager {
         log: Writer,
         resumed: bool,
         dir: &Path,
+        id: Uuid,
     ) -> Result<Process, Error> {
         let started = Entry::pilot(&PilotMessage::SessionStarted { resumed });
         let times = self.0.settings.times;
         // The launch has only the path, and checking Jack took a while.
-        let spawned = Process::spawn(launch.command(), folder.identity, times, log, &started, dir);
-        spawned.map_err(|e| match e.raw_os_error() {
-            Some(REPLACED) => {
+        let command = launch.command();
+        let spawned = Process::spawn(command, folder.identity, times, log, &started, dir, id);
+        spawned.map_err(|failed| match failed {
+            Failed::Start(e) if e.raw_os_error() == Some(REPLACED) => {
                 let detail = format!("{} was replaced", folder.path.display());
                 Error::new(ErrorKind::FolderReplaced, detail)
             }
-            _ => {
+            Failed::Start(e) => {
                 let detail = format!("{}: {e}", launch.program.display());
                 Error::new(ErrorKind::CannotStart, detail)
+            }
+            Failed::NotSupported { version, why } => {
+                let version = version.as_ref().unwrap_or(&launch.version);
+                let e = Error::jack_not_supported(version, why);
+                note(&format!(
+                    "the Jack of session {id} was stopped. {e}. Tested are {OLDEST_TESTED} to \
+                     {NEWEST_TESTED}. The reason: {}",
+                    e.detail()
+                ));
+                e
             }
         })
     }
@@ -592,7 +606,7 @@ impl Manager {
             ));
         }
         let launch = self.prepare(&folder, &session.name(), which)?;
-        let process = self.spawn(&launch, &folder, log, true, &session.dir)?;
+        let process = self.spawn(&launch, &folder, log, true, &session.dir, session.id)?;
         #[cfg(test)]
         if let Some(gap) = self.0.gap.get() {
             tokio::runtime::Handle::current().block_on(gap.open.notified());

@@ -542,6 +542,60 @@ fn old_logs_stay_whole_if_their_session_json_cannot_go() {
     assert!(manager.list().is_empty() && place.manager().list().is_empty());
 }
 
+/// macOS finds `Session.json` as `session.json`, and so does the daemon.
+#[test]
+fn old_logs_stay_whole_with_another_spelling_of_session_json() {
+    let place = Place::new();
+    let old = Written::at(place.now() - 40 * DAY_MS);
+    let (id, dir) = place.put(&old);
+    std::fs::rename(dir.join(ABOUT), dir.join("Session.json")).unwrap();
+    if !dir.join(ABOUT).exists() {
+        // This disk tells the two apart, so it is no session.
+        return;
+    }
+    let names = || {
+        let names = std::fs::read_dir(&dir).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    };
+    let whole = [FIRST, "Session.json", recover::NOTE];
+
+    let manager = place.manager();
+    let mut cleaner = place.cleaner(&manager);
+    for limit in [u64::MAX, 0] {
+        cleaner.keep_mb = limit;
+        cleaner.check();
+        assert_eq!(names(), whole);
+        // Also as the next start finds it.
+        for manager in [&manager, &place.manager()] {
+            let session = manager.get(id).unwrap();
+            assert_eq!(session.follow(0).unwrap().0.newest, 3);
+        }
+        assert_eq!(told(&cleaner, id).len(), 1);
+    }
+
+    // It can also come after the look, whatever was there before.
+    let sessions = place.sessions();
+    let look = || {
+        let found = Found::look(&open_folder(&sessions).unwrap(), &sessions, id);
+        found.unwrap().unwrap()
+    };
+    let away = place.tmp.path().join("away");
+    std::fs::rename(dir.join("Session.json"), &away).unwrap();
+    let found = look();
+    std::fs::rename(&away, dir.join("Session.json")).unwrap();
+    assert!(found.check_about().is_err());
+    assert!(found.mark().is_err());
+    assert_eq!(names(), whole);
+
+    // With its own name, all of it goes.
+    std::fs::rename(dir.join("Session.json"), dir.join(ABOUT)).unwrap();
+    cleaner.check();
+    assert!(!dir.exists() && manager.list().is_empty());
+}
+
 #[test]
 fn old_logs_only_in_folders_the_daemon_made_and_through_no_link() {
     let place = Place::new();
