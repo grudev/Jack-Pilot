@@ -219,7 +219,7 @@ class DaemonClientTest {
         port: Int,
         daemon: Fingerprint = macKey,
         onError: (Throwable) -> Unit = {},
-    ): Transport.Connection = DaemonClient(phone, onError = { _, error -> onError(error) })
+    ): Transport.Connection = DaemonClient(phone, refusal = JAVAS_REFUSAL) { _, e -> onError(e) }
         .open(loopback, port, "/session/login-fix", daemon, heard)
 
     private fun serve(

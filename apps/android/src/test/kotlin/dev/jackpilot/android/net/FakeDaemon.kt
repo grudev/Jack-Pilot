@@ -25,6 +25,12 @@ val loopback: InetAddress = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
 fun HeldCertificate.toIdentity() = PhoneIdentity(keyPair.private, certificate)
 
 /**
+ * What [FakeDaemon] sends in place of `access_denied`, which Java's TLS server can't send. Only a test
+ * may take it for a refusal.
+ */
+const val JAVAS_REFUSAL = "certificate_unknown"
+
+/**
  * A server with the daemon's TLS rules on the loopback interface, with Java's TLS: only the phones
  * in [paired] come in, by their key. What they get then is up to [answer].
  */

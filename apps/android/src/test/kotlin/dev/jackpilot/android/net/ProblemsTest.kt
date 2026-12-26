@@ -21,7 +21,6 @@ class ProblemsTest {
 
     private val refusals = listOf(
         android("TLSV1_ALERT_ACCESS_DENIED"),
-        android("SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
         SSLHandshakeException("(access_denied) Received fatal alert: access_denied"),
         // OkHttp puts the alert behind a failed write.
         SocketException("Broken pipe").apply {
@@ -48,6 +47,10 @@ class ProblemsTest {
     @Test
     fun `other errors are not a refusal`() {
         val errors = listOf(
+            // The Mac has a problem of its own.
+            android("SSLV3_ALERT_HANDSHAKE_FAILURE"),
+            android("SSLV3_ALERT_CERTIFICATE_UNKNOWN"),
+            SSLHandshakeException("(certificate_unknown) Received fatal alert: certificate_unknown"),
             // The phone has shown no key, or a broken one. That says nothing about the pairing.
             android("TLSV1_ALERT_CERTIFICATE_REQUIRED"),
             android("TLSV1_CERTIFICATE_REQUIRED"),

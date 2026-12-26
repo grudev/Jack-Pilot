@@ -1,12 +1,12 @@
 package dev.jackpilot.android.pairing
 
-import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.strangerIn
 import dev.jackpilot.android.service.SavedConnection
 import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.PairingCode
 import dev.jackpilot.core.session.Scheduler
+import dev.jackpilot.core.session.Transport
 import dev.jackpilot.core.wire.Incoming
 import dev.jackpilot.core.wire.PairReply
 import dev.jackpilot.core.wire.PairRequest
@@ -29,6 +29,8 @@ import java.time.Duration
  * the connection broke before it came.
  *
  * Use it on the thread of the [scheduler], where [show] is called too.
+ *
+ * @param clientWith makes the client for this phone's key, and says what is behind each problem
  */
 internal class Pairing(
     code: PairingCode,
@@ -38,6 +40,7 @@ internal class Pairing(
     private val known: KnownCodes.Known,
     private val scheduler: Scheduler,
     private val clock: () -> Duration,
+    clientWith: (onError: (Throwable) -> Unit) -> Transport,
     private val show: (PairingState) -> Unit,
 ) {
     /** The only place for the secret. Null once it was sent, or when this is over. */
@@ -48,7 +51,7 @@ internal class Pairing(
 
     /** The last wrong key that was seen. */
     private var stranger: Fingerprint? = null
-    private val client = DaemonClient(identity) { _, error ->
+    private val client = clientWith { error ->
         strangerIn(error)?.let { key -> scheduler.post { stranger = key } }
     }
 

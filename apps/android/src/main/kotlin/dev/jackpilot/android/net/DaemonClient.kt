@@ -26,10 +26,12 @@ import okhttp3.WebSocketListener
  * while the phone is awake. Its clock stands still during sleep.
  * @param onError hears what is behind each [TransportProblem], on any thread. The messages can
  * contain addresses.
+ * @param refusal only the tests change it, because Java's TLS server can't send the real one
  */
 class DaemonClient(
     private val identity: PhoneIdentity,
     private val pingInterval: Duration = DEFAULT_PING_INTERVAL,
+    private val refusal: String = ACCESS_DENIED,
     private val onError: (TransportProblem, Throwable) -> Unit = { _, _ -> },
 ) : Transport {
     override fun open(
@@ -127,7 +129,7 @@ class DaemonClient(
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (isOver) return
             isOver = true
-            val problem = problemOf(t, isOpen, proven.key)
+            val problem = problemOf(t, isOpen, proven.key, refusal)
             onError(problem, t)
             listener.onProblem(problem)
         }

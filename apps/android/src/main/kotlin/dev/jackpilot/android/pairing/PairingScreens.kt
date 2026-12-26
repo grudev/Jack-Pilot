@@ -9,11 +9,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -28,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -62,7 +66,13 @@ fun PairingScreens(model: PairingModel, state: PairingState) {
     BackHandler(enabled = !isFirst, onBack = model::back)
     when (state) {
         is PairingState.Start -> StartScreen(model, state.problem)
-        is PairingState.Scan -> ScanScreen(model, state.isForeign)
+        is PairingState.Scan -> ScanScreen(state.isForeign, model::back) {
+            CameraPreview(
+                onText = model::scanned,
+                onFail = model::cameraFailed,
+                modifier = Modifier.clip(JackShapes.Row),
+            )
+        }
         is PairingState.Check -> CheckScreen(state, model::agree, model::back)
         is PairingState.Confirm -> ConfirmScreen(state.phone, model::back)
         is PairingState.Paired -> PairedScreen(state.macName, model::back)
@@ -118,23 +128,35 @@ private fun StartScreen(model: PairingModel, problem: PairingProblem?) {
     }
 }
 
+/**
+ * The [picture] gets the space that is left, so the way to go on without it is always on the screen.
+ * Only where next to nothing would be left does the page scroll, because a camera without a place on
+ * the screen is off.
+ */
 @Composable
-private fun ScanScreen(model: PairingModel, isForeign: Boolean) {
-    Page(stringResource(R.string.scan_title), onBack = model::back) {
-        Text(
-            stringResource(if (isForeign) R.string.scan_foreign else R.string.scan_hint),
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = JackColors.Text,
-            style = JackType.Body,
-        )
-        CameraPreview(
-            onText = model::scanned,
-            onFail = model::cameraFailed,
-            modifier = Modifier.fillMaxWidth().clip(JackShapes.Row),
-        )
-        WideButton(stringResource(R.string.action_paste_instead), model::back)
+internal fun ScanScreen(isForeign: Boolean, onBack: () -> Unit, picture: @Composable () -> Unit) {
+    BoxWithConstraints {
+        val isLow = maxHeight < LOWEST_SCREEN * LocalDensity.current.fontScale
+        Page(stringResource(R.string.scan_title), onBack, isScrolling = isLow) {
+            Text(
+                stringResource(if (isForeign) R.string.scan_foreign else R.string.scan_hint),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = JackColors.Text,
+                style = JackType.Body,
+            )
+            Box(
+                (if (isLow) Modifier.height(200.dp) else Modifier.weight(1f)).fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                picture()
+            }
+            WideButton(stringResource(R.string.action_paste_instead), onBack)
+        }
     }
 }
+
+/** For the camera screen, with text of the usual size. */
+private val LOWEST_SCREEN = 300.dp
 
 @Composable
 private fun CheckScreen(state: PairingState.Check, onAgree: () -> Unit, onBack: () -> Unit) {
@@ -200,6 +222,7 @@ private fun NoScreenshots() {
 private fun Page(
     title: String,
     onBack: (() -> Unit)? = null,
+    isScrolling: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
@@ -213,7 +236,7 @@ private fun Page(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .then(if (isScrolling) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = 14.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             content = content,

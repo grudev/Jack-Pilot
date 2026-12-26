@@ -11,6 +11,7 @@ import dev.jackpilot.core.PairingCodeException
 import dev.jackpilot.core.PairingCodeProblem
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.Scheduler
+import dev.jackpilot.core.session.Transport
 import java.time.Duration
 
 /** What pairing needs from the phone. */
@@ -25,6 +26,9 @@ internal interface PairingHost {
 
     /** [then] is called on the thread of the [scheduler]. */
     fun loadKey(then: (Result<PhoneIdentity>) -> Unit)
+
+    /** @param onError hears what is behind each problem, on any thread */
+    fun client(key: PhoneIdentity, onError: (Throwable) -> Unit): Transport
 
     /**
      * Stores the Mac and connects to it. If Android does not let the background start the service, it
@@ -147,6 +151,7 @@ class PairingModel internal constructor(private val host: PairingHost) : ViewMod
                 .onSuccess { key ->
                     pairing = Pairing(
                         code, mac, key, host.deviceName, known, host.scheduler, host.clock,
+                        clientWith = { onError -> host.client(key, onError) },
                         show = { show(it, mac) },
                     ).also(Pairing::start)
                 }

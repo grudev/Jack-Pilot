@@ -6,11 +6,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
 import dev.jackpilot.android.service.Connection
 import dev.jackpilot.android.service.SavedConnection
 import dev.jackpilot.core.session.Scheduler
+import dev.jackpilot.core.session.Transport
 import java.time.Duration
 import kotlin.concurrent.thread
 
@@ -29,6 +31,9 @@ internal class AndroidHost(private val app: Application) : PairingHost {
             scheduler.post { then(key) }
         }
     }
+
+    override fun client(key: PhoneIdentity, onError: (Throwable) -> Unit): Transport =
+        DaemonClient(key) { _, error -> onError(error) }
 
     override fun connect(mac: SavedConnection) = Connection.open(app, mac)
 

@@ -6,6 +6,7 @@ import dev.jackpilot.android.R
 import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.Door
 import dev.jackpilot.android.net.FakeDaemon
+import dev.jackpilot.android.net.JAVAS_REFUSAL
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.keyFingerprint
 import dev.jackpilot.android.net.loopback
@@ -18,6 +19,7 @@ import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.Scheduler
+import dev.jackpilot.core.session.Transport
 import dev.jackpilot.core.wire.ControlLink
 import dev.jackpilot.core.wire.PairReply
 import dev.jackpilot.core.wire.PairRequest
@@ -618,6 +620,9 @@ class PairingTest {
             key?.let { time.post { then(it) } }
         }
 
+        override fun client(key: PhoneIdentity, onError: (Throwable) -> Unit): Transport =
+            DaemonClient(key, refusal = JAVAS_REFUSAL) { _, error -> onError(error) }
+
         // As Connection and its service do it.
         override fun connect(mac: SavedConnection) {
             connected = mac
@@ -634,7 +639,7 @@ class PairingTest {
                 override fun onTrying(isTrying: Boolean) = Unit
             }
             link = MacLink(
-                mac, "test phone", DaemonClient(phone), allowLoopback = true,
+                mac, "test phone", client(phone) {}, allowLoopback = true,
                 preferences, time, main = time::post, listener,
             ).apply { start(hasNetwork = true) }
         }

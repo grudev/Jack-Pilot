@@ -3,15 +3,19 @@ package dev.jackpilot.android.service
 import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.Door
 import dev.jackpilot.android.net.FakeDaemon
+import dev.jackpilot.android.net.JAVAS_REFUSAL
 import dev.jackpilot.android.net.keyFingerprint
 import dev.jackpilot.android.net.loopback
+import dev.jackpilot.android.net.problemOf
 import dev.jackpilot.android.net.toIdentity
+import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkProblem
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.session.Scheduler
+import dev.jackpilot.core.session.Transport
 import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlHello
 import dev.jackpilot.core.wire.ControlLink
@@ -22,6 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLProtocolException
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -107,6 +112,29 @@ class MacLinkTest {
     }
 
     @Test
+    fun `any other alert from the Mac keeps the pairing`() {
+        // As the app is built, and a server that really says no, only with another alert.
+        val daemon = serve()
+        daemon.paired.clear()
+        connect(daemon.port, transport = DaemonClient(phone))
+        repeat(2) { screen.waitForProblem(LinkProblem.Unreachable) }
+        checkNotNull(link).stop()
+
+        // In Android's words, from a Mac that has proved its key.
+        for (alert in listOf("CERTIFICATE_UNKNOWN", "HANDSHAKE_FAILURE")) {
+            connect(daemon.port, transport = Saying("error:1:SSL routines:x:SSLV3_ALERT_$alert"))
+            repeat(2) { screen.waitForProblem(LinkProblem.Unreachable) }
+            checkNotNull(link).stop()
+        }
+        assertFalse(LinkState.NotPaired in screen.states)
+        assertNotNull(SavedConnection.load(preferences))
+
+        connect(daemon.port, transport = Saying("error:1:SSL routines:x:TLSV1_ALERT_ACCESS_DENIED"))
+        screen.waitFor(LinkState.NotPaired)
+        assertNull(SavedConnection.load(preferences))
+    }
+
+    @Test
     fun connection_a_lost_network_is_no_removal() {
         val first = serve()
         val door = Door(first).also { doors += it }
@@ -178,15 +206,20 @@ class MacLinkTest {
         assertNotNull(SavedConnection.load(preferences))
     }
 
-    private fun connect(port: Int, hasNetwork: Boolean = true) {
+    private fun connect(
+        port: Int,
+        hasNetwork: Boolean = true,
+        transport: Transport = DaemonClient(phone, refusal = JAVAS_REFUSAL),
+    ) {
         val key = mac.certificate.keyFingerprint()
         val saved = SavedConnection(key, AddressBook(listOf(loopback)), port)
         SavedConnection.save(preferences, saved)
         val new = MacLink(
-            saved, "test phone", DaemonClient(phone), allowLoopback = true,
+            saved, "test phone", transport, allowLoopback = true,
             preferences, scheduler, main = scheduler::post, screen,
         )
         link = new
+        screen.forgetNews()
         new.start(hasNetwork)
     }
 
@@ -208,6 +241,24 @@ class MacLinkTest {
         phone.getInputStream().read(ByteArray(4096))
         phone.getOutputStream().write(byteArrayOf(21, 3, 3, 0, 2, 2, 49))
         phone.getInputStream().read()
+    }
+
+    /** Every connection ends with this alert, after the Mac has proved its key. */
+    private class Saying(private val alert: String) : Transport {
+        override fun open(
+            address: InetAddress,
+            port: Int,
+            path: String,
+            daemon: Fingerprint,
+            listener: Transport.Listener,
+        ): Transport.Connection {
+            listener.onProblem(problemOf(SSLProtocolException(alert), wasOpen = false, daemon))
+            return object : Transport.Connection {
+                override fun send(text: String) = false
+                override fun close() = Unit
+                override fun cancel() = Unit
+            }
+        }
     }
 
     private inner class Control(private val path: String) : WebSocketListener() {
@@ -245,6 +296,9 @@ class MacLinkTest {
         override fun onTrying(isTrying: Boolean) {
             trying += isTrying
         }
+
+        /** What an earlier connection has said does not count for the next one. */
+        fun forgetNews() = news.clear()
 
         fun waitFor(state: LinkState) = waitFor("$state") { it == state }
 
