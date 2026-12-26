@@ -1,6 +1,6 @@
 //! The terminal client: its real program against the real daemon with a stand-in for Jack, on this
-//! machine's loopback address. Where the daemon has to do something at one exact moment, or something that
-//! it cannot do yet, a stand-in with its key takes its place.
+//! machine's loopback address. Where the daemon has to do something at one exact moment, a stand-in with its
+//! key takes its place.
 
 mod common;
 
@@ -365,6 +365,80 @@ async fn client_goes_on_when_the_daemon_was_started_again() {
     assert_complete(&chat.numbers());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn client_resumes_a_stopped_session() {
+    let mut setup = Setup::new(json!([])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.chat(&session);
+    chat.types("Say hello");
+    chat.until(1, "an answer", is_said("You said: Say hello"));
+    chat.until(1, "the end of a turn", is_msg("result"));
+    assert_eq!(setup.ask(&["stop", &session])["result"], "stopped");
+    chat.until(1, "the end", is_msg("pilot_session_stopped"));
+
+    // A chat that is there all the time goes on.
+    let resumed = setup.ask(&["resume", &session]);
+    assert_eq!(resumed["result"], "resumed");
+    assert_eq!(resumed["session"]["session"], session.as_str());
+    let again = chat.until(2, "a start", is_msg("pilot_session_started"));
+    assert_eq!(again["msg"]["resumed"], true);
+    chat.types("And again");
+    chat.until(1, "an answer", is_said("You said: And again"));
+    chat.close_input();
+    assert_eq!(chat.end(), 0);
+    assert!(!chat.messages().iter().any(is_own("resuming")));
+    let mut numbers = chat.numbers();
+
+    // And one that begins after it.
+    assert_eq!(setup.ask(&["stop", &session])["result"], "stopped");
+    assert_eq!(setup.ask(&["resume", &session])["result"], "resumed");
+    let mut next = setup.chat(&session);
+    next.types("Once more");
+    next.close_input();
+    assert_eq!(next.end(), 0);
+    assert_eq!(next.count(is_said("You said: Once more")), 1);
+    numbers.extend(next.numbers());
+    assert_complete(&numbers);
+    assert_eq!(setup.received(), ["Say hello", "And again", "Once more"]);
+    assert_eq!(setup.jacks(&session).len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_chat_goes_on_after_the_daemon_was_killed() {
+    for in_turn in [false, true] {
+        let first = [json!({ "say": "one" }), json!({ "wait": "never" })];
+        let first = &first[..if in_turn { 2 } else { 1 }];
+        let mut setup = Setup::new(json!({ "first": [first], "resumed": [] })).await;
+        setup.pair();
+        let session = setup.start_session("login-fix");
+        let mut chat = setup.chat(&session);
+        chat.types("Say hello");
+        chat.until(1, "an answer", is_said("one"));
+        chat.until(1, "a confirmation", |m| m["type"] == "accepted");
+        if !in_turn {
+            chat.until(1, "the end of a turn", is_msg("result"));
+        }
+
+        setup.kill_daemon();
+        // One prompt before the daemon is there again, and one after it.
+        chat.types("Go on");
+        setup.start_daemon();
+        chat.until(1, "an answer", is_said("You said: Go on"));
+        chat.types("And again");
+        chat.until(1, "an answer", is_said("You said: And again"));
+        chat.close_input();
+        assert_eq!(chat.end(), 0);
+
+        assert_complete(&chat.numbers());
+        assert_eq!(chat.count(is_msg("pilot_turn_lost")), usize::from(in_turn));
+        assert_eq!(chat.count(is_own("not_sent")), 0);
+        // Each of them once, and the lost one is not sent again.
+        assert_eq!(setup.received(), ["Say hello", "Go on", "And again"]);
+        assert_eq!(setup.jacks(&session).len(), 2);
+    }
+}
+
 /// Somebody else can have the address of the Mac for a while, and say what the daemon says to a device
 /// that it does not know.
 #[tokio::test(flavor = "multi_thread")]
@@ -523,8 +597,12 @@ struct StandIn {
     got: Vec<Value>,
     /// The ids of the prompts that ran.
     ran: Vec<Value>,
+    /// So many of them have a result.
+    answered: usize,
     /// Answers for the next requests to resume.
     resumes: Vec<Value>,
+    /// Says nothing about the prompts that come now, only that they are in the session.
+    silent: bool,
 }
 
 type Shared = Arc<Mutex<StandIn>>;
@@ -553,6 +631,12 @@ impl StandIn {
                 self.ran.push(id.clone());
                 let prompt = json!({ "type": "pilot_prompt", "id": id, "text": message["text"] });
                 self.say(prompt);
+            }
+            if self.silent {
+                return self.frames[newest..].to_vec();
+            }
+            if self.answered < self.ran.len() {
+                self.answered += 1;
                 self.say(json!({ "type": "result", "is_error": false }));
             }
             let mut answer = vec![json!({ "type": "accepted", "ref": id })];
@@ -685,6 +769,93 @@ async fn client_resumes_a_session_that_ended_with_the_daemon() {
     chat.close_input();
     assert_eq!(chat.end(), 0);
     assert_eq!(state.lock().unwrap().ran.len(), 1);
+}
+
+/// The end of a turn from before is not the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_waits_for_its_answer_while_the_turn_of_an_earlier_run_goes_on() {
+    let turn = json!([{ "say": "one" }, { "wait": "go" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.chat(&session);
+    chat.types("Say hello");
+    let one = chat.until(1, "the start of the answer", is_said("one"));
+    setup.until_kept(&session, "the last number", |notes| {
+        notes["seen"] == one["seq"] && notes["prompts"] == json!([])
+    });
+    chat.kill();
+
+    // Who only looks does not wait for that turn.
+    let mut look = setup.chat(&session);
+    look.close_input();
+    assert_eq!(look.end(), 0);
+
+    let mut chat = setup.chat(&session);
+    chat.types("And again");
+    chat.close_input();
+    chat.until(1, "a confirmation", |m| m["type"] == "accepted");
+    chat.until(1, "the prompt", is_msg("pilot_prompt"));
+    setup.let_go("go");
+    assert_eq!(chat.end(), 0);
+    assert_eq!(chat.count(is_said("You said: And again")), 1);
+    assert_eq!(chat.count(is_msg("result")), 2);
+}
+
+/// The confirmation comes before the answer here, and the input has ended before both.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_waits_for_the_answer_to_a_prompt_from_an_earlier_run() {
+    let running = StandIn {
+        running: true,
+        ..StandIn::default()
+    };
+    let (setup, state) = with_stand_in(running).await;
+    let host = setup.door.behind();
+    let results = |chat: &Client| chat.count(is_msg("result"));
+    let follow = || {
+        let mut chat = setup.chat("s-1");
+        chat.close_input();
+        assert_eq!(chat.end(), 0);
+        chat
+    };
+
+    // The daemon has never heard of it.
+    setup.door.leads_to(Behind::Nobody);
+    let mut chat = setup.chat("s-1");
+    chat.types("While offline");
+    setup.until_kept("s-1", "the prompt", |notes| {
+        notes["prompts"][0]["id"].is_string()
+    });
+    chat.kill();
+    setup.door.leads_to(host);
+    let chat = follow();
+    assert_eq!((chat.numbers(), results(&chat)), (vec![1, 2], 1));
+
+    // It has it and has not said so, and the prompt was shown. The answer comes in the next run, or was
+    // shown too, and then there is nothing to wait for.
+    for answered in [false, true] {
+        let seen = state.lock().unwrap().frames.len() + 1 + usize::from(answered);
+        state.lock().unwrap().silent = true;
+        let mut chat = setup.chat("s-1");
+        chat.types("Without a word");
+        chat.until(1, "the prompt", is_msg("pilot_prompt"));
+        if answered {
+            // To this one, everything that happened meanwhile comes with a new connection.
+            chat.kill();
+            let mut state = state.lock().unwrap();
+            state.answered += 1;
+            state.say(json!({ "type": "result", "is_error": false }));
+            drop(state);
+            chat = setup.chat("s-1");
+            chat.until(1, "the end of a turn", is_msg("result"));
+        }
+        setup.until_kept("s-1", "the last number", |notes| notes["seen"] == seen);
+        chat.kill();
+        state.lock().unwrap().silent = false;
+        assert_eq!(results(&follow()), usize::from(!answered));
+    }
+    assert_eq!(state.lock().unwrap().ran.len(), 3);
+    assert_eq!(setup.notes("s-1")["prompts"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

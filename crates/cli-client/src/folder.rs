@@ -67,6 +67,9 @@ pub(crate) fn is_private(addr: &IpAddr) -> bool {
 pub(crate) struct Prompt {
     pub id: String,
     pub text: String,
+    /// It was shown in the session, so it does not come again after `seen`.
+    #[serde(default)]
+    pub shown: bool,
 }
 
 /// What this client knows of one session.
@@ -78,6 +81,9 @@ pub(crate) struct Notes {
     pub stopped: bool,
     /// Oldest first.
     pub prompts: VecDeque<Prompt>,
+    /// Prompts in the session that have no `result` yet, as of `seen`.
+    #[serde(default)]
+    pub turns: usize,
 }
 
 /// The notes of one session, for one `chat` at a time: two would send each other's prompts.
@@ -357,7 +363,9 @@ mod tests {
         kept.notes.prompts.push_back(Prompt {
             id: "p-1".into(),
             text: "Say hello".into(),
+            shown: true,
         });
+        kept.notes.turns = 1;
         kept.save().unwrap();
         let error = folder.session(ID).err().unwrap();
         assert!(error.to_string().contains("another `chat`"), "{error}");
@@ -366,9 +374,15 @@ mod tests {
         drop(kept);
         assert_eq!(folder.session(ID).unwrap().notes, notes);
 
+        // From before there were these two.
         let file = folder.dir.join(format!("sessions/{ID}.json"));
+        let old = r#"{"version":1,"seen":1,"stopped":false,"prompts":[{"id":"p-1","text":"Hi"}]}"#;
+        write_private(&file, old.as_bytes()).unwrap();
+        let old = folder.session(ID).unwrap().notes;
+        assert_eq!((old.prompts[0].shown, old.turns), (false, 0));
+
         let newer = fs::read_to_string(&file).unwrap();
-        let newer = newer.replace("\"version\": 1", "\"version\": 2");
+        let newer = newer.replace("\"version\":1", "\"version\":2");
         write_private(&file, newer.as_bytes()).unwrap();
         let error = folder.session(ID).err().unwrap();
         assert!(error.to_string().contains("another version"), "{error}");

@@ -21,8 +21,9 @@ use jack_pilot::state::{State, NO_BACKUP_MARK};
 use jack_pilot_proto::tls::server_config;
 use jack_pilot_proto::{Identity, PairingCode};
 use serde_json::{json, Value};
-use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{copy, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -30,6 +31,8 @@ use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
 
 pub const DAEMON: &str = env!("CARGO_BIN_EXE_jack-pilot");
 const FAKE_JACK: &str = include_str!("../fake_jack/jack.py");
+/// Runs the one above, and lets a test decide when a turn goes on.
+const JACK: &str = include_str!("jack.py");
 /// What the client calls itself.
 pub const DEVICE: &str = "Test terminal";
 /// Only reached when something is broken.
@@ -85,6 +88,31 @@ pub fn text(said: &Said) -> String {
         text = text.replace("\r\n", "\n");
     }
     text
+}
+
+/// Waits until there is something, and returns it.
+pub fn eventually<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "never: {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// When the process with this number started, or `None` if there is none. Both together are one process and
+/// no other.
+pub fn started(pid: u32) -> Option<(u64, u64)> {
+    // SAFETY: the struct has only numbers, for which zero is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let buffer = (&raw mut info).cast();
+    // SAFETY: the buffer is valid for `size` bytes.
+    let filled = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, buffer, size) };
+    let runs = filled == size && info.pbi_status != libc::SZOMB;
+    runs.then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
 }
 
 pub fn until(said: &Said, what: &str) {
@@ -237,7 +265,7 @@ struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        // The stand-ins for Jack end by themselves when their input closes.
+        // This is SIGKILL: no code of the daemon runs any more.
         let _ = self.child.kill();
         let _ = self.child.wait();
         if thread::panicking() {
@@ -252,6 +280,23 @@ pub struct Setup {
     pub door: Door,
     running: Option<Daemon>,
     _dir: tempfile::TempDir,
+}
+
+impl Drop for Setup {
+    /// A Jack outlives its daemon, and would go on to write in a folder that is being deleted.
+    fn drop(&mut self) {
+        self.running = None;
+        // Every Jack has a path below this folder in its command, and nobody else knows the folder.
+        let jacks = || {
+            let mut jacks = Command::new("/usr/bin/pkill");
+            jacks.args(["-KILL", "-f"]).arg(&self.root);
+            wait_for(&mut start(&mut jacks), PATIENCE)
+        };
+        // It fails when there is none left.
+        while jacks().success() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Setup {
@@ -272,7 +317,8 @@ impl Setup {
             std::fs::set_permissions(root.join(path), Permissions::from_mode(0o700)).unwrap();
         };
         private("state");
-        std::fs::write(root.join("bin/jack"), FAKE_JACK).unwrap();
+        std::fs::write(root.join("bin/stand_in.py"), FAKE_JACK).unwrap();
+        std::fs::write(root.join("bin/jack"), JACK).unwrap();
         private("bin/jack");
         std::fs::write(root.join("bin/script.json"), script.to_string()).unwrap();
         let projects = [root.join("alex/shop-api"), root.join("alex/work/docs")];
@@ -382,6 +428,88 @@ impl Setup {
         let received = received.unwrap_or_default();
         let prompts = received.lines().map(|l| serde_json::from_str(l).unwrap());
         prompts.collect()
+    }
+
+    /// Waits until Jack got so many prompts, in all sessions.
+    pub fn until_received(&self, count: usize) {
+        let what = format!("{count} prompts at Jack");
+        eventually(&what, || (self.received().len() >= count).then_some(()));
+    }
+
+    /// Ends the step `{"wait": name}` of every Jack.
+    pub fn let_go(&self, name: &str) {
+        std::fs::write(self.root.join("bin").join(name), "").unwrap();
+    }
+
+    /// The numbers of the Jacks that ran this session, in their order.
+    pub fn jacks(&self, session: &str) -> Vec<u32> {
+        let all = std::fs::read_to_string(self.root.join("bin/started")).unwrap_or_default();
+        let all = all
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let all = all.filter(|jack| jack["session"] == session);
+        all.map(|jack| jack["pid"].as_u64().unwrap().try_into().unwrap())
+            .collect()
+    }
+
+    /// All messages of a session that the daemon has on its disk, as clients get them.
+    pub fn log(&self, session: &str) -> Vec<Value> {
+        let folder = self.root.join("state/sessions").join(session);
+        let files = std::fs::read_dir(folder).unwrap();
+        let files = files.map(|file| file.unwrap().path());
+        let mut files: Vec<_> = files
+            .filter(|f| f.extension() == Some("log".as_ref()))
+            .collect();
+        // Each is named after its first number, with zeros in front.
+        files.sort();
+        let mut messages = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(file).unwrap();
+            // The daemon may be writing the last line now.
+            let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+            // The first line is about the file.
+            for line in whole.lines().skip(1) {
+                let (seq, message) = line.split_once(' ').unwrap();
+                let message: Value = serde_json::from_str(message).unwrap();
+                assert_eq!(
+                    message["seq"].to_string(),
+                    seq,
+                    "the log contradicts itself"
+                );
+                messages.push(message);
+            }
+        }
+        messages
+    }
+
+    /// Waits until so many messages in the daemon's log are like this. No client is needed for it.
+    pub fn until_logged(
+        &self,
+        session: &str,
+        count: usize,
+        what: &str,
+        is: impl Fn(&Value) -> bool,
+    ) {
+        let what = format!("{count} times {what} in the log");
+        eventually(&what, || {
+            let log = self.log(session);
+            (log.iter().filter(|m| is(m)).count() >= count).then_some(())
+        });
+    }
+
+    /// What the client has on its disk about a session.
+    pub fn notes(&self, session: &str) -> Value {
+        let file = self.client_dir().join(format!("sessions/{session}.json"));
+        // Before the first message there is none.
+        let notes = std::fs::read(file).ok();
+        notes.map_or(Value::Null, |notes| serde_json::from_slice(&notes).unwrap())
+    }
+
+    /// Waits until the client has something on its disk. The number of the last message gets there a moment
+    /// after the message was shown.
+    pub fn until_kept(&self, session: &str, what: &str, is: impl Fn(&Value) -> bool) {
+        let what = format!("{what} on the client's disk");
+        eventually(&what, || is(&self.notes(session)).then_some(()));
     }
 
     /// Opens a pairing on the Mac. The code leads to the door, except for the pairing itself.
@@ -497,20 +625,26 @@ impl Client {
         self.child.try_wait().unwrap().is_none()
     }
 
+    /// With SIGKILL. What it had written before is there afterwards.
     pub fn kill(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
+        self.output_ends();
     }
 
-    /// Its exit code, when it has ended by itself and all of its output is there.
-    pub fn end(&mut self) -> i32 {
-        let status = wait_for(&mut self.child, PATIENCE);
+    fn output_ends(&self) {
         // The threads that collect hold the other half until the pipes are at their end.
         let deadline = Instant::now() + PATIENCE;
         while Arc::strong_count(&self.said) + Arc::strong_count(&self.errors) > 2 {
             assert!(Instant::now() < deadline, "its output does not end");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Its exit code, when it has ended by itself and all of its output is there.
+    pub fn end(&mut self) -> i32 {
+        let status = wait_for(&mut self.child, PATIENCE);
+        self.output_ends();
         status.code().expect("a signal ended it")
     }
 
@@ -542,6 +676,18 @@ impl Client {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// How many messages so far are like this.
+    pub fn count(&self, is: impl Fn(&Value) -> bool) -> usize {
+        self.messages().iter().filter(|m| is(m)).count()
+    }
+
+    /// The messages of the session that were shown, without what the client says about itself.
+    pub fn frames(&self) -> Vec<Value> {
+        let mut messages = self.messages();
+        messages.retain(|m| m["seq"].is_u64() && m["type"] != "ready" && m.get("client").is_none());
+        messages
     }
 
     /// The numbers of the messages in the session, as they were shown.
@@ -582,41 +728,142 @@ pub enum Behind {
     Host(Arc<Identity>, Host),
 }
 
+/// What happens to the bytes of the daemon on their way to the client.
+#[derive(Clone, Copy)]
+enum Way {
+    Open,
+    /// They wait in the door. Those of the client still get to the daemon.
+    Held,
+    /// After this many more, the connection ends.
+    Cut(usize),
+}
+
 /// A port that stays the same while what is behind it changes, so that no test has to get a port back
-/// that it has given up.
+/// that it has given up. It is also the network between the two: it can hold bytes back and cut a
+/// connection at any byte, without the key of either.
+///
+/// The client cannot get around it. The daemon tells it only addresses. The port is the one from the
+/// pairing code, and there the door puts its own.
 pub struct Door {
     pub port: u16,
-    behind: Arc<Mutex<Behind>>,
+    now: Arc<Mutex<Now>>,
+}
+
+struct Now {
+    behind: Behind,
+    /// For all connections since the last cut.
+    way: watch::Sender<Way>,
 }
 
 impl Door {
     pub async fn open() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let behind = Arc::new(Mutex::new(Behind::Nobody));
-        let now = behind.clone();
+        let now = Arc::new(Mutex::new(Now {
+            behind: Behind::Nobody,
+            way: watch::Sender::new(Way::Open),
+        }));
+        let state = now.clone();
         tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let behind = now.lock().unwrap().clone();
-                tokio::spawn(pass(tcp, behind));
+                let now = state.lock().unwrap();
+                tokio::spawn(pass(tcp, now.behind.clone(), now.way.subscribe()));
             }
         });
-        Self { port, behind }
+        Self { port, now }
     }
 
     /// From the next connection on.
     pub fn leads_to(&self, behind: Behind) {
-        *self.behind.lock().unwrap() = behind;
+        self.now.lock().unwrap().behind = behind;
+    }
+
+    pub fn behind(&self) -> Behind {
+        self.now.lock().unwrap().behind.clone()
+    }
+
+    /// From now on, nothing that the daemon sends gets to the client. Only [`Self::cut_after`] ends this.
+    pub fn hold(&self) {
+        self.now.lock().unwrap().way.send_replace(Way::Held);
+    }
+
+    /// Ends all connections that there are, each when this many more bytes of the daemon have passed.
+    /// Nobody is behind the door for new ones.
+    pub fn cut_after(&self, bytes: usize) {
+        let mut now = self.now.lock().unwrap();
+        now.behind = Behind::Nobody;
+        now.way.send_replace(Way::Cut(bytes));
+        now.way = watch::Sender::new(Way::Open);
     }
 }
 
-async fn pass(mut tcp: TcpStream, behind: Behind) {
+/// Passes the daemon's bytes on. `false` if the way was cut, and `true` when there are no more.
+async fn pour(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    mut way: watch::Receiver<Way>,
+) -> bool {
+    let mut some = [0; 4096];
+    // Bytes that were read and not passed on yet.
+    let mut waiting = 0..0;
+    let mut left = None;
+    // Its sender is gone, so nothing changes any more.
+    let mut settled = false;
+    loop {
+        let now = *way.borrow_and_update();
+        if let (Way::Cut(bytes), None) = (now, left) {
+            left = Some(bytes);
+        }
+        if left == Some(0) {
+            return false;
+        }
+        let held = matches!(now, Way::Held);
+        if held && settled {
+            return false; // The door is gone.
+        }
+        if !waiting.is_empty() && !held {
+            let count = waiting.len().min(left.unwrap_or(usize::MAX));
+            let end = waiting.start + count;
+            if to.write_all(&some[waiting.start..end]).await.is_err() {
+                return true;
+            }
+            left = left.map(|left| left - count);
+            waiting.start = end;
+            continue;
+        }
+        tokio::select! {
+            changed = way.changed(), if !settled => settled = changed.is_err(),
+            // What was read is looked at again above, so nothing passes that came after a `hold`.
+            read = from.read(&mut some), if waiting.is_empty() && !held => match read {
+                Ok(n @ 1..) => waiting = 0..n,
+                _ => return true,
+            },
+        }
+    }
+}
+
+async fn pass(mut tcp: TcpStream, behind: Behind, way: watch::Receiver<Way>) {
     match behind {
         Behind::Nobody => {}
         Behind::Address(addr) => {
             if let Ok(mut to) = TcpStream::connect(addr).await {
-                let _ = copy_bidirectional(&mut tcp, &mut to).await;
+                let (mut from_client, mut to_client) = tcp.split();
+                let (from_daemon, mut to_daemon) = to.split();
+                let up = async {
+                    let _ = copy(&mut from_client, &mut to_daemon).await;
+                    let _ = to_daemon.shutdown().await;
+                    Ok(())
+                };
+                let down = async {
+                    if !pour(from_daemon, &mut to_client, way).await {
+                        return Err(());
+                    }
+                    let _ = to_client.shutdown().await;
+                    Ok(())
+                };
+                // Without a cut both have to end, or the last words of the daemon could get lost.
+                let _ = tokio::try_join!(up, down);
                 let _ = to.shutdown().await;
             }
         }

@@ -114,25 +114,32 @@ struct Chat<'a> {
     signals: Signals,
     input: mpsc::Receiver<Line>,
     input_over: bool,
-    /// Prompts from this run that are not in the session yet, as far as it was shown.
+    /// Prompts of this client that are not in the session yet, as far as it was shown.
     typed: Vec<String>,
-    /// Prompts in the session that have no `result` yet.
-    turns: usize,
+    /// Whether anybody waits for the end of the turns: this run has a prompt, or was shown one. Without
+    /// that, a turn from an earlier run holds up nobody.
+    waits: bool,
 }
 
 pub(crate) async fn run(screen: Screen, client: &Client, session: String) -> Result<()> {
+    let kept = client.folder.session(&session)?;
+    // An earlier run can have left prompts, and nobody has seen their answers. One that was shown already
+    // does not come again, but its `result` may.
+    let left = &kept.notes.prompts;
+    let typed = left.iter().filter(|p| !p.shown).map(|p| p.id.clone());
+    let (typed, waits) = (typed.collect(), !left.is_empty());
     let mut chat = Chat {
         client,
         screen,
-        kept: client.folder.session(&session)?,
+        kept,
         session,
         save_at: None,
         // Before anything is shown, so that a signal never loses what was.
         signals: Signals::new().context("cannot wait for signals")?,
         input: read_input(),
         input_over: false,
-        typed: Vec::new(),
-        turns: 0,
+        typed,
+        waits,
     };
     let ended = chat.follow().await;
     let saved = chat.save();
@@ -298,12 +305,14 @@ impl Chat<'_> {
         let prompt = Prompt {
             id: uuid::Uuid::new_v4().to_string(),
             text: text.into(),
+            shown: false,
         };
         // Over the limit, the daemon would close the connection, and again at each new try.
         if serde_json::to_string(&say(&prompt))?.len() > MAX_CLIENT_FRAME {
             return refused(TOO_LONG);
         }
         self.typed.push(prompt.id.clone());
+        self.waits = true;
         self.kept.notes.prompts.push_back(prompt);
         self.kept.save()
     }
@@ -311,7 +320,8 @@ impl Chat<'_> {
     /// Whether there is nothing left to send and no answer to wait for.
     fn is_done(&self) -> bool {
         let sent = self.input_over && self.kept.notes.prompts.is_empty();
-        sent && self.typed.is_empty() && self.turns == 0
+        let answered = self.kept.notes.turns == 0 || !self.waits;
+        sent && self.typed.is_empty() && answered
     }
 
     /// Before the next try.
@@ -519,7 +529,7 @@ impl Chat<'_> {
 
     fn gap(&mut self, from: u64, to: u64, what: &str) -> Result<()> {
         // A `result` can be among them.
-        self.turns = 0;
+        self.kept.notes.turns = 0;
         self.typed.clear();
         let json = json!({ "client": "gap", "from": from, "to": to });
         self.screen
@@ -557,16 +567,21 @@ impl Chat<'_> {
             Some(text) => self.screen.show(raw, &text)?,
             None => self.screen.show_json(raw)?,
         }
+        let notes = &mut self.kept.notes;
         match render::step(frame, pilot.as_ref()) {
             Step::Prompt(id) => {
                 self.typed.retain(|typed| typed != id);
-                self.turns += 1;
+                if let Some(prompt) = notes.prompts.iter_mut().find(|p| p.id == id) {
+                    prompt.shown = true;
+                }
+                notes.turns += 1;
+                self.waits = true;
             }
-            Step::TurnOver => self.turns = self.turns.saturating_sub(1),
-            Step::Started => self.kept.notes.stopped = false,
+            Step::TurnOver => notes.turns = notes.turns.saturating_sub(1),
+            Step::Started => notes.stopped = false,
             Step::Stopped { requested } => {
-                self.kept.notes.stopped = requested;
-                self.turns = 0;
+                notes.stopped = requested;
+                notes.turns = 0;
             }
             Step::None => {}
         }
