@@ -181,6 +181,14 @@ class DevicesModelTest {
         model.connection(LinkState.Live)
         mac.list(listOf(phone, laptop, twin))
         assertNothingSent()
+
+        // A wrong finger leaves the question open: the right one still counts, once.
+        model.choose(rowOf(laptop))
+        model.remove()
+        val tried = prompt.questions.last()
+        tried.step(UnlockStep.Failed)
+        tried.step(UnlockStep.Succeeded)
+        assertEquals(listOf<ControlOp>(ControlOp.RevokeDevice(laptop.fingerprint)), mac.revoked)
     }
 
     @Test
