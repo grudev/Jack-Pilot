@@ -1,0 +1,6 @@
+{
+  "id": 12,
+  "result": "error",
+  "code": "no_such_device",
+  "message": "There is no such device."
+}

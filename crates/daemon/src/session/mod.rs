@@ -1,17 +1,21 @@
 //! Jack's sessions. The daemon owns their processes, so a session does not notice whether a phone is
 //! connected. If the daemon itself ends, however it ends, the system closes Jack's standard input,
-//! and Jack ends after the turns it already has.
+//! and Jack ends after the turns it already has. `recover.rs` ends it sooner if the session goes on.
 //!
 //! What happens in a session is numbered and on disk before anyone sees it, see `log.rs`. [`serve()`] shows
-//! it to a client and takes its messages.
+//! it to a client and takes its messages. `old_logs.rs` deletes what is old or too much.
 
+mod at;
 mod children;
+mod conversation;
 mod folder;
 mod log;
 mod manager;
 mod name;
+mod old_logs;
 mod process;
 mod project;
+mod recover;
 #[cfg(test)]
 mod replay_tests;
 mod serve;
@@ -30,6 +34,8 @@ pub use manager::{Manager, NewName, NewSession, Prompt, Session, Settings};
 pub use process::{End, State, Times};
 pub use serve::serve;
 
+use crate::jack::version;
+
 /// Why something was refused, for code that answers a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -42,6 +48,10 @@ pub enum ErrorKind {
     /// Another folder took its place while the session was starting. Jack did not run.
     FolderReplaced,
     CannotStart,
+    /// Jack's first message is not what the daemon expects. It got no prompt and was stopped.
+    JackNotSupported,
+    /// The last Jack of this session may still be at work, and two must never share one.
+    OldJackRuns,
     /// Not usable as the name of a session, for this reason.
     BadName(&'static str),
     /// Another open session has this name, or is just getting it.
@@ -73,10 +83,14 @@ impl ErrorKind {
             }
             Self::NoSuchSession => error_code::NO_SUCH_SESSION,
             Self::NotRunning => error_code::NOT_RUNNING,
+            // There is no code of its own for it. After `busy` a client tries again by itself, and each time
+            // a Jack would start that cannot be used.
+            Self::JackNotSupported => error_code::NOT_RUNNING,
             Self::EmptyPrompt | Self::BadPromptId | Self::BadName(_) => error_code::BAD_FRAME,
             // There is no code of their own for these. All of them can be over at the next try.
             Self::FolderReplaced
             | Self::CannotStart
+            | Self::OldJackRuns
             | Self::NameTaken
             | Self::TooMany
             | Self::Busy
@@ -86,17 +100,31 @@ impl ErrorKind {
     }
 }
 
-/// `Display` has only the kind. The details can hold paths and names.
+/// `Display` has only the kind, and the version of a Jack that is not supported. The details can hold paths
+/// and names.
 #[derive(Clone, Debug)]
 pub struct Error {
     pub kind: ErrorKind,
     detail: String,
+    /// Safe to show. Empty for any other kind.
+    jack_version: String,
 }
 
 impl Error {
     pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
-        let detail = detail.into();
-        Self { kind, detail }
+        Self {
+            kind,
+            detail: detail.into(),
+            jack_version: String::new(),
+        }
+    }
+
+    fn jack_not_supported(version: &str, detail: String) -> Self {
+        let named = !version.trim().is_empty();
+        Self {
+            jack_version: version::shown(if named { version } else { "unknown" }),
+            ..Self::new(ErrorKind::JackNotSupported, detail)
+        }
     }
 
     /// For the log on this Mac only.
@@ -113,6 +141,11 @@ impl fmt::Display for Error {
             ErrorKind::FolderNotTrusted => "Jack does not trust this folder",
             ErrorKind::FolderReplaced => "the folder was replaced during the start",
             ErrorKind::CannotStart => "Jack could not be started",
+            ErrorKind::JackNotSupported => {
+                let version = &self.jack_version;
+                return write!(f, "This version of Jack isn't supported yet: {version}");
+            }
+            ErrorKind::OldJackRuns => "the last Jack of this session may still be running",
             ErrorKind::BadName(why) => why,
             ErrorKind::NameTaken => "another open session has this name",
             ErrorKind::TooMany => "too many sessions are open; stop one first",

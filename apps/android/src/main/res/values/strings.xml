@@ -15,6 +15,48 @@
     <string name="action_back">Back</string>
     <string name="action_send">Send</string>
 
+    <string name="action_scan">Scan code</string>
+    <string name="action_continue">Continue</string>
+    <string name="action_paste_instead">Paste text instead</string>
+    <string name="action_pair">Pair this phone</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_done">Done</string>
+    <string name="action_pair_again">Pair again</string>
+
+    <string name="pairing_title">Pair with your Mac</string>
+    <string name="pairing_intro">On your Mac, run “jack-pilot pair” in a terminal. Scan the code that it shows, or paste the text that starts with “jackpilot://”.</string>
+    <string name="pairing_code">Pairing code</string>
+    <string name="scan_title">Scan the code</string>
+    <string name="scan_hint">Point the camera at the code on your Mac.</string>
+    <string name="scan_foreign">This isn’t a Jack Pilot code. Look for the one that “jack-pilot pair” shows on your Mac.</string>
+    <string name="check_title">Checking the Mac</string>
+    <string name="check_looking">Looking for “%1$s”…</string>
+    <string name="check_same">The computer that answered has the key from the code. Your Mac shows its own key next to the code: it must be this one too.</string>
+    <string name="check_stranger">This may not be your Mac. Another computer answered, with a different key. It didn’t get your code, and this phone won’t pair with it.</string>
+    <string name="key_in_code">In the code</string>
+    <string name="key_on_network">On the network</string>
+    <string name="confirm_title">Now confirm on your Mac</string>
+    <string name="confirm_text">Your Mac asks whether this phone may pair. Say yes only if it shows the same key as this:</string>
+    <string name="key_of_phone">This phone’s key</string>
+    <string name="paired_title">Paired</string>
+    <string name="paired_text">This phone is paired with “%1$s”.</string>
+    <string name="removed_title">This phone was removed</string>
+    <string name="removed_text">Your Mac no longer lets this phone in. To use it with your Mac again, pair it again.</string>
+
+    <string name="pairing_not_a_code">This isn’t a Jack Pilot code. Copy all of the text from “jackpilot://” on.</string>
+    <string name="pairing_other_version">Your Mac uses another version of Jack Pilot. Update it on both sides.</string>
+    <string name="pairing_damaged">Part of the code is missing or wrong. Copy all of it again, or scan it.</string>
+    <string name="pairing_no_private_address">The code has no address in a private network, so this app doesn’t connect to it.</string>
+    <string name="pairing_expired">This code has expired: it works for five minutes. Run “jack-pilot pair” again for a new one.</string>
+    <string name="pairing_used">This phone has used this code already, and each code works only once. Run “jack-pilot pair” again for a new one.</string>
+    <string name="pairing_not_accepted">Your Mac answers, but doesn’t accept this code. It may have expired, it may have been used, or the pairing was stopped on the Mac. Run “jack-pilot pair” again for a new one.</string>
+    <string name="pairing_refused">Your Mac didn’t let this phone in. Either somebody there refused it, or nobody answered in time. To try again, run “jack-pilot pair” for a new code.</string>
+    <string name="pairing_no_answer">The connection broke, and no answer came from your Mac. Run “jack-pilot pair” again and use the new code. If your Mac knows this phone by now, it won’t ask again.</string>
+    <string name="pairing_unreachable">There’s no connection to your Mac. Is it on, and is this phone in the same network or VPN? If so, the code may be too old: run “jack-pilot pair” again for a new one.</string>
+    <string name="pairing_no_key">This phone’s own key can’t be used, so it can’t pair. Restart the phone and try again.</string>
+    <string name="pairing_camera_refused">Without the camera you can still pair: paste the text. Android’s settings for this app have the permission.</string>
+    <string name="pairing_camera_failed">The camera can’t be used now. Another app may have it. You can paste the text instead.</string>
+
     <string name="channel_connection">Connection</string>
     <string name="channel_events">Events</string>
     <string name="notification_connected">Jack connected</string>

@@ -5,17 +5,25 @@ import android.content.Intent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.jackpilot.core.session.LinkState
+import dev.jackpilot.core.session.OfflineReason
 
 /** The one connection to a Mac, for the screens. [ConnectionService] owns it. Main thread only. */
 object Connection {
     /** Hears everything, also when no screen is open. */
     interface Observer {
-        fun onState(state: ConnectionState)
+        fun onState(state: LinkState)
         fun onEvent(event: ServiceEvent)
-        fun onMessage(text: String)
     }
 
-    var state by mutableStateOf<ConnectionState>(ConnectionState.Off)
+    internal val Off = LinkState.Offline(OfflineReason.Off)
+
+    /**
+     * [LinkState.NotPaired] means that the Mac has removed this phone. The connection is forgotten
+     * then, and this stays until [open] or [close]. After a restart of the app, [resume] brings it
+     * back.
+     */
+    var state by mutableStateOf<LinkState>(Off)
         internal set
 
     var observer: Observer? = null
@@ -24,22 +32,30 @@ object Connection {
 
     /** Call it while a screen is open: Android rarely lets the background start a service. */
     fun open(context: Context, connection: SavedConnection) {
-        SavedConnection.save(context, connection)
+        // The old one may not write over what is saved now.
+        service?.disconnect()
+        SavedConnection.save(SavedConnection.preferences(context), connection)
         start(context)
     }
 
     /** Goes back to the saved connection, if there is one. */
     fun resume(context: Context) {
-        if (SavedConnection.load(context) != null) start(context)
+        val preferences = SavedConnection.preferences(context)
+        if (SavedConnection.load(preferences) != null) {
+            start(context)
+        } else if (SavedConnection.wasRemoved(preferences)) {
+            state = LinkState.NotPaired
+        }
     }
 
+    /** Forgets the Mac, or that it has removed this phone. */
     fun close(context: Context) {
-        SavedConnection.clear(context)
+        service?.disconnect()
+        SavedConnection.forget(SavedConnection.preferences(context), removed = false)
+        state = Off
         // If the service is only just starting, it finds nothing saved and ends by itself.
         service?.stopSelf()
     }
-
-    fun send(text: String): Boolean = service?.send(text) == true
 
     /** Tells the user that something happened. */
     fun showEvent() {
@@ -68,6 +84,9 @@ enum class ServiceEvent {
 
     NewNetwork,
     NetworkLost,
+
+    /** Another machine has an address of the Mac now. It got nothing from us. */
+    WrongKey,
     NotificationShown,
     NotificationBlocked,
     Ended,

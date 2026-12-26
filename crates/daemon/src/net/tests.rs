@@ -10,9 +10,10 @@ use jack_pilot_proto::tls::client_config;
 use jack_pilot_proto::wire::{ControlEvent, ControlMessage};
 use jack_pilot_proto::{Fingerprint, Identity, MAX_CLIENT_FRAME, MAX_DAEMON_FRAME};
 use rustls::pki_types::ServerName;
+use rustls::AlertDescription;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -24,9 +25,12 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{client_async, client_async_with_config, WebSocketStream};
 
+use super::conn::Server;
+use super::listen::Door;
 use super::*;
+use crate::audit::Who;
 use crate::control::handle;
-use crate::devices::Device;
+use crate::devices::{Device, Revoked};
 use crate::session::{Manager, Settings, Times};
 use crate::state::tests::{chmod, open, private_tempdir};
 
@@ -685,6 +689,134 @@ async fn a_revoked_device_that_does_not_answer_is_cut_off_too() {
     assert_eq!(setup.entrance.live().close(&phone), 1);
     until("it is gone", || setup.log().contains("disconnected")).await;
     assert!(begin.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn devices_are_recorded_and_refused_before_their_connections_close() {
+    let setup = Setup::echo(|_| {}).await;
+    let mut ws = setup.control().await;
+    assert_echo(&mut ws, "hello").await;
+    let (devices, audit) = (setup.state.devices(), setup.state.audit());
+    let (live, phone) = (setup.entrance.live(), setup.phone.fingerprint);
+    let mut asked = false;
+    let revoked = devices.revoke(&phone, Who::ThisMachine, &audit, Some(&live), |saved| {
+        asked = true;
+        assert!(saved.is_ok());
+        assert_eq!(setup.audit().last().unwrap()["action"], "revoked");
+        assert!(!devices.allows(&phone));
+        assert_eq!(live.count(&phone), 1, "it is still open");
+    });
+    assert!(asked);
+    assert!(matches!(
+        revoked,
+        Revoked::Done {
+            closed: 1,
+            saved: Ok(())
+        }
+    ));
+    assert_eq!(closed(&mut ws).await.0, CloseCode::Policy);
+
+    // What it asked for before that and what only now has its turn.
+    let other = Fingerprint([7; 32]);
+    let device = Device::new(other, "Tablet".into(), "alex".into());
+    devices.add(device).unwrap();
+    let gone = Device::new(phone, "Phone".into(), "alex".into());
+    let revoked = devices.revoke(&other, Who::device(&gone), &audit, Some(&live), |_| {});
+    assert!(matches!(revoked, Revoked::AskerNotPaired));
+    assert!(devices.allows(&other));
+}
+
+#[tokio::test]
+async fn a_handler_that_notices_the_removal_first_closes_it_as_revoked() {
+    let once = |mut c: Connection| async move { drop(c.incoming.next().await) };
+    let setup = Setup::new(once, |_| {}).await;
+    let mut ws = setup.control().await;
+    let phone = setup.phone.fingerprint;
+    setup.state.devices().remove(&phone).unwrap();
+    ws.send("work".into()).await.unwrap();
+    let end = (CloseCode::Policy, "not paired".to_string());
+    assert_eq!(closed(&mut ws).await, end);
+}
+
+/// The alert in place of the daemon's first word.
+async fn alert(setup: &Setup, key: &Identity) -> AlertDescription {
+    // With TLS 1.3 the client can finish its side first.
+    let refused = match setup.tls(key).await {
+        Ok(mut tls) => timeout(PATIENCE, tls.read(&mut [0; 16])).await.unwrap(),
+        Err(e) => Err(e),
+    };
+    let e = refused.expect_err("nobody gets in");
+    match e.get_ref().and_then(|e| e.downcast_ref()) {
+        Some(rustls::Error::AlertReceived(alert)) => *alert,
+        _ => panic!("no alert: {e:?}"),
+    }
+}
+
+#[tokio::test]
+async fn devices_an_internal_error_is_no_removal() {
+    let setup = Setup::echo(|_| {}).await;
+    let removed = Identity::generate().unwrap();
+    let device = Device::new(removed.fingerprint, "Tablet".into(), "alex".into());
+    setup.state.devices().add(device).unwrap();
+    setup.state.devices().remove(&removed.fingerprint).unwrap();
+    assert_eq!(
+        alert(&setup, &removed).await,
+        AlertDescription::AccessDenied
+    );
+    until("the removed one is recorded", || setup.audit().len() == 2).await;
+    assert_eq!(setup.audit()[1]["action"], "refused_key");
+
+    setup.state.devices().poison();
+    let told = alert(&setup, &setup.phone).await;
+    assert_eq!(told, AlertDescription::HandshakeFailure);
+    let cannot = "the list of devices cannot be used";
+    until("the Mac's log says it", || setup.log().contains(cannot)).await;
+
+    // A connection whose handshake was over just before the error.
+    let log = setup.log.clone();
+    let log: Log = Arc::new(move |line| log.lock().unwrap().push(line.into()));
+    let (strangers, clerk) = Strangers::new(5, setup.state.audit(), log.clone());
+    let calls = setup.calls.clone();
+    let server = Arc::new(Server {
+        tls: server_config(&setup.state.identity().unwrap(), |_| true)
+            .unwrap()
+            .into(),
+        devices: setup.state.devices(),
+        audit: setup.state.audit(),
+        handler: Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }),
+        limits: Limits::default(),
+        log,
+        live: Live::default(),
+        slots: Slots::new(1, 1),
+        strangers: strangers.clone(),
+        listening: setup.entrance.listening(),
+        running: watch::Sender::new(0),
+    });
+    let listener = TcpListener::bind((V4, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let (tcp, from) = listener.accept().await.unwrap();
+        let slot = server.slots.take(from.ip()).unwrap();
+        server.client(tcp, slot).await;
+    });
+    let tls = setup.tls_at(addr, &setup.phone).await.unwrap();
+    let opening = client_async("ws://jack-pilot/control", tls);
+    let mut ws = timeout(PATIENCE, opening).await.unwrap().unwrap().0;
+    assert_eq!(closed(&mut ws).await, (CloseCode::Error, String::new()));
+    timeout(PATIENCE, serving).await.unwrap().unwrap();
+    strangers.stop();
+    clerk.run(Duration::from_secs(3600)).await;
+
+    assert_eq!(setup.calls(), 0);
+    let log = setup.log();
+    assert_eq!(log.matches(cannot).count(), 2, "{log}");
+    assert!(!log.contains("Revoked"), "{log}");
+    assert!(!log.contains("refused a connection"), "{log}");
+    assert_eq!(log.matches("refused an unknown key").count(), 1, "{log}");
+    assert_eq!(setup.audit().len(), 2, "it is no attempt of a stranger");
 }
 
 #[tokio::test]

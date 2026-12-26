@@ -23,6 +23,8 @@ android {
     }
 
     buildFeatures {
+        // To tell a debug build, which may use the loopback address.
+        buildConfig = true
         compose = true
     }
 }
@@ -36,6 +38,7 @@ dependencies {
     implementation(libs.compose.ui.tooling.preview)
     implementation(libs.okhttp)
     implementation(libs.unifiedpush.connector)
+    implementation(libs.zxing.core)
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.kotlin.test.junit)
     testImplementation(libs.okhttp.mockwebserver)

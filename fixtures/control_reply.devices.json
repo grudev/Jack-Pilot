@@ -1,0 +1,21 @@
+{
+  "id": 10,
+  "result": "devices",
+  "devices": [
+    {
+      "fingerprint": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+      "name": "My Android",
+      "paired_at": 1700000000000,
+      "last_seen": 1700000360000,
+      "connected": true,
+      "this_device": true
+    },
+    {
+      "fingerprint": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ",
+      "name": "My tablet",
+      "paired_at": 1700000120000,
+      "connected": false,
+      "this_device": false
+    }
+  ]
+}

@@ -38,10 +38,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.jackpilot.android.net.PhoneIdentity
-import dev.jackpilot.android.service.ConnectionState
+import dev.jackpilot.android.service.Connection
+import dev.jackpilot.android.service.isTrying
 import dev.jackpilot.android.ui.components.ButtonKind
 import dev.jackpilot.android.ui.components.ConnectionStatus
-import dev.jackpilot.android.ui.components.InputBar
 import dev.jackpilot.android.ui.components.JackButton
 import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.components.KeyDisplay
@@ -50,17 +50,18 @@ import dev.jackpilot.android.ui.components.OfflineBanner
 import dev.jackpilot.android.ui.components.ShortKey
 import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackType
+import dev.jackpilot.core.session.LinkState
 
 @Composable
 fun ConnectScreen(model: ConnectModel) {
     var code by rememberSaveable { mutableStateOf("") }
-    var draft by rememberSaveable { mutableStateOf("") }
     val state = model.state
-    val connected = state == ConnectionState.Connected
     Column(
         Modifier
             .fillMaxSize()
-            .background(JackColors.Screen),
+            .background(JackColors.Screen)
+            .navigationBarsPadding()
+            .imePadding(),
     ) {
         JackTopBar("Connection test", statusOf(state))
         Column(
@@ -71,7 +72,7 @@ fun ConnectScreen(model: ConnectModel) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             model.problem?.let { OfflineBanner(it) }
-            if (state == ConnectionState.Off) {
+            if (state == Connection.Off || state == LinkState.NotPaired) {
                 CodeField(code) { code = it }
                 JackButton(
                     "Connect",
@@ -80,7 +81,7 @@ fun ConnectScreen(model: ConnectModel) {
                     enabled = code.isNotBlank() && model.identity != null,
                 )
             } else {
-                if (state is ConnectionState.Stopped) {
+                if (state == LinkState.WrongVersion) {
                     JackButton("Try again", model::tryAgain, Modifier.fillMaxWidth())
                 }
                 JackButton(
@@ -92,6 +93,7 @@ fun ConnectScreen(model: ConnectModel) {
             }
             PingIntervals(model)
             Permissions(model)
+            JackButton("Show a test notification", Connection::showEvent, Modifier.fillMaxWidth())
             PushRegistration(model.push)
             JackButton("Save the log in Downloads", model::exportLog, Modifier.fillMaxWidth())
             model.exported?.let { Note(it) }
@@ -99,23 +101,12 @@ fun ConnectScreen(model: ConnectModel) {
             model.identity?.let { PhoneKey(it) }
             Note(model.keyPlace)
         }
-        InputBar(
-            value = draft,
-            onValueChange = { draft = it },
-            onSend = { if (model.send(draft)) draft = "" },
-            placeholder = if (connected) "Message" else "Connect first",
-            modifier = Modifier
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            enabled = connected,
-        )
     }
 }
 
-private fun statusOf(state: ConnectionState): ConnectionStatus = when (state) {
-    ConnectionState.Connected -> ConnectionStatus.Connected
-    ConnectionState.Connecting -> ConnectionStatus.Connecting
+private fun statusOf(state: LinkState): ConnectionStatus = when {
+    state == LinkState.Live -> ConnectionStatus.Connected
+    state.isTrying -> ConnectionStatus.Connecting
     else -> ConnectionStatus.Offline
 }
 

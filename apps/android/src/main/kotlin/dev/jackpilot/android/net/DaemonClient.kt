@@ -1,11 +1,12 @@
 package dev.jackpilot.android.net
 
 import dev.jackpilot.core.Fingerprint
+import dev.jackpilot.core.session.Transport
+import dev.jackpilot.core.session.TransportProblem
 import java.net.InetAddress
 import java.net.Proxy
 import java.time.Duration
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
 import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
@@ -21,29 +22,25 @@ import okhttp3.WebSocketListener
 /**
  * Opens WebSockets to a Mac over mutual TLS 1.3, where each side knows the other by its key.
  *
- * The [pingInterval] decides how soon a dead connection is noticed: after two of them at most,
+ * @param pingInterval decides how soon a dead connection is noticed: after two of them at most,
  * while the phone is awake. Its clock stands still during sleep.
+ * @param onError hears what is behind each [TransportProblem], on any thread. The messages can
+ * contain addresses.
+ * @param refusal only the tests change it, because Java's TLS server can't send the real one
  */
 class DaemonClient(
     private val identity: PhoneIdentity,
     private val pingInterval: Duration = DEFAULT_PING_INTERVAL,
-) {
-    /** Called on a background thread. After [onClosed] or [onProblem] nothing more comes. */
-    interface Listener {
-        fun onOpen()
-        fun onMessage(text: String)
-        fun onClosed()
-        fun onProblem(problem: ConnectionProblem, error: Throwable)
-    }
-
-    /** Returns at once. [listener] hears how it went. */
-    fun connect(
+    private val refusal: String = ACCESS_DENIED,
+    private val onError: (TransportProblem, Throwable) -> Unit = { _, _ -> },
+) : Transport {
+    override fun open(
         address: InetAddress,
         port: Int,
         path: String,
         daemon: Fingerprint,
-        listener: Listener,
-    ): Connection {
+        listener: Transport.Listener,
+    ): Transport.Connection {
         val url = HttpUrl.Builder()
             .scheme("https")
             // Never a name, so nothing is looked up, and TLS sends no server name in the clear.
@@ -51,28 +48,28 @@ class DaemonClient(
             .port(port)
             .encodedPath(path)
             .build()
-        val socket = httpClient(daemon)
-            .newWebSocket(Request.Builder().url(url).build(), Events(listener))
+        val proven = ProvenKey(daemon)
+        val socket = httpClient(daemon, proven)
+            .newWebSocket(Request.Builder().url(url).build(), Events(proven, listener))
         return Connection(socket)
     }
 
-    class Connection internal constructor(private val socket: WebSocket) {
-        /** False if the connection is closed or closing, or if too much is waiting to be sent. */
-        fun send(text: String): Boolean = socket.send(text)
+    private class Connection(private val socket: WebSocket) : Transport.Connection {
+        /** Also false if too much is waiting to be sent. */
+        override fun send(text: String): Boolean = socket.send(text)
 
-        fun close() {
+        override fun close() {
             socket.close(NORMAL_CLOSE, null)
         }
 
-        /** Drops the connection without a goodbye. The listener hears a problem. */
-        fun cancel() = socket.cancel()
+        override fun cancel() = socket.cancel()
     }
 
     /**
      * A new client and TLS context for each connection. So there is no pooled connection and no TLS
      * session to resume that was checked against another key.
      */
-    internal fun httpClient(daemon: Fingerprint): OkHttpClient {
+    internal fun httpClient(daemon: Fingerprint, proven: ProvenKey): OkHttpClient {
         val trust = PinnedTrustManager(daemon)
         val tls = SSLContext.getInstance("TLSv1.3")
         tls.init(arrayOf(PhoneKeyManager(identity)), arrayOf(trust), null)
@@ -81,8 +78,8 @@ class DaemonClient(
             .build()
         return OkHttpClient.Builder()
             .sslSocketFactory(tls.socketFactory, trust)
-            // Checks the key again in place of the host name, which says nothing here.
-            .hostnameVerifier(sameKey(daemon))
+            .hostnameVerifier(proven)
+            .addInterceptor(MessageLimit)
             .connectionSpecs(listOf(tls13))
             .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
             .retryOnConnectionFailure(false)
@@ -96,32 +93,46 @@ class DaemonClient(
             .build()
     }
 
-    private fun sameKey(daemon: Fingerprint) = HostnameVerifier { _, session ->
-        session.peerCertificates.firstOrNull()?.let { Fingerprint.ofKey(it.publicKey.encoded) } ==
-            daemon
-    }
+    /** Synchronized, because OkHttp can report a failed write while another thread still reads. */
+    private inner class Events(
+        private val proven: ProvenKey,
+        private val listener: Transport.Listener,
+    ) : WebSocketListener() {
+        private var isOpen = false
+        private var isOver = false
 
-    private class Events(private val listener: Listener) : WebSocketListener() {
-        @Volatile
-        private var open = false
-
+        @Synchronized
         override fun onOpen(webSocket: WebSocket, response: Response) {
-            open = true
-            listener.onOpen()
+            if (isOver) return
+            isOpen = true
+            listener.onOpen(checkNotNull(proven.key))
         }
 
-        override fun onMessage(webSocket: WebSocket, text: String) = listener.onMessage(text)
+        @Synchronized
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            if (!isOver) listener.onMessage(text)
+        }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             // Without an answer the connection would stay half open.
             webSocket.close(NORMAL_CLOSE, null)
         }
 
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) =
+        @Synchronized
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (isOver) return
+            isOver = true
             listener.onClosed()
+        }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
-            listener.onProblem(ConnectionProblem.of(t, wasOpen = open), t)
+        @Synchronized
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (isOver) return
+            isOver = true
+            val problem = problemOf(t, isOpen, proven.key, refusal)
+            onError(problem, t)
+            listener.onProblem(problem)
+        }
     }
 
     companion object {

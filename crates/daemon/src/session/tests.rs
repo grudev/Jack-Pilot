@@ -25,6 +25,7 @@ echo 'jack-pilot-guard: allowed'
 pub(super) const CHILD_DIR: &str = "JACK_PILOT_SESSION_TEST_DIR";
 
 pub(super) const TIMES: Times = Times {
+    first: Duration::from_secs(30),
     close: Duration::from_secs(10),
     term: Duration::from_secs(5),
     settle: Duration::from_millis(300),
@@ -241,7 +242,7 @@ pub(super) async fn wait_for(session: &Session, kind: &str, count: usize) {
     .await;
 }
 
-fn runs(pid: u32) -> bool {
+pub(super) fn runs(pid: u32) -> bool {
     // SAFETY: signal 0 only asks whether the process exists.
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
@@ -698,6 +699,40 @@ async fn control_only_so_many_sessions_are_open() {
 }
 
 #[tokio::test]
+async fn resume_counts_as_an_open_session() {
+    let setup = Setup::new(json!([]), TIMES);
+    let manager = &setup.manager;
+    let session = setup.start().await;
+    setup.stop(&session).await.unwrap();
+    let id = session.id();
+    let audit = setup.state.audit();
+    let resume = || {
+        let audit = audit.clone();
+        let record = move |session: &Session| {
+            let id = session.id().to_string();
+            let session = named(&id);
+            let recorded = audit.record(Who::ThisMachine, Action::Resumed { session });
+            Ok(recorded.unwrap())
+        };
+        within(manager.resume(id, record))
+    };
+    let new = || manager.new_session(None, &setup.shop);
+    let mut starting: Vec<_> = (0..manager::MAX_OPEN).map(|_| new().unwrap()).collect();
+    let refused = resume().await.map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::TooMany);
+    starting.pop();
+    let resumed = resume().await.unwrap();
+    assert_eq!(resumed.state(), State::Running);
+    assert!(new().is_err());
+    // Its name is taken again as well.
+    starting.clear();
+    let name = resumed.name();
+    let taken = manager.new_session(Some(&name), &setup.shop).map(|_| ());
+    assert_eq!(taken.unwrap_err().kind, ErrorKind::NameTaken);
+    setup.stop(&resumed).await.unwrap();
+}
+
+#[tokio::test]
 async fn control_a_new_name_survives_a_restart() {
     let mut setup = Setup::new(json!([]), TIMES);
     let session = setup.start().await;
@@ -761,6 +796,156 @@ async fn control_an_ended_session_is_only_on_disk() {
     setup.manager.new_session(None, &setup.shop).unwrap();
     assert!(setup.manager.get(other.id()).unwrap().pid().is_some());
     setup.stop(&other).await.unwrap();
+}
+
+/// A script for a stand-in whose first message is another one; see there.
+pub(super) fn begins_with(init: &Value) -> Value {
+    json!({ "first": [], "resumed": [], "init": init })
+}
+
+/// What a Jack can say first that is not what the daemon expects, and the version that a person reads then.
+/// The stand-in's own is `jack 1.2.3`.
+fn changed_first_messages() -> Vec<(Value, String)> {
+    let long = format!("jack 9\u{1b}[2J{}", "9".repeat(100));
+    let shown = format!(r"jack 9\u001b[2J{}...", "9".repeat(60 - 10));
+    let own = "jack 1.2.3".to_string();
+    vec![
+        // A field is missing.
+        (
+            json!({ "session_id": null, "jack_code_version": "jack 9.0.0" }),
+            "jack 9.0.0".into(),
+        ),
+        (json!({ "subtype": null, "jack_code_version": long }), shown),
+        // It has a wrong type or value.
+        (json!({ "session_id": 7 }), own.clone()),
+        (
+            json!({ "subtype": ["init"], "jack_code_version": 9 }),
+            own.clone(),
+        ),
+        (
+            json!({ "session_id": uuid::Uuid::new_v4().to_string() }),
+            own.clone(),
+        ),
+        // Another message is in the first place, or none at all.
+        (
+            json!(r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#),
+            own.clone(),
+        ),
+        (json!("Welcome to Jack!"), own.clone()),
+        (json!(false), own),
+    ]
+}
+
+pub(super) fn unsupported(version: &str) -> String {
+    format!("This version of Jack isn't supported yet: {version}")
+}
+
+/// The numbers of all Jacks that ever ran a session here.
+pub(super) fn jacks(setup: &Setup) -> Vec<u32> {
+    let started = std::fs::read_to_string(setup.root.join("started")).unwrap_or_default();
+    let pid = |line| serde_json::from_str::<Value>(line).unwrap()["pid"].as_u64();
+    started.lines().map(|l| pid(l).unwrap() as u32).collect()
+}
+
+#[tokio::test]
+async fn contract_a_changed_first_message_is_refused_with_the_version() {
+    for (init, version) in changed_first_messages() {
+        let times = Times {
+            // Long enough for a slow machine to start it, because the silent one has to run too.
+            first: Duration::from_secs(if init == json!(false) { 10 } else { 30 }),
+            ..TIMES
+        };
+        let setup = Setup::new(begins_with(&init), times);
+        let refused = setup.start_in(&setup.shop).await.map(|_| ()).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::JackNotSupported, "{init}");
+        assert_eq!(refused.to_string(), unsupported(&version), "{init}");
+        // It ran, it is gone, and nothing else is left.
+        let jacks = jacks(&setup);
+        assert_eq!(jacks.len(), 1, "{init}");
+        assert!(!runs(jacks[0]), "{init}");
+        assert!(setup.manager.list().is_empty());
+        let sessions = std::fs::read_dir(setup.root.join("state/sessions")).unwrap();
+        assert_eq!(sessions.count(), 0, "{init}");
+        assert!(!setup.root.join("received").exists());
+    }
+    // `jack --version` can say nothing too.
+    let nameless = Error::jack_not_supported("\n", String::new());
+    assert_eq!(nameless.to_string(), unsupported("unknown"));
+}
+
+#[tokio::test]
+async fn contract_what_nobody_needs_may_change() {
+    let init = json!({ "cwd": null, "name": 7, "tools": {}, "new": [1], "jack_code_version": [] });
+    let setup = Setup::new(begins_with(&init), TIMES);
+    let session = setup.start().await;
+    setup.prompt(&session, "go").await.unwrap();
+    turn_is_over(&session).await;
+    assert_eq!(said(&session), ["You said: go"]);
+    setup.stop(&session).await.unwrap();
+}
+
+#[tokio::test]
+async fn contract_the_first_message_is_there_when_a_session_has_started() {
+    let setup = Setup::new(json!([]), TIMES);
+    let session = setup.start().await;
+    let (_, frames) = frames(&session);
+    let kinds: Vec<_> = frames.iter().map(|f| f["msg"]["type"].clone()).collect();
+    assert_eq!(kinds, ["pilot_session_started", "system"]);
+    setup.stop(&session).await.unwrap();
+}
+
+/// Like a Jack that waits for a slow MCP server.
+#[tokio::test]
+async fn contract_a_late_first_message_is_accepted() {
+    let script = json!({ "first": [], "resumed": [], "init_after": 3 });
+    let setup = Setup::new(script, TIMES);
+    let begin = Instant::now();
+    let session = setup.start().await;
+    assert!(begin.elapsed() >= Duration::from_secs(3));
+    setup.prompt(&session, "go").await.unwrap();
+    turn_is_over(&session).await;
+    assert_eq!(said(&session), ["You said: go"]);
+    setup.stop(&session).await.unwrap();
+}
+
+#[test]
+fn contract_the_wait_for_the_first_message_fits_into_that_of_a_client() {
+    let times = Times::default();
+    assert!(times.first >= Duration::from_secs(75));
+    // At the end of the wait Jack may have to be killed, and one check before the start may be slow too.
+    let end = 2 * times.term + times.settle;
+    let check = Duration::from_secs(20);
+    assert!(check + times.first + end < Duration::from_secs(120));
+}
+
+#[tokio::test]
+async fn contract_a_jack_that_ignores_everything_is_ended_too() {
+    let times = Times {
+        first: Duration::from_secs(10),
+        term: Duration::from_millis(300),
+        ..TIMES
+    };
+    let setup = Setup::new(json!([]), times);
+    // It says its version like any other, and then nothing.
+    let jack = setup.root.join("jack");
+    std::fs::rename(&jack, setup.root.join("jack.py")).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *stream-json*) trap '' TERM; echo $$ > '{0}/silent'; echo why >&2;\n\
+         while :; do sleep 0.05; done;; esac\nexec /usr/bin/python3 '{0}/jack.py' \"$@\"\n",
+        setup.root.display()
+    );
+    std::fs::write(&jack, script).unwrap();
+    let private = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(&jack, private).unwrap();
+    let refused = setup.start_in(&setup.shop).await.map(|_| ()).unwrap_err();
+    assert_eq!(refused.to_string(), unsupported("jack 1.2.3"));
+    assert_eq!(
+        refused.detail(),
+        "it said nothing for 10s, and a likely cause is an MCP server that does not answer, because Jack \
+         waits for those first; it said: why"
+    );
+    let pid = std::fs::read_to_string(setup.root.join("silent"));
+    assert!(!runs(pid.unwrap().trim().parse().unwrap()));
 }
 
 /// This test program again, for only the test `name`.

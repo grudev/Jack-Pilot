@@ -1,6 +1,7 @@
 package dev.jackpilot.core.wire
 
 import dev.jackpilot.core.Base64Url
+import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.PairingCode
 import dev.jackpilot.core.formatIpAddress
@@ -48,6 +49,31 @@ class SamplesTest {
         seq = 42,
     )
 
+    private val phoneKey = key(3)
+    private val tabletKey = key(4)
+
+    private fun key(byte: Byte): Fingerprint =
+        checkNotNull(Fingerprint.parse(Base64Url.encode(ByteArray(32) { byte })))
+
+    private val devices = listOf(
+        DeviceInfo(
+            fingerprint = phoneKey,
+            name = "My Android",
+            pairedAt = 1_700_000_000_000,
+            lastSeen = 1_700_000_360_000,
+            connected = true,
+            thisDevice = true,
+        ),
+        DeviceInfo(
+            fingerprint = tabletKey,
+            name = "My tablet",
+            pairedAt = 1_700_000_120_000,
+            lastSeen = null,
+            connected = false,
+            thisDevice = false,
+        ),
+    )
+
     private val pairRequest = PairRequest(PROTO, "AgICAgICAgICAgICAgICAg", "My Android")
 
     private val pairReplies: Samples<PairReply> = mapOf(
@@ -70,6 +96,8 @@ class SamplesTest {
             request(5, ControlOp.RenameSession("s-0001", "login-fix")),
         "control_request.stop_session.json" to request(6, ControlOp.StopSession("s-0001")),
         "control_request.resume_session.json" to request(7, ControlOp.ResumeSession("s-0001")),
+        "control_request.list_devices.json" to request(10, ControlOp.ListDevices),
+        "control_request.revoke_device.json" to request(11, ControlOp.RevokeDevice(tabletKey)),
         "control_request.unknown.json" to
             unknown("""{"id": 8, "op": "from_the_future", "detail": "example"}""", requestId = 8),
     )
@@ -88,6 +116,10 @@ class SamplesTest {
         "control_reply.renamed.json" to reply(5, ControlResult.Renamed(session)),
         "control_reply.stopped.json" to reply(6, ControlResult.Stopped),
         "control_reply.resumed.json" to reply(7, ControlResult.Resumed(session)),
+        "control_reply.devices.json" to reply(10, ControlResult.Devices(devices)),
+        "control_reply.revoked.json" to reply(11, ControlResult.Revoked),
+        "control_reply.error.no_such_device.json" to
+            reply(12, ControlResult.Error(ErrorCode.NO_SUCH_DEVICE, "There is no such device.")),
         "control_reply.error.json" to reply(
             8,
             ControlResult.Error(ErrorCode.UNKNOWN_OP, "This daemon does not know that request."),
@@ -303,6 +335,21 @@ class SamplesTest {
 
         val present = checkNotNull(folder.list()) { "no folder $folder" }.toSet() - "README.md"
         assertEquals(checked.toSortedSet(), present.toSortedSet(), "files with a value, then all files")
+    }
+
+    @Test
+    fun device_messages_match_the_samples() {
+        fun <T> Samples<T>.of(vararg names: String): Samples<T> = names.associateWith { getValue(it) }
+        val requests =
+            controlRequests.of("control_request.list_devices.json", "control_request.revoke_device.json")
+        checkAll(requests, ControlRequest::decode)
+        val replies = controlMessages.of(
+            "control_reply.devices.json",
+            "control_reply.revoked.json",
+            "control_reply.error.no_such_device.json",
+        )
+        checkAll(replies, ControlMessage::decode)
+        assertEquals("0404-0404-0404-0404", tabletKey.short)
     }
 
     /** The classes that a message of this type can have. The compiler lists them in the class file. */

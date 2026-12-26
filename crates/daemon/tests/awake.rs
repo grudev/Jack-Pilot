@@ -210,6 +210,35 @@ async fn awake_only_during_a_turn() {
     assert!(session.ended().await.unwrap().in_turn);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn awake_during_a_turn_after_a_resume() {
+    let script = json!({ "first": [[{ "crash": 9 }]], "resumed": [[{ "wait": 3 }]] });
+    let Some(daemon) = Daemon::here("awake_during_a_turn_after_a_resume", &script) else {
+        return;
+    };
+    let me = std::process::id();
+    let ended = daemon.start().await;
+    daemon.prompt(&ended).await;
+    assert!(ended.ended().await.unwrap().in_turn);
+    wait_for(me, 0);
+    let audit = daemon.state.audit();
+    let record = move |session: &Session| {
+        let id = session.id().to_string();
+        let session = named(&id);
+        let recorded = audit.record(Who::ThisMachine, Action::Resumed { session });
+        Ok(recorded.unwrap())
+    };
+    let resumed = daemon.manager.resume(ended.id(), record);
+    let resumed = tokio::time::timeout(LIMIT, resumed).await.unwrap();
+    let session = resumed.unwrap_or_else(|e| panic!("{e}: {}", e.detail()));
+    assert_eq!(assertions(me), 0);
+    daemon.prompt(&session).await;
+    wait_for(me, 1);
+    assert!(in_turn(&session), "the assertion came too late");
+    turn_is_over(&session).await;
+    wait_for(me, 0);
+}
+
 /// What the daemon part prints before the number of its Jack.
 const JACK: &str = "jack runs as ";
 /// What the stand-in says before it waits in its turn.

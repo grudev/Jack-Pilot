@@ -1,100 +1,134 @@
 package dev.jackpilot.android.net
 
 import dev.jackpilot.core.Fingerprint
-import java.net.InetAddress
+import dev.jackpilot.core.session.Transport
+import dev.jackpilot.core.session.TransportProblem
 import java.net.ServerSocket
-import java.net.Socket
-import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
 import java.time.Duration
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLEngine
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
-import javax.net.ssl.X509ExtendedTrustManager
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import mockwebserver3.MockResponse
-import mockwebserver3.MockWebServer
+import mockwebserver3.SocketHandler
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
+import okio.BufferedSink
+import okio.ByteString.Companion.encodeUtf8
+import okio.Socket
+import okio.buffer
 
 /** Real handshakes on the loopback interface, with Java's TLS in place of Android's. */
 class DaemonClientTest {
-    private val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
     private val mac = HeldCertificate.Builder().build()
+    private val macKey = mac.certificate.keyFingerprint()
     private val phone = HeldCertificate.Builder().build().toIdentity()
-    private val server = MockWebServer()
     private val heard = Recorder()
+    private val servers = mutableListOf<AutoCloseable>()
 
     @AfterTest
-    fun stop() = server.close()
+    fun stop() = servers.forEach { it.close() }
 
     @Test
     fun `a message to the right Mac comes back`() {
-        serve(allow = phone.fingerprint)
-        val connection = connect(mac.certificate.keyFingerprint())
-        assertEquals("open", heard.next())
+        val daemon = serve()
+        val connection = open(daemon.port)
+        assertEquals("open $macKey", heard.next())
         assertTrue(connection.send("hello"))
         assertEquals("message echo: hello", heard.next())
         connection.close()
         assertEquals("closed", heard.next())
 
-        val request = server.takeRequest()
+        val request = daemon.server.takeRequest()
         assertEquals("/session/login-fix", request.url.encodedPath)
         val handshake = checkNotNull(request.handshake)
         assertEquals("TLSv1.3", handshake.tlsVersion.javaName)
         assertEquals(listOf(phone.certificate), handshake.peerCertificates)
         assertNull(request.headers["Cookie"])
+        assertNull(request.headers["Sec-WebSocket-Extensions"])
     }
 
     @Test
     fun `nothing is sent to a server with another key`() {
-        serve(allow = phone.fingerprint)
-        val pinned = HeldCertificate.Builder().build().certificate.keyFingerprint()
-        connect(pinned)
-        assertEquals("WrongDaemon", heard.next())
-        assertEquals(0, server.requestCount)
+        val daemon = serve()
+        open(daemon.port, HeldCertificate.Builder().build().certificate.keyFingerprint())
+        assertEquals("WrongKey", heard.next())
+        assertEquals(0, daemon.server.requestCount)
     }
 
     @Test
     fun `a Mac that does not know this phone refuses it`() {
-        val stranger = HeldCertificate.Builder().build().toIdentity()
-        serve(allow = phone.fingerprint)
-        connect(mac.certificate.keyFingerprint(), stranger)
-        assertEquals("Refused", heard.next())
-        assertEquals(0, server.requestCount)
+        val daemon = serve()
+        daemon.paired.clear()
+        open(daemon.port)
+        assertEquals("KeyRefused(daemon=$macKey)", heard.next())
+        assertEquals(0, daemon.server.requestCount)
+    }
+
+    @Test
+    fun `a refusal from somebody who has proved no key says nothing`() {
+        ServerSocket(0, 1, loopback).use { stranger ->
+            thread {
+                stranger.accept().use {
+                    it.getInputStream().read(ByteArray(4096))
+                    // A fatal alert, access_denied. Nothing is encrypted yet.
+                    it.getOutputStream().write(byteArrayOf(21, 3, 3, 0, 2, 2, 49))
+                    it.getInputStream().read()
+                }
+            }
+            val seen = LinkedBlockingQueue<String>()
+            open(stranger.localPort) { seen += it.stackTraceToString() }
+            assertEquals("Unreachable", heard.next())
+            assertTrue("access_denied" in seen.remove(), "the alert was not read")
+        }
+    }
+
+    @Test
+    fun `a copy of the Mac's certificate is no proof of its key`() {
+        val thief = HeldCertificate.Builder().build()
+        val daemon = serve(HeldCertificate(thief.keyPair, mac.certificate))
+        val proven = ProvenKey(macKey)
+        val client = DaemonClient(phone).httpClient(macKey, proven)
+        val request = Request.Builder().url("https://127.0.0.1:${daemon.port}/control").build()
+        val error = runCatching { client.newCall(request).execute() }.exceptionOrNull()
+        assertTrue("CertificateVerify" in checkNotNull(error).message.orEmpty(), "$error")
+        assertNull(proven.key)
+
+        open(daemon.port)
+        assertEquals("Unreachable", heard.next())
+        assertEquals(0, daemon.server.requestCount)
     }
 
     @Test
     fun `there is no fallback to TLS 1_2`() {
-        serve(allow = phone.fingerprint, protocol = "TLSv1.2")
-        connect(mac.certificate.keyFingerprint())
-        assertEquals("Failed", heard.next())
-        assertEquals(0, server.requestCount)
+        val daemon = serve(protocol = "TLSv1.2")
+        open(daemon.port)
+        assertEquals("Unreachable", heard.next())
+        assertEquals(0, daemon.server.requestCount)
     }
 
     @Test
     fun `a redirect is not followed`() {
-        serve(allow = phone.fingerprint, upgrade = false)
-        connect(mac.certificate.keyFingerprint())
-        assertEquals("Failed", heard.next())
-        assertEquals(1, server.requestCount)
+        val daemon = serve {
+            MockResponse.Builder().code(302).addHeader("Location", "/other").build()
+        }
+        open(daemon.port)
+        assertEquals("Unreachable", heard.next())
+        assertEquals(1, daemon.server.requestCount)
     }
 
     @Test
     fun `no server means unreachable`() {
         val free = ServerSocket(0, 1, loopback).use { it.localPort }
-        connect(mac.certificate.keyFingerprint(), port = free)
+        open(free)
         assertEquals("Unreachable", heard.next())
     }
 
@@ -102,51 +136,132 @@ class DaemonClientTest {
     fun `a server that hangs up without a reason is not called a refusal`() {
         ServerSocket(0, 1, loopback).use { silent ->
             thread { silent.accept().close() }
-            connect(mac.certificate.keyFingerprint(), port = silent.localPort)
-            assertEquals("Failed", heard.next())
+            open(silent.localPort)
+            assertEquals("Unreachable", heard.next())
         }
     }
 
     @Test
-    fun `a connection that breaks later is lost`() {
-        serve(allow = phone.fingerprint)
-        val connection = connect(mac.certificate.keyFingerprint())
-        assertEquals("open", heard.next())
+    fun `a connection that breaks later is broken, and nothing comes after that`() {
+        val connection = open(serve().port)
+        assertEquals("open $macKey", heard.next())
         connection.cancel()
-        assertEquals("Lost", heard.next())
+        assertEquals("Broken", heard.next())
+        assertFalse(connection.send("hello"))
+        connection.close()
+        assertNull(heard.next(millis = 300))
     }
 
     @Test
     fun `the ping interval can be chosen`() {
-        val daemon = mac.certificate.keyFingerprint()
-        assertEquals(45_000, DaemonClient(phone).httpClient(daemon).pingIntervalMillis)
-        val rare = DaemonClient(phone, Duration.ofSeconds(120))
-        assertEquals(120_000, rare.httpClient(daemon).pingIntervalMillis)
+        fun DaemonClient.interval() = httpClient(macKey, ProvenKey(macKey)).pingIntervalMillis
+        assertEquals(45_000, DaemonClient(phone).interval())
+        assertEquals(120_000, DaemonClient(phone, Duration.ofSeconds(120)).interval())
     }
 
-    private fun connect(
-        daemon: Fingerprint,
-        identity: PhoneIdentity = phone,
-        port: Int = server.port,
-    ) = DaemonClient(identity).connect(loopback, port, "/session/login-fix", daemon, heard)
+    @Test
+    fun connection_refuses_a_message_over_the_limit() {
+        val limit = 16 shl 20
+        // Only the header, so a client that waits for the message waits forever.
+        val port = serveFrames {
+            frame(TEXT or FINAL, 5).writeUtf8("hello")
+            frame(TEXT or FINAL, limit + 1L)
+        }
+        open(port)
+        assertEquals("open $macKey", heard.next())
+        assertEquals("message hello", heard.next())
+        assertEquals("TooLarge", heard.next())
 
-    private fun serve(allow: Fingerprint, protocol: String = "TLSv1.3", upgrade: Boolean = true) {
-        val keys = HandshakeCertificates.Builder().heldCertificate(mac).build().keyManager
-        val tls = SSLContext.getInstance("TLS")
-        tls.init(arrayOf(keys), arrayOf(AllowOne(allow)), null)
-        server.useHttps(OnlyProtocol(protocol, tls.socketFactory))
-        server.requireClientAuth()
-        server.enqueue(
-            if (upgrade) {
-                MockResponse.Builder().webSocketUpgrade(Echo).build()
-            } else {
-                MockResponse.Builder().code(302).addHeader("Location", "/other").build()
-            },
-        )
-        server.start(loopback, 0)
+        // In parts, with a ping between them, which is not a part.
+        val inParts = serveFrames {
+            frame(TEXT, limit / 2L).write(ByteArray(limit / 2))
+            frame(PING or FINAL, 0)
+            frame(MORE, limit / 2L).write(ByteArray(limit / 2))
+            frame(MORE or FINAL, 1)
+        }
+        open(inParts)
+        assertEquals("open $macKey", heard.next())
+        assertEquals("TooLarge", heard.next())
+
+        for (length in listOf(Long.MAX_VALUE, -1)) {
+            open(serveFrames { frame(TEXT or FINAL, length) })
+            assertEquals("open $macKey", heard.next())
+            assertEquals("TooLarge", heard.next())
+        }
     }
 
-    private fun HeldCertificate.toIdentity() = PhoneIdentity(keyPair.private, certificate)
+    @Test
+    fun `messages up to the limit arrive whole`() {
+        val limit = 16 shl 20
+        val text = "ü".repeat(limit / 2)
+        val port = serveFrames {
+            frame(TEXT or FINAL, limit.toLong()).writeUtf8(text)
+            // The count begins anew.
+            frame(TEXT, 300).writeUtf8("a".repeat(300))
+            frame(PING or FINAL, 2).writeUtf8("hi")
+            frame(MORE or FINAL, 70_000).writeUtf8("b".repeat(70_000))
+            frame(TEXT or FINAL, limit.toLong()).writeUtf8(text)
+        }
+        open(port)
+        assertEquals("open $macKey", heard.next())
+        assertTrue(heard.next() == "message $text")
+        assertEquals("message " + "a".repeat(300) + "b".repeat(70_000), heard.next())
+        assertTrue(heard.next() == "message $text")
+    }
+
+    @Test
+    fun `compression that nobody asked for is refused`() {
+        open(serveFrames("permessage-deflate") { frame(TEXT or FINAL, 5).writeUtf8("hello") })
+        assertEquals("Unreachable", heard.next())
+    }
+
+    private fun open(
+        port: Int,
+        daemon: Fingerprint = macKey,
+        onError: (Throwable) -> Unit = {},
+    ): Transport.Connection = DaemonClient(phone, refusal = JAVAS_REFUSAL) { _, e -> onError(e) }
+        .open(loopback, port, "/session/login-fix", daemon, heard)
+
+    private fun serve(
+        mac: HeldCertificate = this.mac,
+        protocol: String = "TLSv1.3",
+        answer: () -> MockResponse = { MockResponse.Builder().webSocketUpgrade(Echo).build() },
+    ) = FakeDaemon(mac, phone.fingerprint, protocol = protocol) { answer() }.also { servers += it }
+
+    /** Writes frames by hand, because OkHttp's own server refuses to send what is tested here. */
+    private fun serveFrames(extension: String? = null, write: BufferedSink.() -> Unit): Int {
+        val daemon = FakeDaemon(mac, phone.fingerprint) { request ->
+            val key = request.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+            MockResponse.Builder()
+                .code(101)
+                .setHeader("Upgrade", "websocket")
+                .setHeader("Connection", "Upgrade")
+                .setHeader("Sec-WebSocket-Accept", key.encodeUtf8().sha1().base64())
+                .apply { extension?.let { setHeader("Sec-WebSocket-Extensions", it) } }
+                .socketHandler(
+                    object : SocketHandler {
+                        // The client may hang up in the middle, and that is what is tested.
+                        override fun handle(socket: Socket) {
+                            runCatching { socket.sink.buffer().apply(write).flush() }
+                            runCatching { socket.source.buffer().readByteArray() }
+                        }
+                    },
+                )
+                .build()
+        }
+        servers += daemon
+        return daemon.port
+    }
+
+    private fun BufferedSink.frame(first: Int, length: Long): BufferedSink {
+        writeByte(first)
+        when (length) {
+            in 0..125 -> writeByte(length.toInt())
+            in 126..0xffff -> writeByte(126).writeShort(length.toInt())
+            else -> writeByte(127).writeLong(length)
+        }
+        return this
+    }
 
     private object Echo : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -160,64 +275,21 @@ class DaemonClientTest {
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = Unit
     }
 
-    private class Recorder : DaemonClient.Listener {
+    private class Recorder : Transport.Listener {
         private val events = LinkedBlockingQueue<String>()
 
-        fun next(): String? = events.poll(10, TimeUnit.SECONDS)
+        fun next(millis: Long = 10_000): String? = events.poll(millis, TimeUnit.MILLISECONDS)
 
-        override fun onOpen() = events.put("open")
+        override fun onOpen(daemon: Fingerprint) = events.put("open $daemon")
         override fun onMessage(text: String) = events.put("message $text")
         override fun onClosed() = events.put("closed")
-        override fun onProblem(problem: ConnectionProblem, error: Throwable) =
-            events.put(problem.name)
+        override fun onProblem(problem: TransportProblem) = events.put("$problem")
     }
 
-    private class OnlyProtocol(
-        private val protocol: String,
-        private val real: SSLSocketFactory,
-    ) : SSLSocketFactory() {
-        // The only one that MockWebServer uses.
-        override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
-            (real.createSocket(s, host, port, autoClose) as SSLSocket).apply {
-                enabledProtocols = arrayOf(protocol)
-            }
-
-        override fun getDefaultCipherSuites(): Array<String> = real.defaultCipherSuites
-        override fun getSupportedCipherSuites(): Array<String> = real.supportedCipherSuites
-        override fun createSocket(h: String?, p: Int) = unused()
-        override fun createSocket(h: String?, p: Int, l: InetAddress?, lp: Int) = unused()
-        override fun createSocket(h: InetAddress?, p: Int) = unused()
-        override fun createSocket(h: InetAddress?, p: Int, l: InetAddress?, lp: Int) = unused()
-
-        private fun unused(): Socket = throw UnsupportedOperationException()
-    }
-
-    /** The Mac's side of the check: lets in one phone, by its key. */
-    private class AllowOne(private val phone: Fingerprint) : X509ExtendedTrustManager() {
-        private fun check(chain: Array<out X509Certificate>) {
-            if (chain[0].keyFingerprint() == phone) return
-            // Java's client sends its last handshake messages one by one, unlike Android's. If the
-            // server hangs up in between, the client fails on a write and never reads the reason.
-            Thread.sleep(200)
-            throw CertificateException("unknown phone")
-        }
-
-        override fun checkClientTrusted(c: Array<out X509Certificate>, a: String) = check(c)
-        override fun checkClientTrusted(c: Array<out X509Certificate>, a: String, s: Socket) =
-            check(c)
-
-        override fun checkClientTrusted(c: Array<out X509Certificate>, a: String, e: SSLEngine) =
-            check(c)
-
-        override fun checkServerTrusted(c: Array<out X509Certificate>, a: String) = refuse()
-        override fun checkServerTrusted(c: Array<out X509Certificate>, a: String, s: Socket) =
-            refuse()
-
-        override fun checkServerTrusted(c: Array<out X509Certificate>, a: String, e: SSLEngine) =
-            refuse()
-
-        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-
-        private fun refuse(): Unit = throw CertificateException("not a client")
+    private companion object {
+        const val FINAL = 0x80
+        const val MORE = 0
+        const val TEXT = 1
+        const val PING = 9
     }
 }

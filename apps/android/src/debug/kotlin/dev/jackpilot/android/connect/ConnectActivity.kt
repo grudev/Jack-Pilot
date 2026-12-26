@@ -10,7 +10,7 @@ import androidx.activity.viewModels
 import dev.jackpilot.android.ui.theme.JackPilotTheme
 
 /**
- * Connects to a Mac with a pasted code and exchanges messages, without pairing:
+ * Connects to a Mac with a pasted code, without pairing, and shows what the connection does:
  * `adb shell am start -n dev.jackpilot.android/.connect.ConnectActivity`
  */
 class ConnectActivity : ComponentActivity() {

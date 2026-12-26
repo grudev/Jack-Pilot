@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use jack_pilot_proto::wire::{
     drop_reason, dropped_type, error_code, resolved_by, AgentFrame, ClientFrame, ControlEvent,
     ControlHello, ControlLink, ControlMessage, ControlOp, ControlReply, ControlRequest,
-    ControlResult, Decision, Incoming, PairReply, PairRequest, PendingRequest, PermissionRequest,
-    PilotMessage, Question, QuestionOption, QuestionRequest, SessionInfo, Tagged,
+    ControlResult, Decision, DeviceInfo, Incoming, PairReply, PairRequest, PendingRequest,
+    PermissionRequest, PilotMessage, Question, QuestionOption, QuestionRequest, SessionInfo,
+    Tagged,
 };
 use jack_pilot_proto::{Fingerprint, PairingCode, PROTO};
 use serde::de::DeserializeOwned;
@@ -76,6 +77,27 @@ fn session() -> SessionInfo {
         running: true,
         seq: 42,
     }
+}
+
+fn devices() -> Vec<DeviceInfo> {
+    vec![
+        DeviceInfo {
+            fingerprint: Fingerprint([3; 32]),
+            name: "My Android".into(),
+            paired_at: 1_700_000_000_000,
+            last_seen: Some(1_700_000_360_000),
+            connected: true,
+            this_device: true,
+        },
+        DeviceInfo {
+            fingerprint: Fingerprint([4; 32]),
+            name: "My tablet".into(),
+            paired_at: 1_700_000_120_000,
+            last_seen: None,
+            connected: false,
+            this_device: false,
+        },
+    ]
 }
 
 fn pair_requests() -> Samples<PairRequest> {
@@ -181,6 +203,19 @@ fn control_requests() -> Samples<Incoming<ControlRequest>> {
             ),
         ),
         (
+            "control_request.list_devices.json",
+            request(10, ControlOp::ListDevices),
+        ),
+        (
+            "control_request.revoke_device.json",
+            request(
+                11,
+                ControlOp::RevokeDevice {
+                    fingerprint: Fingerprint([4; 32]),
+                },
+            ),
+        ),
+        (
             "control_request.unknown.json",
             unknown(json!({"id": 8, "op": "from_the_future", "detail": "example"})),
         ),
@@ -240,6 +275,24 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
         (
             "control_reply.resumed.json",
             reply(7, ControlResult::Resumed { session: session() }),
+        ),
+        (
+            "control_reply.devices.json",
+            reply(10, ControlResult::Devices { devices: devices() }),
+        ),
+        (
+            "control_reply.revoked.json",
+            reply(11, ControlResult::Revoked),
+        ),
+        (
+            "control_reply.error.no_such_device.json",
+            reply(
+                12,
+                ControlResult::Error {
+                    code: error_code::NO_SUCH_DEVICE.into(),
+                    message: "There is no such device.".into(),
+                },
+            ),
         ),
         (
             "control_reply.error.json",
@@ -674,6 +727,8 @@ variants!(ControlOp, control_op, CONTROL_OPS, {
     ControlOp::RenameSession { .. } => "rename_session",
     ControlOp::StopSession { .. } => "stop_session",
     ControlOp::ResumeSession { .. } => "resume_session",
+    ControlOp::ListDevices => "list_devices",
+    ControlOp::RevokeDevice { .. } => "revoke_device",
 });
 variants!(ControlLink, control_link, CONTROL_LINKS, {
     ControlLink::Ready { .. } => "ready",
@@ -686,6 +741,8 @@ variants!(ControlResult, control_result, CONTROL_RESULTS, {
     ControlResult::Resumed { .. } => "resumed",
     ControlResult::Renamed { .. } => "renamed",
     ControlResult::Stopped => "stopped",
+    ControlResult::Devices { .. } => "devices",
+    ControlResult::Revoked => "revoked",
     ControlResult::Error { .. } => "error",
 });
 variants!(ControlEvent, control_event, CONTROL_EVENTS, {

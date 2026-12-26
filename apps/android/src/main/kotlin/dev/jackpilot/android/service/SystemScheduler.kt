@@ -3,52 +3,65 @@ package dev.jackpilot.android.service
 import android.app.AlarmManager
 import android.content.Context
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
+import dev.jackpilot.core.session.Scheduler
 import java.time.Duration
 
-/** Runs tasks on the main thread, and wakes the phone when a wait is over. */
-internal class SystemScheduler(context: Context) : ConnectionKeeper.Scheduler {
-    private val main = Handler(Looper.getMainLooper())
+/**
+ * Runs the core on a thread of its own, because it also reads long messages there, and wakes the
+ * phone when a wait is over.
+ */
+internal class SystemScheduler(context: Context) : Scheduler {
+    private val thread = HandlerThread("connection").apply { start() }
+    private val handler = Handler(thread.looper)
     private val alarms = context.getSystemService(AlarmManager::class.java)
-    private val awake = context.getSystemService(PowerManager::class.java)
-        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jackpilot:wait")
-        .apply { setReferenceCounted(false) }
-    private var alarm: AlarmManager.OnAlarmListener? = null
-    private var shortWait: Runnable? = null
+    private val power = context.getSystemService(PowerManager::class.java)
 
     override fun post(task: () -> Unit) {
-        main.post(task)
+        handler.post(task)
     }
 
-    override fun wake(after: Duration, task: () -> Unit) {
-        cancelWake()
-        val millis = after.toMillis()
-        if (after < SHORTEST_ALARM) {
-            // The handler's clock stands still during sleep, so the phone must not fall asleep.
-            awake.acquire(millis + 1_000)
-            shortWait = Runnable(task).also { main.postDelayed(it, millis) }
-        } else {
-            // With a listener instead of an intent, an exact alarm needs no permission.
-            alarm = AlarmManager.OnAlarmListener(task).also {
-                alarms.setExact(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    SystemClock.elapsedRealtime() + millis,
-                    "reconnect",
-                    it,
-                    main,
-                )
-            }
+    override fun after(delay: Duration, task: () -> Unit): Scheduler.Timer =
+        if (delay < SHORTEST_ALARM) wait(delay.toMillis(), task) else alarm(delay.toMillis(), task)
+
+    /** Ends the thread after what was posted before. Stop everything that has a timer first. */
+    fun quit() {
+        thread.quitSafely()
+    }
+
+    private fun wait(millis: Long, task: () -> Unit): Scheduler.Timer {
+        // The handler's clock stands still during sleep, so the phone must not fall asleep.
+        val awake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jackpilot:wait")
+            .apply { setReferenceCounted(false) }
+        var hasBegun = false
+        val wait = Runnable {
+            hasBegun = true
+            task()
+            if (awake.isHeld) awake.release()
+        }
+        awake.acquire(millis + 1_000)
+        handler.postDelayed(wait, millis)
+        return Scheduler.Timer {
+            // The task cancels its own timer too, and still needs the phone awake then.
+            if (hasBegun) return@Timer
+            handler.removeCallbacks(wait)
+            if (awake.isHeld) awake.release()
         }
     }
 
-    override fun cancelWake() {
-        shortWait?.let(main::removeCallbacks)
-        shortWait = null
-        alarm?.let(alarms::cancel)
-        alarm = null
-        if (awake.isHeld) awake.release()
+    private fun alarm(millis: Long, task: () -> Unit): Scheduler.Timer {
+        // With a listener instead of an intent, an exact alarm needs no permission.
+        val alarm = AlarmManager.OnAlarmListener(task)
+        alarms.setExact(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + millis,
+            "connection",
+            alarm,
+            handler,
+        )
+        return Scheduler.Timer { alarms.cancel(alarm) }
     }
 
     private companion object {

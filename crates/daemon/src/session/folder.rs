@@ -17,6 +17,11 @@ pub(super) fn jack_config(home: &Path) -> PathBuf {
     }
 }
 
+/// The one of this daemon, and so of every Jack that it starts. `None` if there is no home folder.
+pub(super) fn own_jack_config() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| jack_config(&home))
+}
+
 /// Which folder it is, whatever its name: device and inode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Identity {

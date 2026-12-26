@@ -48,7 +48,10 @@ enum class KeyOwner(internal val color: Color) {
 
 enum class KeyMatch { Matches, Differs }
 
-/** [label] says whose key it is. [match] is null until the key has been compared. */
+/**
+ * [label] says whose key it is. [match] is null until the key has been compared. [large] is for a key
+ * that somebody compares with another screen.
+ */
 @Composable
 fun KeyDisplay(
     label: String,
@@ -56,6 +59,7 @@ fun KeyDisplay(
     owner: KeyOwner,
     modifier: Modifier = Modifier,
     match: KeyMatch? = null,
+    large: Boolean = false,
 ) {
     val differs = match == KeyMatch.Differs
     val quiet = if (differs) JackPairs.Deny.content else JackColors.SecondaryText
@@ -84,7 +88,12 @@ fun KeyDisplay(
             for (pair in key.groups.chunked(2)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     for (group in pair) {
-                        Text(group, color = strong, softWrap = false, style = JackType.Key)
+                        Text(
+                            group,
+                            color = strong,
+                            softWrap = false,
+                            style = if (large) JackType.LargeKey else JackType.Key,
+                        )
                     }
                 }
             }
@@ -118,6 +127,7 @@ private fun KeyDisplayPreview() {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             KeyDisplay("In the code", mac, KeyOwner.Mac)
             KeyDisplay("This phone’s key", phone, KeyOwner.Phone)
+            KeyDisplay("This phone’s key", phone, KeyOwner.Phone, large = true)
             KeyDisplay("On the network", mac, KeyOwner.Mac, match = KeyMatch.Matches)
             KeyDisplay("On the network", phone, KeyOwner.Mac, match = KeyMatch.Differs)
         }

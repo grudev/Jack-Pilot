@@ -1,7 +1,8 @@
 package dev.jackpilot.android.push
 
-import dev.jackpilot.android.net.ConnectionProblem
-import dev.jackpilot.android.service.ConnectionState
+import dev.jackpilot.core.session.LinkProblem
+import dev.jackpilot.core.session.LinkState
+import dev.jackpilot.core.session.OfflineReason
 import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -43,19 +44,21 @@ class PushTest {
 
     @Test
     fun `a push connects when there is no connection`() {
-        assertTrue(isWorthConnecting(ConnectionState.Off))
-        val waiting = ConnectionState.Waiting(ConnectionProblem.Unreachable, Duration.ofSeconds(60))
+        for (reason in OfflineReason.entries) assertTrue(isWorthConnecting(LinkState.Offline(reason)))
+        val waiting = LinkState.Reconnecting(LinkProblem.Unreachable, Duration.ofSeconds(60))
         assertTrue(isWorthConnecting(waiting))
     }
 
     @Test
-    fun `a push leaves a connection alone`() {
-        assertFalse(isWorthConnecting(ConnectionState.Connected))
-        assertFalse(isWorthConnecting(ConnectionState.Connecting))
+    fun `a push leaves a connection alone, and one that is on its way`() {
+        assertFalse(isWorthConnecting(LinkState.Live))
+        assertFalse(isWorthConnecting(LinkState.Connecting))
+        assertFalse(isWorthConnecting(LinkState.Reconnecting(LinkProblem.Lost, retryIn = null)))
     }
 
     @Test
     fun `a push does not try again after a refusal`() {
-        assertFalse(isWorthConnecting(ConnectionState.Stopped(ConnectionProblem.Refused)))
+        assertFalse(isWorthConnecting(LinkState.NotPaired))
+        assertFalse(isWorthConnecting(LinkState.WrongVersion))
     }
 }

@@ -238,7 +238,7 @@ fn find_git(path: Option<&OsString>, folder: &Path) -> PathBuf {
                 real.is_file() && is_executable(&real) && !real.starts_with(folder)
             }) && !git.starts_with(folder)
         })
-        // The guard needs it only where there is a repository, and refuses if it is missing.
+        // The guard asks it about every file change, and refuses if it is missing.
         .unwrap_or_else(|| "/usr/bin/git".into())
 }
 
@@ -299,7 +299,7 @@ fn check_guard(folder: &Path, run: impl Fn(&[u8]) -> Result<Output>) -> Result<(
             let reason = String::from_utf8_lossy(&output.stderr);
             // The guard works then, and somebody has to mend the repository.
             if let Some(reason) = reason.lines().find(|line| line.contains(guard::NO_ANSWER)) {
-                bail!("Jack is not started, because git cannot read a repository here. {reason}");
+                bail!("Jack is not started, because git does not answer the guard here. {reason}");
             }
             bail!("the guard gives a wrong answer for {file} ({status}), so Jack is not started");
         }

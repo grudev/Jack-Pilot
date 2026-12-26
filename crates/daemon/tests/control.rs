@@ -361,13 +361,14 @@ async fn control_every_operation_over_mutual_tls() {
     );
     assert!(all[0]["seq"].as_u64() > first["seq"].as_u64());
 
-    for op in ["resume_session", "make_coffee"] {
-        phone
-            .refused(json!({ "op": op, "session": ids[0] }), "unknown_op")
-            .await;
-    }
+    phone
+        .refused(
+            json!({ "op": "make_coffee", "session": ids[0] }),
+            "unknown_op",
+        )
+        .await;
     for unknown in ["s-0001", "../state", "00000000-0000-4000-8000-000000000000"] {
-        for op in ["stop_session", "rename_session"] {
+        for op in ["stop_session", "rename_session", "resume_session"] {
             let request = json!({ "op": op, "session": unknown, "name": "x" });
             phone.refused(request, "no_such_session").await;
         }

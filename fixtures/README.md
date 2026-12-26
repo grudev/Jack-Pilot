@@ -46,6 +46,23 @@ On a session connection the path names the session. No message does. If there is
 
 In the last two cases, an `oldest_seq` above 1 in `ready` means that older history is gone.
 
+### Devices
+
+`list_devices` and `revoke_device` are control requests.
+
+- **`fingerprint`:** the full one, 32 bytes in base64url without padding. A request names a device by this and nothing else, because the names and the short fingerprints of two devices can look the same. Show people the short form: the first 8 bytes in hex, as in `0303-0303-0303-0303`.
+- **`name`:** as the device sent it. Escape it before showing it.
+- **`last_seen`:** when the device last connected. If it never has, the field is absent.
+- **`connected`:** the device has a connection now.
+- **`this_device`:** the device that asks. The daemon knows it by the key of the connection.
+- **Who may revoke:** until there are roles, any paired device can revoke any other, so a stolen phone could too; `jack-pilot devices` and `jack-pilot revoke` on the Mac are the way back.
+- **What happens to a revoked device:** all its connections close at once, those of its sessions too, with the WebSocket code 1008. Its sessions go on. A request of it that has begun is still carried out, but gets no reply. The daemon begins nothing new for it, and a `revoke_device` that still waits for another one to finish does nothing any more: if two devices revoke each other, the first one wins.
+- **A device that revokes itself:** `revoked` is the last message on the connection that asked, just before it closes. If the message does not arrive, the phone sees only the close, and the next connection ends with `access_denied`.
+- **No such device:** code `no_such_device`, also for one that was revoked a moment ago. A `fingerprint` that cannot be read is a wrong field, code `bad_frame`.
+- **Code `busy` for `revoke_device`:** the daemon could not write to its disk. The `message` says whether the device is refused already. Send the request again.
+
+**Not paired any more:** on the main port, only the TLS alert `access_denied` means that the daemon does not know the phone's key, and only then may the phone forget its pairing. With TLS 1.3 it can come after the phone's side of the handshake is finished. Any other alert or close is a failure to try again after, for example `handshake_failure` when the daemon cannot read its own list of devices.
+
 ### Permission requests and questions
 
 Jack waits until somebody answers a `permission_request` or a `question_request`. The phone answers with `permission_reply` or `question_reply`.
@@ -75,7 +92,7 @@ These errors close the connection:
 - `no_such_session` on a session connection
 - `bad_frame` for the first message
 
-After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `not_running`, `busy` and `not_pending`.
+After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `no_such_device`, `not_running`, `busy` and `not_pending`.
 
 On the control connection, an error that belongs to a request is a reply with the `id` of that request. This includes `no_such_session`, which does not close a control connection. If the daemon could not read an `id`, it sends the connection's own error (`control_link.error.json`).
 
@@ -83,7 +100,8 @@ The pairing connection has no error message. The daemon sends `refused` and clos
 
 ## Rules for all messages
 
-- **Numbers:** a number in `id`, `seq`, `ts`, `timeout_ms` or `bytes` is always below 2^53, so every JSON reader can hold it exactly.
+- **Numbers:** a number in `id`, `seq`, `ts`, `timeout_ms`, `bytes`, `started_at`, `paired_at` or `last_seen` is always below 2^53, so every JSON reader can hold it exactly.
+- **Times:** `ts`, `started_at`, `paired_at` and `last_seen` are milliseconds since the Unix epoch.
 - **Optional fields:** an absent field is left out. It is never sent as `null`.
 - **Repeated keys:** a sender never puts the same key twice in one object. A receiver takes the last one or refuses the message.
 - **Size:** the limit applies to the raw message, before it is decoded. It is 1 MiB from phone to daemon and 16 MiB from daemon to phone.
@@ -115,8 +133,9 @@ A newer app or daemon can send a type that the other side does not know. This mu
 | `unknown_op` | The daemon does not know this control request. |
 | `no_such_project` | There is no project with this name. |
 | `no_such_session` | There is no session with this id. A session connection closes. |
+| `no_such_device` | No paired device has this fingerprint. |
 | `not_running` | The session exists, but Jack does not run in it. |
-| `busy` | The session cannot do this now. Try again later. |
+| `busy` | The session or the daemon cannot do this now. Try again later. |
 | `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. |
 
 More codes can come later. Treat an unknown code as a plain failure and show `message`.

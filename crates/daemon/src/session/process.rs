@@ -4,6 +4,7 @@
 //! end, the process number still belongs to Jack, and only then does it send a signal.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -14,15 +15,19 @@ use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
+use uuid::Uuid;
 
 use super::children::{Family, Leftover};
 use super::folder::Identity;
-use super::log::{Effect, History, Recorder, Writer};
-use super::{Error, ErrorKind};
+use super::log::{note, Effect, Entry, History, Recorder, Writer};
+use super::{recover, Error, ErrorKind};
+use crate::admin::printable;
+use crate::jack::version;
 
 /// A line can hold a whole file. A longer one is dropped, because no client could take it. The rest is
 /// for what a frame has around it.
@@ -30,10 +35,15 @@ const LINE_LIMIT: usize = MAX_DAEMON_FRAME - 1024;
 /// How deep a message may be nested. Readers in Rust stop at 128, and the frame is around it.
 const DEPTH: u8 = 120;
 const STDERR_LIMIT: usize = 64 * 1024;
+/// How much of it goes to the log on this Mac if Jack ends at once, in characters.
+const STDERR_NOTED: usize = 1000;
 /// Prompts that wait for the pipe. Jack reads ahead, so normally none does.
 const QUEUE: usize = 16;
 /// How often to look for new child processes while Jack ends.
 const LOOK_WHILE_ENDING: Duration = Duration::from_millis(100);
+
+/// How long Jack's output or its end waits for a change of the note about it.
+const NOTE_PATIENCE: Duration = Duration::from_secs(2);
 
 /// The error of a start in another folder than the one that was checked. A new process can report only
 /// a number, and the system uses this one for much the same: a folder that is no longer what it was.
@@ -42,6 +52,10 @@ pub(super) const REPLACED: i32 = libc::ESTALE;
 /// How patient a session is.
 #[derive(Clone, Copy, Debug)]
 pub struct Times {
+    /// From Jack's start to its first message. Jack writes it only when its MCP servers have answered, and
+    /// one that has to be downloaded first can take a minute. A client waits two minutes for its answer,
+    /// and the checks before the start and the end of a Jack that says nothing need a part of that.
+    pub first: Duration,
     /// From closing standard input to SIGTERM.
     pub close: Duration,
     /// From SIGTERM to SIGKILL.
@@ -55,6 +69,7 @@ pub struct Times {
 impl Default for Times {
     fn default() -> Self {
         Self {
+            first: Duration::from_secs(75),
             close: Duration::from_secs(10),
             term: Duration::from_secs(5),
             settle: Duration::from_secs(1),
@@ -129,17 +144,62 @@ pub struct End {
     pub leftovers: Vec<Leftover>,
 }
 
+/// The end of what Jack wrote to standard error.
+type Tail = Arc<Mutex<VecDeque<u8>>>;
+
+fn text(tail: &Tail) -> String {
+    let mut tail = lock(tail);
+    String::from_utf8_lossy(tail.make_contiguous()).into_owned()
+}
+
 struct Shared {
     /// `None` once no more prompts are taken.
     prompts: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     recorder: Recorder,
-    stderr: Mutex<VecDeque<u8>>,
+    stderr: Tail,
     stop: watch::Sender<bool>,
     end: watch::Sender<Option<Arc<End>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why there is no new Jack.
+pub(super) enum Failed {
+    Start(std::io::Error),
+    /// The daemon does not understand it.
+    NotSupported {
+        /// If its first message has one.
+        version: Option<String>,
+        /// For the log on this Mac.
+        why: String,
+    },
+}
+
+impl From<std::io::Error> for Failed {
+    fn from(e: std::io::Error) -> Self {
+        Self::Start(e)
+    }
+}
+
+impl From<anyhow::Error> for Failed {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Start(std::io::Error::other(format!("{e:#}")))
+    }
+}
+
+impl Failed {
+    /// Adds what Jack wrote to standard error, which may be the reason.
+    fn with(self, said: &str) -> Self {
+        match self {
+            Self::Start(e) => Self::Start(std::io::Error::other(format!("{e}; it said: {said}"))),
+            Self::NotSupported { version, why } => Self::NotSupported {
+                version,
+                why: format!("{why}; it said: {said}"),
+            },
+        }
+    }
 }
 
 /// A handle. The process goes on without it.
@@ -149,14 +209,23 @@ pub(super) struct Process {
 }
 
 impl Process {
-    /// Fails with [`REPLACED`] if the command's folder is not `folder`. What Jack writes goes to `log`.
-    /// Needs a Tokio runtime.
+    /// Fails with [`REPLACED`] if the command's folder is not `folder`. What Jack writes goes to `log`,
+    /// after `started`. `dir` is the own folder of the session `id`. After an error Jack does not run, and
+    /// nothing is in the log.
+    ///
+    /// Returns when Jack has said its first message and the daemon understands it, so no prompt gets to
+    /// one that was not checked. One that ends by itself without a message is a session that has ended.
+    ///
+    /// Waits for Jack and for the disk, and needs a Tokio runtime.
     pub fn spawn(
         command: std::process::Command,
         folder: Identity,
         times: Times,
-        log: Writer,
-    ) -> std::io::Result<Self> {
+        mut log: Writer,
+        started: &Entry,
+        dir: &Path,
+        id: Uuid,
+    ) -> Result<Self, Failed> {
         let mut command = Command::from(command);
         command
             .stdin(Stdio::piped())
@@ -186,27 +255,60 @@ impl Process {
         let stdin = child.stdin.take().ok_or_else(missing)?;
         let stdout = child.stdout.take().ok_or_else(missing)?;
         let stderr = child.stderr.take().ok_or_else(missing)?;
+        let runtime = Handle::current();
+        let tail = Tail::default();
+        let mut stderr = tokio::spawn(keep_tail(stderr, tail.clone()));
+        let mut lines = Lines::new(stdout, LINE_LIMIT);
+        let mut begin = || {
+            // First, so that the next daemon finds this Jack if this one dies while it waits.
+            recover::write_down(dir, pid)?;
+            let first = runtime.block_on(first_message(&mut child, &mut lines, &times, id))?;
+            if first.is_some() {
+                // If `jack` is a script, it can have become another program since its start. Now it is the
+                // one that stays.
+                runtime.block_on(on_disk(dir.into(), recover::renew));
+            }
+            let first = first.map(|text| Entry::jack(text, Effect::Init));
+            log.commit([started].into_iter().chain(&first))?;
+            Ok(first.is_some())
+        };
+        let ready = match begin() {
+            Ok(ready) => ready,
+            Err(failed) => {
+                drop(stdin);
+                runtime.block_on(async {
+                    // It has no prompt, so there is nothing that it would have to finish.
+                    let mut family = Family::new(pid);
+                    let _ = end(&mut child, &mut family, None, times.term, times.term).await;
+                    let _ = timeout(times.settle, &mut stderr).await;
+                });
+                let failed: Failed = failed;
+                return Err(failed.with(&shorten(&text(&tail))));
+            }
+        };
 
         let (prompts, queue) = mpsc::channel(QUEUE);
         let shared = Arc::new(Shared {
-            prompts: Mutex::new(Some(prompts)),
+            // One that has ended already takes none.
+            prompts: Mutex::new(ready.then_some(prompts)),
             recorder: Recorder::new(log),
-            stderr: Mutex::default(),
+            stderr: tail,
             stop: watch::Sender::new(false),
             end: watch::Sender::new(None),
         });
         let reader = shared.clone();
         let parts = Parts {
+            dir: dir.into(),
+            ready,
             // Before anyone can ask for the end, so that no request is missed.
             stop: shared.stop.subscribe(),
             stdin: tokio::spawn(write(stdin, queue)),
             stdout: tokio::spawn(async move {
-                let mut lines = Lines::new(stdout, LINE_LIMIT);
                 while let Some((line, effect)) = lines.next().await {
                     reader.recorder.jack(line.into_msg(&effect), effect).await;
                 }
             }),
-            stderr: tokio::spawn(keep_tail(stderr, shared.clone())),
+            stderr,
         };
         tokio::spawn(own(child, pid, parts, shared.clone(), times));
         Ok(Self { pid, shared })
@@ -264,8 +366,7 @@ impl Process {
     }
 
     pub fn stderr(&self) -> String {
-        let mut tail = lock(&self.shared.stderr);
-        String::from_utf8_lossy(tail.make_contiguous()).into_owned()
+        text(&self.shared.stderr)
     }
 }
 
@@ -430,10 +531,59 @@ fn parse(line: Vec<u8>, bytes: usize) -> (Line, Effect) {
     (Line::Message(text.trim().into()), effect)
 }
 
-async fn keep_tail(mut pipe: impl AsyncRead + Unpin, shared: Arc<Shared>) {
+/// Waits for Jack's first message. `None` if Jack ended by itself and said nothing.
+async fn first_message(
+    child: &mut Child,
+    lines: &mut Lines<ChildStdout>,
+    times: &Times,
+    session: Uuid,
+) -> Result<Option<String>, Failed> {
+    let first = async {
+        let line = {
+            let line = lines.next();
+            tokio::pin!(line);
+            tokio::select! {
+                biased;
+                line = &mut line => line,
+                // A process that it started can hold the pipe, and then there is no end to read.
+                _ = child.wait() => timeout(times.settle, line).await.ok().flatten(),
+            }
+        };
+        if line.is_none() {
+            let _ = child.wait().await;
+        }
+        line
+    };
+    let not_supported = |version, why| Failed::NotSupported { version, why };
+    match timeout(times.first, first).await {
+        Err(_) => {
+            // Jack does not name the server either.
+            let why = format!(
+                "it said nothing for {:?}, and a likely cause is an MCP server that does not answer, \
+                 because Jack waits for those first",
+                times.first
+            );
+            Err(not_supported(None, why))
+        }
+        Ok(None) => Ok(None),
+        Ok(Some((Line::Message(first), _))) => match version::check(&first, session) {
+            Ok(()) => Ok(Some(first)),
+            Err(why) => {
+                let why = format!("its first message is not as expected: {why}");
+                Err(not_supported(version::named_in(&first), why))
+            }
+        },
+        Ok(Some((Line::Dropped { why, bytes }, _))) => {
+            let why = format!("its first line is no message ({why:?}, {bytes} bytes)");
+            Err(not_supported(None, why))
+        }
+    }
+}
+
+async fn keep_tail(mut pipe: impl AsyncRead + Unpin, tail: Tail) {
     let mut chunk = vec![0; 8 * 1024];
     while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
-        let mut tail = lock(&shared.stderr);
+        let mut tail = lock(&tail);
         tail.extend(&chunk[..count]);
         let extra = tail.len().saturating_sub(STDERR_LIMIT);
         tail.drain(..extra);
@@ -449,7 +599,22 @@ async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Vec<u8>>) {
     }
 }
 
+/// Changes the note about Jack. If the disk does not take it, the session goes on without it.
+async fn on_disk(dir: PathBuf, change: fn(&Path) -> anyhow::Result<()>) {
+    let changed = tokio::task::spawn_blocking(move || change(&dir));
+    let why = match timeout(NOTE_PATIENCE, changed).await {
+        Ok(Ok(Err(e))) => format!("{e:#}"),
+        Err(_) => "the disk is too slow".into(),
+        Ok(_) => return,
+    };
+    note(&format!("the note about a Jack is not up to date: {why}"));
+}
+
 struct Parts {
+    /// The session's own folder.
+    dir: PathBuf,
+    /// Whether Jack has said its first message.
+    ready: bool,
     stop: watch::Receiver<bool>,
     stdin: JoinHandle<()>,
     stdout: JoinHandle<()>,
@@ -461,7 +626,7 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
     let mut in_turn = shared.recorder.history().in_turn();
     let mut look = interval(times.look);
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut status = loop {
+    let status = loop {
         let turn = *in_turn.borrow_and_update();
         tokio::select! {
             status = child.wait() => break Some(status),
@@ -474,6 +639,9 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
         }
     };
     let asked = *shared.stop.borrow();
+    if asked && status.is_none() {
+        on_disk(parts.dir.clone(), recover::stopping).await;
+    }
 
     // Without the sender and the writer, Jack's standard input is closed. The writer may be stuck in
     // the middle of a line; Jack skips a line that it cannot read.
@@ -482,20 +650,7 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
         parts.stdin.abort();
         let _ = (&mut parts.stdin).await;
     }
-    for (patience, signal) in [(times.close, libc::SIGTERM), (times.term, libc::SIGKILL)] {
-        if status.is_none() {
-            status = wait(&mut child, &mut family, patience).await;
-        }
-        // No number means that the process is gone, and then the number may be another one's.
-        if let (None, Some(pid)) = (&status, child.id()) {
-            // SAFETY: only sends a signal.
-            unsafe { libc::kill(-(pid as i32), signal) };
-        }
-    }
-    let status = match status {
-        Some(status) => status,
-        None => child.wait().await,
-    };
+    let status = end(&mut child, &mut family, status, times.close, times.term).await;
     family.look();
 
     // Another process may still hold the other end of a pipe, so this cannot wait for its end.
@@ -512,6 +667,17 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
         leftovers = family.left();
     }
 
+    if !asked && !parts.ready {
+        // Nothing else says why. The reason comes last, after what Jack always says.
+        let id = parts.dir.file_name().unwrap_or_default().to_string_lossy();
+        let how = status
+            .as_ref()
+            .map_or("unknown".into(), ToString::to_string);
+        let said = shorten(&text(&shared.stderr));
+        note(&format!(
+            "the Jack of session {id} ended before it was ready ({how}): {said}"
+        ));
+    }
     let in_turn = shared.recorder.end(asked).await;
     shared.end.send_replace(Some(Arc::new(End {
         asked,
@@ -519,6 +685,41 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
         status: status.ok(),
         leftovers,
     })));
+}
+
+/// Waits for Jack's end and helps with signals: SIGTERM after the time `close`, and SIGKILL after `term`
+/// more. `status` is its end if that was seen already.
+async fn end(
+    child: &mut Child,
+    family: &mut Family,
+    mut status: Option<std::io::Result<ExitStatus>>,
+    close: Duration,
+    term: Duration,
+) -> std::io::Result<ExitStatus> {
+    for (patience, signal) in [(close, libc::SIGTERM), (term, libc::SIGKILL)] {
+        if status.is_none() {
+            status = wait(child, family, patience).await;
+        }
+        // No number means that the process is gone, and then the number may be another one's.
+        if let (None, Some(pid)) = (&status, child.id()) {
+            // SAFETY: only sends a signal.
+            unsafe { libc::kill(-(pid as i32), signal) };
+        }
+    }
+    match status {
+        Some(status) => status,
+        None => child.wait().await,
+    }
+}
+
+/// The end of a text, on one line and safe for a terminal.
+fn shorten(text: &str) -> String {
+    let text = text.trim();
+    let cut = text.char_indices().rev().nth(STDERR_NOTED - 1);
+    match cut {
+        Some((at @ 1.., _)) => format!("... {}", printable(&text[at..])),
+        _ => printable(text),
+    }
 }
 
 /// `None` if Jack still runs after this time.

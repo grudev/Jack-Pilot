@@ -138,6 +138,9 @@ fn run(dir: &Path) -> Result<()> {
         // First, because without it no device could be cut off.
         let socket = Socket::bind(&state)?;
         let manager = Manager::open(settings, &state)?;
+        // Before a phone can take one of the names.
+        manager.recover();
+        manager.clean_logs(state.config());
         let handler = move |connection| control::handle(connection, manager.clone());
         let entrance = Entrance::open(&state, Options::new(state.config(), handler)).await?;
         let admin = Admin::open(socket, &state, entrance.live())?;

@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
+use jack_pilot_proto::tls::Trust;
 use jack_pilot_proto::Fingerprint;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{Action, Audit, Recorded, Who};
+use crate::net::Live;
 use crate::state::{Folder, VERSION};
 
 pub(crate) const FILE: &str = "devices.json";
@@ -64,6 +67,8 @@ struct Shared {
     /// Held during a whole change, disk included. `list` never is, so that a handshake does not wait
     /// for the disk.
     changing: Mutex<()>,
+    /// Held during a whole [`Devices::revoke`]. Taken before the other two.
+    revoking: Mutex<()>,
 }
 
 struct List {
@@ -79,6 +84,19 @@ impl List {
         self.unsaved = false;
         self.known.clone()
     }
+}
+
+/// How [`Devices::revoke`] ended.
+pub(crate) enum Revoked {
+    /// The device is refused, and its connections are closed. After an error in `saved`, the file still
+    /// lists it.
+    Done { closed: usize, saved: Result<()> },
+    /// There was no such device. An error means that the file is still behind, maybe with this device.
+    NotPaired(Result<()>),
+    /// The device that asked was revoked itself. Nothing was changed.
+    AskerNotPaired,
+    /// Nothing was changed.
+    NotRecorded(anyhow::Error),
 }
 
 impl Devices {
@@ -109,20 +127,34 @@ impl Devices {
                 unsaved: false,
             }),
             changing: Mutex::new(()),
+            revoking: Mutex::new(()),
         })))
     }
 
     /// Whether this key is paired. Made for the TLS handshake: it never waits for the disk.
+    pub fn trust(&self, device: &Fingerprint) -> Trust {
+        match self.0.list.read() {
+            Ok(list) => list.known.contains_key(device).into(),
+            // A poisoned lock means a bug, and then nobody gets in. But it is no removal: an app that
+            // hears of one forgets its pairing.
+            Err(_) => Trust::Unknown,
+        }
+    }
+
+    /// [`Self::trust`] for whoever has nothing to tell the device.
     pub fn allows(&self, device: &Fingerprint) -> bool {
-        // A poisoned lock means a bug, and then nobody gets in.
-        let list = self.0.list.read();
-        list.is_ok_and(|list| list.known.contains_key(device))
+        self.trust(device) == Trust::Paired
     }
 
     /// All devices, the oldest pairing first.
     pub fn list(&self) -> Vec<Device> {
         let list = self.0.list.read().unwrap_or_else(PoisonError::into_inner);
         sorted(&list.known)
+    }
+
+    fn has(&self, device: &Fingerprint) -> bool {
+        let list = self.0.list.read().unwrap_or_else(PoisonError::into_inner);
+        list.known.contains_key(device)
     }
 
     /// Note that a device is connected. Call it after the handshake and not from [`Self::allows`]:
@@ -178,6 +210,55 @@ impl Devices {
         Ok(removed)
     }
 
+    /// End a pairing, for a phone as well as for `jack-pilot revoke`. First the entry in the audit log,
+    /// and without it nothing happens. Then the list, and only then the connections, or the device would
+    /// be back at once. `before_closing` runs between those two and gets what [`Revoked::Done`] will have
+    /// in `saved`.
+    ///
+    /// One at a time: if two devices revoke each other, the first one wins, and the other one is not
+    /// paired any more when its turn comes. Waits for the disk.
+    pub(crate) fn revoke(
+        &self,
+        device: &Fingerprint,
+        by: Who<'_>,
+        audit: &Audit,
+        live: Option<&Live>,
+        before_closing: impl FnOnce(&Result<()>),
+    ) -> Revoked {
+        // It guards no data, so there is nothing a panic could have left half-done.
+        let revoking = self.0.revoking.lock();
+        let _revoking = revoking.unwrap_or_else(PoisonError::into_inner);
+        if matches!(by, Who::Device(by) if !self.has(&by.fingerprint)) {
+            return Revoked::AskerNotPaired;
+        }
+        let found = self.list().into_iter().find(|d| d.fingerprint == *device);
+        let Some(found) = found else {
+            // If an earlier try could not save the list, the device is only missing in memory.
+            return Revoked::NotPaired(self.flush());
+        };
+        let action = Action::Revoked {
+            device: (&found).into(),
+        };
+        match audit.record(by, action) {
+            Ok(recorded) => self.cut_off(recorded, device, live, before_closing),
+            Err(e) => Revoked::NotRecorded(e),
+        }
+    }
+
+    fn cut_off(
+        &self,
+        _: Recorded,
+        device: &Fingerprint,
+        live: Option<&Live>,
+        before_closing: impl FnOnce(&Result<()>),
+    ) -> Revoked {
+        let saved = self.remove(device).map(drop);
+        before_closing(&saved);
+        // Also after an error: the daemon refuses the device from now on, whatever the file says.
+        let closed = live.map_or(0, |live| live.close(device));
+        Revoked::Done { closed, saved }
+    }
+
     /// Save what is only in memory. For the daemon to call every few minutes and before it stops. It
     /// writes nothing if nothing changed.
     pub fn flush(&self) -> Result<()> {
@@ -210,6 +291,19 @@ impl Devices {
         // Removing a device must work even after a panic elsewhere. No change here can panic halfway.
         let lock = self.0.list.write();
         lock.unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+impl Devices {
+    /// What a panic in the middle of a change would do.
+    pub(crate) fn poison(&self) {
+        let this = self.clone();
+        let broken = std::thread::spawn(move || {
+            let _list = this.0.list.write();
+            panic!("on purpose, for a test");
+        });
+        assert!(broken.join().is_err());
     }
 }
 

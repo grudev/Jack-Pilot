@@ -1,4 +1,5 @@
-//! What clients ask for on a control connection: the projects, and to list, start, name and stop sessions.
+//! What clients ask for on a control connection: the projects, to list, start, resume, name and stop
+//! sessions, and to list and revoke devices.
 //!
 //! What changes something is in the audit log first, with the device that asked. If that fails, it does not
 //! happen. A client names a project by a name from the list and a session by its id, and never a path.
@@ -7,17 +8,17 @@ use std::net::SocketAddr;
 
 use jack_pilot_proto::wire::{
     error_code, ControlEvent, ControlLink, ControlMessage, ControlOp, ControlReply, ControlRequest,
-    ControlResult, Incoming, SessionInfo,
+    ControlResult, DeviceInfo, Incoming, SessionInfo,
 };
-use jack_pilot_proto::PROTO;
+use jack_pilot_proto::{Fingerprint, PROTO};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::admin::printable;
 use crate::audit::{self, Action, Recorded, Who};
-use crate::devices::Device;
-use crate::net::{check_hello, Connection, Outgoing, Path, SendError};
+use crate::devices::{Device, Devices, Revoked};
+use crate::net::{check_hello, Connection, Live, Outgoing, Path, SendError};
 use crate::session::{self, blocking, note, session_id, Error, ErrorKind, Manager, Session, State};
 
 /// Requests of one connection that run at a time. The next one waits. A start or a stop can take many
@@ -32,11 +33,24 @@ pub(crate) async fn handle(connection: Connection, manager: Manager) {
     }
 }
 
+/// The connection that a request came on, and what only it knows.
+#[derive(Clone)]
+struct Here {
+    to_client: Outgoing,
+    devices: Devices,
+    live: Live,
+}
+
 async fn serve(mut connection: Connection, manager: Manager) {
     let Some(hello) = connection.incoming.next().await else {
         return;
     };
-    let to_client = connection.outgoing;
+    let here = Here {
+        to_client: connection.outgoing,
+        devices: connection.devices,
+        live: connection.live,
+    };
+    let to_client = here.to_client.clone();
     let mut listening = connection.listening;
     if let Err((code, message)) = check_hello(&hello) {
         // It takes the place of `ready`, and then the connection closes.
@@ -56,11 +70,11 @@ async fn serve(mut connection: Connection, manager: Manager) {
                 let Some(message) = message else { break };
                 // It may have got another name in the meantime, or be gone.
                 let Some(device) = manager.device(&connection.device) else { break };
-                let (manager, to_client) = (manager.clone(), to_client.clone());
+                let (manager, here) = (manager.clone(), here.clone());
                 running.spawn(async move {
-                    let reply = answer(&message, &manager, device).await;
+                    let reply = answer(&message, &manager, device, &here).await;
                     // An error means that the client is gone.
-                    let _ = send(&to_client, &reply).await;
+                    let _ = send(&here.to_client, &reply).await;
                 });
             }
             Some(_) = running.join_next() => {}
@@ -74,7 +88,8 @@ async fn serve(mut connection: Connection, manager: Manager) {
             }
         }
     }
-    // What has begun is in the audit log, so it is also done, with or without the client.
+    // What has begun is in the audit log, so it is also done, with or without the client. That includes
+    // a device that was revoked meanwhile: it does not get the replies, and starts nothing new.
     while running.join_next().await.is_some() {}
 }
 
@@ -92,8 +107,11 @@ async fn send_addresses(
 }
 
 async fn send(to_client: &Outgoing, message: &ControlMessage) -> Result<(), SendError> {
-    let text = serde_json::to_string(message).expect("strings and numbers always encode");
-    to_client.send(text).await
+    to_client.send(encode(message)).await
+}
+
+fn encode(message: &ControlMessage) -> String {
+    serde_json::to_string(message).expect("strings and numbers always encode")
 }
 
 fn link_error(code: &str, message: &str) -> ControlMessage {
@@ -111,11 +129,12 @@ fn error(code: &str, message: &str) -> ControlResult {
 }
 
 /// The one answer to a message. It has the `id` of the request whenever one could be read.
-async fn answer(message: &str, manager: &Manager, device: Device) -> ControlMessage {
+async fn answer(message: &str, manager: &Manager, device: Device, here: &Here) -> ControlMessage {
     let (id, result) = match serde_json::from_str::<Incoming<ControlRequest>>(message) {
         Ok(Incoming::Known(request)) => {
-            let result = carry_out(request.op, manager, device).await;
-            (Some(request.id), result.unwrap_or_else(|e| refusal(&e)))
+            let id = request.id;
+            let result = carry_out(id, request.op, manager, device, here).await;
+            (Some(id), result.unwrap_or_else(|e| refusal(&e)))
         }
         Ok(unknown) => {
             let what = "this daemon does not know this request";
@@ -136,6 +155,7 @@ async fn answer(message: &str, manager: &Manager, device: Device) -> ControlMess
 /// The details are only for the log on this Mac, and only if something there needs a look.
 fn refusal(e: &Error) -> ControlResult {
     if let ErrorKind::CannotStart
+    | ErrorKind::OldJackRuns
     | ErrorKind::FolderReplaced
     | ErrorKind::NotRecorded
     | ErrorKind::Unreadable = e.kind
@@ -146,9 +166,11 @@ fn refusal(e: &Error) -> ControlResult {
 }
 
 async fn carry_out(
+    id: u64,
     op: ControlOp,
     manager: &Manager,
     device: Device,
+    here: &Here,
 ) -> Result<ControlResult, Error> {
     let this = manager.clone();
     match op {
@@ -214,12 +236,94 @@ async fn carry_out(
             session.stop(recorded).await?;
             Ok(ControlResult::Stopped)
         }
-        // Not `busy`, which would mean that a later try can work.
-        ControlOp::ResumeSession { .. } => {
-            let what = "this daemon cannot resume a session yet";
-            Ok(error(error_code::UNKNOWN_OP, what))
+        // If it runs already, that is what the client wants to hear, whoever resumed it.
+        ControlOp::ResumeSession { session } => {
+            let id = known(&session)?;
+            let resume = move |session: &Session| {
+                let (id, name) = (session.id().to_string(), session.name());
+                let session = audit::Session {
+                    id: &id,
+                    name: &name,
+                };
+                record(&this, &device, Action::Resumed { session })
+            };
+            let session = manager.resume(id, resume).await?;
+            for warning in session.warnings() {
+                note(&printable(warning));
+            }
+            let this = manager.clone();
+            let session = blocking(move || Ok(info(&this, &session))).await?;
+            Ok(ControlResult::Resumed { session })
+        }
+        ControlOp::ListDevices => Ok(list_devices(&device, here)),
+        ControlOp::RevokeDevice { fingerprint } => {
+            revoke(id, fingerprint, manager, device, here).await
         }
     }
+}
+
+/// The names go out as they are stored, and the client makes them safe to show.
+fn list_devices(asking: &Device, here: &Here) -> ControlResult {
+    let about = |device: Device| DeviceInfo {
+        connected: here.live.count(&device.fingerprint) > 0,
+        this_device: device.fingerprint == asking.fingerprint,
+        fingerprint: device.fingerprint,
+        name: device.name,
+        paired_at: device.paired_at,
+        last_seen: device.last_seen,
+    };
+    let devices = here.devices.list().into_iter().map(about).collect();
+    ControlResult::Devices { devices }
+}
+
+/// Until there are roles, any paired device may do this, so a stolen phone could revoke the others:
+/// `jack-pilot devices` and `jack-pilot revoke` on the Mac are the way back.
+async fn revoke(
+    id: u64,
+    fingerprint: Fingerprint,
+    manager: &Manager,
+    asking: Device,
+    here: &Here,
+) -> Result<ControlResult, Error> {
+    let (this, here) = (manager.clone(), here.clone());
+    let revoke = move || {
+        // A device that revokes itself has no connection left for the reply, so it goes out with the end
+        // of this one.
+        let before_closing = |saved: &anyhow::Result<()>| {
+            if fingerprint == asking.fingerprint {
+                let result = revoked(saved.is_ok());
+                let reply = ControlMessage::Reply(ControlReply { id, result });
+                here.to_client.set_last(encode(&reply));
+            }
+        };
+        let (by, live) = (Who::device(&asking), Some(&here.live));
+        let done = here
+            .devices
+            .revoke(&fingerprint, by, this.audit(), live, before_closing);
+        Ok(done)
+    };
+    let saved = match blocking(revoke).await? {
+        Revoked::Done { saved, .. } => saved,
+        Revoked::NotPaired(Ok(())) | Revoked::AskerNotPaired => {
+            return Ok(error(error_code::NO_SUCH_DEVICE, "there is no such device"));
+        }
+        Revoked::NotPaired(not_saved) => not_saved,
+        Revoked::NotRecorded(e) => {
+            return Err(Error::new(ErrorKind::NotRecorded, format!("{e:#}")));
+        }
+    };
+    if let Err(e) = &saved {
+        note(&printable(&format!("{e:#}")));
+    }
+    Ok(revoked(saved.is_ok()))
+}
+
+fn revoked(saved: bool) -> ControlResult {
+    if saved {
+        return ControlResult::Revoked;
+    }
+    let message = "the device is refused now, but the Mac could not save that; try again";
+    error(error_code::BUSY, message)
 }
 
 fn known(session: &str) -> Result<uuid::Uuid, Error> {

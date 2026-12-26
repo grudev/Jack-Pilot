@@ -1,54 +1,76 @@
 package dev.jackpilot.android.service
 
 import android.content.Context
-import android.net.InetAddresses
+import android.content.SharedPreferences
 import androidx.core.content.edit
+import dev.jackpilot.android.BuildConfig
+import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.PairingCode
-import java.net.InetAddress
+import dev.jackpilot.core.session.AddressBook
 import java.time.Duration
 
 /**
  * What the service needs to connect without a screen, for example after Android ended the process.
  * The secret of the pairing code is not part of it, so it never reaches the storage.
  */
-class SavedConnection(
+data class SavedConnection(
     val daemon: Fingerprint,
-    val addresses: List<InetAddress>,
+    val addresses: AddressBook,
     val port: Int,
-    val pingInterval: Duration,
+    val pingInterval: Duration = DaemonClient.DEFAULT_PING_INTERVAL,
 ) {
-    constructor(code: PairingCode, pingInterval: Duration) :
-        this(code.fingerprint, code.addresses, code.port, pingInterval)
-
-    internal companion object {
+    companion object {
         private const val DAEMON = "daemon"
         private const val ADDRESSES = "addresses"
         private const val PORT = "port"
         private const val PING_SECONDS = "ping_seconds"
+        private const val REMOVED = "removed"
 
-        fun load(context: Context): SavedConnection? {
-            val saved = preferences(context)
-            val daemon = saved.getString(DAEMON, null)?.let(Fingerprint::parse) ?: return null
-            val addresses = saved.getString(ADDRESSES, null) ?: return null
-            return SavedConnection(
-                daemon,
-                addresses.split(',').map(InetAddresses::parseNumericAddress),
-                saved.getInt(PORT, 0),
-                Duration.ofSeconds(saved.getLong(PING_SECONDS, 0)),
-            )
+        /** Null if there is nothing in the code that this app may connect to. */
+        fun of(code: PairingCode, allowLoopback: Boolean = BuildConfig.DEBUG): SavedConnection? {
+            val addresses = AddressBook.of(code, allowLoopback) ?: return null
+            // The parser takes 0, as the Mac's does, but nothing can listen there.
+            return if (code.port == 0) null else SavedConnection(code.fingerprint, addresses, code.port)
         }
 
-        fun save(context: Context, connection: SavedConnection) = preferences(context).edit {
-            putString(DAEMON, connection.daemon.toString())
-            putString(ADDRESSES, connection.addresses.joinToString(",") { it.hostAddress!! })
-            putInt(PORT, connection.port)
-            putLong(PING_SECONDS, connection.pingInterval.seconds)
+        /** Null means not paired. So does anything that can't be read. */
+        internal fun load(
+            preferences: SharedPreferences,
+            allowLoopback: Boolean = BuildConfig.DEBUG,
+        ): SavedConnection? {
+            // Reading one by one throws if a value has another type.
+            val saved = preferences.all
+            val daemon = (saved[DAEMON] as? String)?.let(Fingerprint::parse)
+            val addresses = (saved[ADDRESSES] as? String)
+                ?.let { AddressBook.decode(it, allowLoopback) }
+            val port = (saved[PORT] as? Int)?.takeIf { it in 1..0xffff }
+            // Zero would turn the pings off.
+            val ping = (saved[PING_SECONDS] as? Long)?.takeIf { it in 1..3600 }
+            if (daemon == null || addresses == null || port == null || ping == null) return null
+            return SavedConnection(daemon, addresses, port, Duration.ofSeconds(ping))
         }
 
-        fun clear(context: Context) = preferences(context).edit { clear() }
+        internal fun save(preferences: SharedPreferences, connection: SavedConnection) =
+            preferences.edit {
+                clear()
+                putString(DAEMON, connection.daemon.toString())
+                putString(ADDRESSES, connection.addresses.encode())
+                putInt(PORT, connection.port)
+                putLong(PING_SECONDS, connection.pingInterval.seconds)
+            }
 
-        private fun preferences(context: Context) =
+        /** @param removed whether it was the Mac that ended the pairing */
+        internal fun forget(preferences: SharedPreferences, removed: Boolean) = preferences.edit {
+            clear()
+            if (removed) putBoolean(REMOVED, true)
+        }
+
+        /** True until the next pairing, so that a screen can say it after a restart too. */
+        internal fun wasRemoved(preferences: SharedPreferences): Boolean =
+            preferences.all[REMOVED] == true
+
+        internal fun preferences(context: Context): SharedPreferences =
             context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     }
 }
