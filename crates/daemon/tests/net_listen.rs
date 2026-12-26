@@ -40,6 +40,8 @@ impl Daemon {
             .arg(dir)
             // So that a mistake here cannot reach the real folder either.
             .env("HOME", dir)
+            .env("JACK_BASE_URL", "http://192.0.2.10")
+            .env("JACK_MODEL", "example")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

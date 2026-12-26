@@ -21,6 +21,7 @@ use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Sock
 use crate::control;
 use crate::jack::guard;
 use crate::net::{Entrance, Options};
+use crate::own_log;
 use crate::pair;
 use crate::session::{Manager, Settings, Times};
 use crate::state::State;
@@ -113,7 +114,11 @@ pub fn main() -> ExitCode {
 }
 
 fn run(dir: &Path) -> Result<()> {
+    // Before anything is written. Also before the start can fail: launchd starts a daemon that failed
+    // again and again, and each one adds to the log.
+    own_log::watch(dir, own_log::Limits::default(), own_log::EVERY);
     let state = open_to_run(dir)?;
+    say_missing_model_settings();
     let settings = Settings {
         jack: find_jack().unwrap_or_else(|| {
             // Not the end: the devices can still be managed, and old sessions read.
@@ -164,6 +169,23 @@ fn run(dir: &Path) -> Result<()> {
     // Not by dropping it, which would wait for a start of Jack that hangs.
     runtime.shutdown_timeout(Duration::from_secs(1));
     ended
+}
+
+/// A daemon that launchd started has none of them. Only the names are written, never a value.
+fn say_missing_model_settings() {
+    let needed = ["JACK_BASE_URL", "JACK_MODEL"];
+    let missing: Vec<_> = needed
+        .into_iter()
+        .filter(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+        .collect();
+    if !missing.is_empty() {
+        let _ = writeln!(
+            io::stderr(),
+            "error: missing or empty in the environment of this daemon: {}. Jack can't reach a model \
+             without them",
+            missing.join(" and ")
+        );
+    }
 }
 
 /// The first `jack` in `PATH`. A relative entry does not count: it would mean another folder for each
