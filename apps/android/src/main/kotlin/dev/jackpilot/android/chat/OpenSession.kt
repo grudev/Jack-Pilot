@@ -98,6 +98,9 @@ class OpenSession internal constructor(
     private var view by mutableStateOf(View())
     private var isClosed = false
 
+    /** Ended with the connection, while the screen stays. */
+    private var isLost = false
+
     override val rows: List<ChatRow> get() = view.rows
     override val inTurn: Boolean get() = view.inTurn
     override val link: LinkState get() = view.link
@@ -223,11 +226,21 @@ class OpenSession internal constructor(
         it.sendPromptsNow()
     }
 
-    /** Reads a part of a large text. [onRead] is not called once the chat has ended. */
+    /**
+     * Reads a part of a large text. [onRead] is not called once the screen is left. It gets nothing
+     * once the connection is gone for good, because the texts are gone with it.
+     */
     override fun read(ref: Ref, from: Int, count: Int, onRead: (String) -> Unit) {
+        if (isLost) return onRead("")
         scheduler.post {
             val text = texts.read(ref, from, count)
-            main { if (!isClosed) onRead(text) }
+            main {
+                if (isLost) {
+                    onRead("")
+                } else if (!isClosed) {
+                    onRead(text)
+                }
+            }
         }
     }
 
@@ -243,6 +256,7 @@ class OpenSession internal constructor(
     internal fun end(why: LinkState) {
         if (isClosed) return
         isClosed = true
+        isLost = true
         val last = view.copy(link = why, isCaughtUp = false, inTurn = false)
         view = if (why != LinkState.NotPaired) {
             last

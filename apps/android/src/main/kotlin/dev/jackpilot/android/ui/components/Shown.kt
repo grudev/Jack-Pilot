@@ -4,30 +4,104 @@ package dev.jackpilot.android.ui.components
  * A text from the Mac or from Jack, for the screen: at most [longest] characters, and each sign that
  * can't be seen, or that turns the text around, written as its number. With [keepLines], line breaks
  * and tabs stay.
+ *
+ * With [keepEmoji], what holds an emoji together stays too. Only for what Jack or a person wrote:
+ * nothing unseen may hide in what belongs to a tool.
  */
-internal fun shown(text: String, longest: Int = 64, keepLines: Boolean = false): String =
-    buildString {
-        val whole = if (keepLines) text.replace("\r\n", "\n") else text
-        val points = whole.codePoints().iterator()
-        var count = 0
-        while (points.hasNext()) {
-            if (count++ == longest) {
-                append('…')
-                break
-            }
-            appendShown(points.nextInt(), keepLines)
+internal fun shown(
+    text: String,
+    longest: Int = 64,
+    keepLines: Boolean = false,
+    keepEmoji: Boolean = false,
+): String = buildString {
+    val whole = if (keepLines) text.replace("\r\n", "\n") else text
+    val points = whole.codePoints().toArray()
+    fun at(index: Int) = points.getOrElse(index) { NO_SIGN }
+    for (index in points.indices) {
+        if (index == longest) {
+            append('…')
+            break
         }
+        val point = points[index]
+        val isEmojiPart = keepEmoji &&
+            isEmojiGlue(at(index - 2), at(index - 1), point, at(index + 1))
+        appendShown(point, keepLines, isEmojiPart)
     }
+}
 
 /** One character as [shown] writes it. */
-internal fun StringBuilder.appendShown(point: Int, keepLines: Boolean) {
+internal fun StringBuilder.appendShown(point: Int, keepLines: Boolean, isEmojiPart: Boolean) {
     val isLayout = keepLines && (point == '\n'.code || point == '\t'.code)
-    if (!isLayout && isUnseen(point)) {
+    if (!isLayout && !isEmojiPart && isUnseen(point)) {
         append("\\u{${point.toString(16)}}")
     } else {
         appendCodePoint(point)
     }
 }
+
+/** Where a text has no sign. */
+internal const val NO_SIGN = -1
+
+/** Asks for an emoji as a picture, and not as a letter. */
+internal const val EMOJI_SELECTOR = 0xfe0f
+
+/** Joins two emoji into one. */
+internal const val EMOJI_JOINER = 0x200d
+
+internal val SkinTones = 0x1f3fb..0x1f3ff
+
+/**
+ * Whether [point] is a selector directly after a sign that can be an emoji, or a joiner between two
+ * emoji. Two selectors in a row are neither.
+ */
+internal fun isEmojiGlue(beforeLast: Int, before: Int, point: Int, next: Int): Boolean =
+    when (point) {
+        EMOJI_SELECTOR -> next != EMOJI_SELECTOR && canBeEmoji(before)
+        EMOJI_JOINER -> {
+            val last = if (before == EMOJI_SELECTOR) beforeLast else before
+            isPicture(last) && isPicture(next)
+        }
+        else -> false
+    }
+
+/** Also the signs of a keycap, which are no emoji on their own. */
+private fun canBeEmoji(point: Int) =
+    point == '#'.code || point == '*'.code || point in '0'.code..'9'.code || isPicture(point)
+
+private fun isPicture(point: Int) = Pictures.any { point in it }
+
+/** The signs with the Unicode property Emoji, without those of ASCII. */
+private val Pictures = listOf(
+    0xa9..0xa9, 0xae..0xae, 0x203c..0x203c, 0x2049..0x2049, 0x2122..0x2122, 0x2139..0x2139,
+    0x2194..0x2199, 0x21a9..0x21aa, 0x231a..0x231b, 0x2328..0x2328, 0x23cf..0x23cf,
+    0x23e9..0x23f3, 0x23f8..0x23fa, 0x24c2..0x24c2, 0x25aa..0x25ab, 0x25b6..0x25b6,
+    0x25c0..0x25c0, 0x25fb..0x25fe, 0x2600..0x2604, 0x260e..0x260e, 0x2611..0x2611,
+    0x2614..0x2615, 0x2618..0x2618, 0x261d..0x261d, 0x2620..0x2620, 0x2622..0x2623,
+    0x2626..0x2626, 0x262a..0x262a, 0x262e..0x262f, 0x2638..0x263a, 0x2640..0x2640,
+    0x2642..0x2642, 0x2648..0x2653, 0x265f..0x2660, 0x2663..0x2663, 0x2665..0x2666,
+    0x2668..0x2668, 0x267b..0x267b, 0x267e..0x267f, 0x2692..0x2697, 0x2699..0x2699,
+    0x269b..0x269c, 0x26a0..0x26a1, 0x26a7..0x26a7, 0x26aa..0x26ab, 0x26b0..0x26b1,
+    0x26bd..0x26be, 0x26c4..0x26c5, 0x26c8..0x26c8, 0x26ce..0x26cf, 0x26d1..0x26d1,
+    0x26d3..0x26d4, 0x26e9..0x26ea, 0x26f0..0x26f5, 0x26f7..0x26fa, 0x26fd..0x26fd,
+    0x2702..0x2702, 0x2705..0x2705, 0x2708..0x270d, 0x270f..0x270f, 0x2712..0x2712,
+    0x2714..0x2714, 0x2716..0x2716, 0x271d..0x271d, 0x2721..0x2721, 0x2728..0x2728,
+    0x2733..0x2734, 0x2744..0x2744, 0x2747..0x2747, 0x274c..0x274c, 0x274e..0x274e,
+    0x2753..0x2755, 0x2757..0x2757, 0x2763..0x2764, 0x2795..0x2797, 0x27a1..0x27a1,
+    0x27b0..0x27b0, 0x27bf..0x27bf, 0x2934..0x2935, 0x2b05..0x2b07, 0x2b1b..0x2b1c,
+    0x2b50..0x2b50, 0x2b55..0x2b55, 0x3030..0x3030, 0x303d..0x303d, 0x3297..0x3297,
+    0x3299..0x3299, 0x1f004..0x1f004, 0x1f0cf..0x1f0cf, 0x1f170..0x1f171, 0x1f17e..0x1f17f,
+    0x1f18e..0x1f18e, 0x1f191..0x1f19a, 0x1f1e6..0x1f1ff, 0x1f201..0x1f202, 0x1f21a..0x1f21a,
+    0x1f22f..0x1f22f, 0x1f232..0x1f23a, 0x1f250..0x1f251, 0x1f300..0x1f321, 0x1f324..0x1f393,
+    0x1f396..0x1f397, 0x1f399..0x1f39b, 0x1f39e..0x1f3f0, 0x1f3f3..0x1f3f5, 0x1f3f7..0x1f4fd,
+    0x1f4ff..0x1f53d, 0x1f549..0x1f54e, 0x1f550..0x1f567, 0x1f56f..0x1f570, 0x1f573..0x1f57a,
+    0x1f587..0x1f587, 0x1f58a..0x1f58d, 0x1f590..0x1f590, 0x1f595..0x1f596, 0x1f5a4..0x1f5a5,
+    0x1f5a8..0x1f5a8, 0x1f5b1..0x1f5b2, 0x1f5bc..0x1f5bc, 0x1f5c2..0x1f5c4, 0x1f5d1..0x1f5d3,
+    0x1f5dc..0x1f5de, 0x1f5e1..0x1f5e1, 0x1f5e3..0x1f5e3, 0x1f5e8..0x1f5e8, 0x1f5ef..0x1f5ef,
+    0x1f5f3..0x1f5f3, 0x1f5fa..0x1f64f, 0x1f680..0x1f6c5, 0x1f6cb..0x1f6d2, 0x1f6d5..0x1f6d7,
+    0x1f6dc..0x1f6e5, 0x1f6e9..0x1f6e9, 0x1f6eb..0x1f6ec, 0x1f6f0..0x1f6f0, 0x1f6f3..0x1f6fc,
+    0x1f7e0..0x1f7eb, 0x1f7f0..0x1f7f0, 0x1f90c..0x1f93a, 0x1f93c..0x1f945, 0x1f947..0x1f9ff,
+    0x1fa70..0x1faf8,
+)
 
 /** Control characters, and what the daemon calls unseen in `audit.rs`. */
 internal fun isUnseen(point: Int): Boolean =

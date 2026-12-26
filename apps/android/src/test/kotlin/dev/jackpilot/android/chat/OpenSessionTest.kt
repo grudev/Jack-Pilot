@@ -5,11 +5,13 @@ import dev.jackpilot.android.net.OnSay
 import dev.jackpilot.android.service.FakePreferences
 import dev.jackpilot.android.service.SavedConnection
 import dev.jackpilot.core.chat.ChatRow
+import dev.jackpilot.core.chat.Ref
 import dev.jackpilot.core.session.LinkState
+import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.session.Prompt
 import java.io.File
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -582,5 +584,22 @@ class OpenSessionTest {
                 return !fails && to.commit()
             }
         }
+    }
+
+    @Test
+    fun chat_a_text_asked_for_after_the_end_answers_with_nothing() {
+        rig.history.started()
+        val phone = rig.Phone()
+        val chat = phone.chat()
+        val got = mutableListOf<String>()
+
+        phone.onMain {
+            // One is on its way when the connection ends, and one is asked for afterwards.
+            chat.read(Ref("gone", 10), 0, 10) { got += it }
+            chat.end(LinkState.Offline(OfflineReason.Off))
+            chat.read(Ref("gone", 10), 0, 10) { got += it }
+        }
+
+        phone.until("both are answered") { got == listOf("", "") }
     }
 }

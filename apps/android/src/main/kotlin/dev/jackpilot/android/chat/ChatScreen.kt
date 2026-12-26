@@ -45,6 +45,9 @@ import dev.jackpilot.android.ui.theme.JackType
 import dev.jackpilot.core.session.LinkState
 import kotlinx.coroutines.delay
 
+/** Past the end of any row: the list stops at its own end. */
+private const val FAR = Int.MAX_VALUE / 2
+
 /** The longest that the list waits for the history before it shows what is there. */
 private const val LONGEST_LOADING_MS = 2_000L
 
@@ -127,8 +130,12 @@ private fun History(model: ChatModel, modifier: Modifier) {
 
 @Composable
 private fun Rows(model: ChatModel) {
-    val list = rememberLazyListState()
     val items = model.items
+    // Already at the end in the first frame, or the top of the chat is seen before the jump.
+    val list = rememberLazyListState(
+        initialFirstVisibleItemIndex = model.startAt,
+        initialFirstVisibleItemScrollOffset = if (model.follows) FAR else 0,
+    )
     LaunchedEffect(model, list) {
         snapshotFlow {
             Place(
@@ -145,7 +152,7 @@ private fun Rows(model: ChatModel) {
     val isMoving = list.isScrollInProgress
     LaunchedEffect(items, height, model.follows, isMoving) {
         if (model.itemsChanged() && items.isNotEmpty() && !isMoving) {
-            list.scrollToItem(items.lastIndex, Int.MAX_VALUE / 2)
+            list.scrollToItem(items.lastIndex, FAR)
             model.reachedEnd()
         }
     }

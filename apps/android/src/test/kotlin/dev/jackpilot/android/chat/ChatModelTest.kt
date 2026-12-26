@@ -10,6 +10,7 @@ import dev.jackpilot.android.service.Answer
 import dev.jackpilot.core.chat.ChatLog
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.chat.Excerpt
+import dev.jackpilot.core.chat.ROW_TEXT
 import dev.jackpilot.core.chat.Ref
 import dev.jackpilot.core.chat.TextStore
 import dev.jackpilot.core.session.HistoryItem
@@ -22,6 +23,7 @@ import dev.jackpilot.core.wire.ControlResult
 import dev.jackpilot.core.wire.Incoming
 import dev.jackpilot.core.wire.SessionInfo
 import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -417,6 +419,217 @@ class ChatModelTest {
         requests[2].second(Answer.Result(ControlResult.Resumed(resumed)))
         assertNull(model.resumeProblem)
         assertEquals(listOf("sendNow"), session.asked)
+    }
+
+    @Test
+    fun chat_emoji_stay_whole_and_unseen_signs_do_not() {
+        val warning = "\u26a0\ufe0f"
+        val family = "👨\u200d👩\u200d👧"
+        val whole = listOf(
+            warning,
+            family,
+            "🇧🇬",
+            "1\ufe0f\u20e3",
+            "👍🏽",
+            "👩🏽\u200d💻",
+            "🏳\ufe0f\u200d🌈",
+        )
+        val unseen = mapOf(
+            "a\u200db" to "a\\u{200d}b",
+            "a\u200d😀" to "a\\u{200d}😀",
+            "😀\u200d" to "😀\\u{200d}",
+            "😀\u200d\u200d😀" to "😀\\u{200d}\\u{200d}😀",
+            "1\u200d2" to "1\\u{200d}2",
+            "⚠\ufe0f\ufe0f\ufe0f" to "⚠\\u{fe0f}\\u{fe0f}\\u{fe0f}",
+            "x\ufe0f" to "x\\u{fe0f}",
+            "\ufe0fx" to "\\u{fe0f}x",
+            "$warning\u202e" to "$warning\\u{202e}",
+            "\u200b😀" to "\\u{200b}😀",
+        )
+        val written = (whole + unseen.keys).joinToString(" | ")
+        val expected = (whole + unseen.values).joinToString(" | ")
+
+        val session = StandIn()
+        session.rows = listOf(
+            jack("1.0", written),
+            ChatRow.Prompt("2.0", 0, written, null, "My Android", true),
+            ChatRow.Prompt("3.0", 0, written, null, "Lap\u200dtop", false),
+            turnLost(lost("p1", written)),
+        )
+        session.waiting = listOf(Prompt("w1", written))
+        val items = model(session).seen()
+
+        val said = items.filterIsInstance<ChatItem.Said>()
+        assertEquals(List(3) { expected }, said.map { it.text })
+        assertEquals("Lap\\u{200d}top", said.last().name)
+        val card = items.filterIsInstance<ChatItem.Lost>().single()
+        assertEquals(expected, card.prompts.single().preview)
+        assertEquals(expected, items.filterIsInstance<ChatItem.Pending>().single().text)
+
+        // The same, however the parts of a long text fall.
+        for (cut in 0..written.length) {
+            val pieces = StringBuilder()
+            val cutter = Pieces(keepEmoji = true) { pieces.append(it) }
+            cutter.add(written.substring(0, cut))
+            cutter.add(written.substring(cut))
+            cutter.end()
+            assertEquals(expected, pieces.toString(), "cut at $cut")
+        }
+
+        // No piece ends inside an emoji.
+        for (emoji in whole) {
+            for (before in PIECE - emoji.length..PIECE) {
+                val pieces = mutableListOf<String>()
+                val cutter = Pieces(keepEmoji = true) { pieces += it }
+                cutter.add("x".repeat(before) + emoji)
+                cutter.end()
+                assertEquals("x".repeat(before) + emoji, pieces.joinToString(""))
+                assertTrue(pieces.any { emoji in it }, "$emoji after $before")
+            }
+        }
+
+        // The sheet of a long text of Jack.
+        val long = "x".repeat(ROW_TEXT) + written
+        session.texts["j"] = long.substring(ROW_TEXT + 3)
+        val rest = Ref("j", long.length - ROW_TEXT - 3)
+        session.rows = listOf(ChatRow.JackText("4.0", 0, long.substring(0, ROW_TEXT + 3), rest))
+        session.waiting = emptyList()
+        val model = model(session)
+        model.open((model.seen().single() as ChatItem.Said).more!!)
+        session.answerReads()
+        val shown = model.sheet!!.pieces.filterIsInstance<SheetPiece.Text>()
+        assertEquals("x".repeat(ROW_TEXT) + expected, shown.joinToString("") { it.text })
+    }
+
+    @Test
+    fun chat_everything_of_a_tool_shows_unseen_signs() {
+        val folder = Files.createTempDirectory("texts").toFile()
+        val log = ChatLog(FileTexts(folder))
+        // As JSON writes them: a warning sign, a joined pair, and a selector at the end.
+        val signs = """\u26a0\ufe0f \ud83d\udc68\u200d\ud83d\udc69 a\u200db\ufe0f"""
+        val numbers = "⚠\\u{fe0f} 👨\\u{200d}👩 a\\u{200d}b\\u{fe0f}"
+        fun said(seq: Long, id: String, name: String, field: String) {
+            history(
+                log,
+                seq,
+                """{"type":"assistant","message":{"content":[{"type":"tool_use","id":"$id",""" +
+                    """"name":"$name","input":{"$field":"$signs"}}]}}""",
+            )
+            history(
+                log,
+                seq + 1,
+                """{"type":"tool_result","tool_use_id":"$id","is_error":false,""" +
+                    """"output":"$signs","output_truncated":false}""",
+            )
+        }
+        said(1, "a", "Bash", "command")
+        said(3, "b", "Read", "file_path")
+
+        val session = StandIn()
+        session.rows = log.rows.toList()
+        val model = model(session)
+        val tools = model.seen().filterIsInstance<ChatItem.Tool>()
+
+        assertEquals(listOf(numbers, numbers), tools.map { it.detail })
+        for ((tool, field) in tools.zip(listOf("command", "file_path"))) {
+            model.open(tool.source)
+            val sheet = model.sheet!!
+            assertEquals(numbers, sheet.detail)
+            val texts = sheet.pieces.filterIsInstance<SheetPiece.Text>().map { it.text }
+            assertEquals(listOf("$field: $numbers", numbers), texts)
+        }
+        folder.deleteRecursively()
+    }
+
+    @Test
+    fun chat_an_open_sheet_gets_the_output_when_its_tool_ends() {
+        val session = StandIn()
+        session.texts["i"] = "-rest of the input"
+        session.rows = listOf(tool("1.0", input = Excerpt("in", Ref("i", 18))))
+        val model = model(session)
+        fun SheetPiece.word() = when (this) {
+            is SheetPiece.Heading -> text
+            is SheetPiece.Text -> text
+            is SheetPiece.Note -> text
+            is SheetPiece.Cut -> bytes
+        }
+        fun pieces() = model.sheet!!.pieces.map { it.word() }
+        val input = listOf(R.string.chat_input, "in-rest of the input")
+
+        model.open((model.seen().single() as ChatItem.Tool).source)
+        session.answerReads()
+        model.refreshSheet()
+        assertEquals(input + R.string.chat_still_running, pieces())
+
+        session.rows = listOf(tool("1.0", Excerpt("done"), Excerpt("in", Ref("i", 18))))
+        model.seen()
+        model.refreshSheet()
+        assertEquals(input + listOf(R.string.chat_output, "done"), pieces())
+        assertFalse(model.sheet!!.isLoading)
+
+        // While the input is still being read.
+        session.rows = listOf(tool("2.0", input = Excerpt("in", Ref("i", 18))))
+        model.open((model.seen().single() as ChatItem.Tool).source)
+        session.rows = listOf(tool("2.0", Excerpt("late"), Excerpt("in", Ref("i", 18))))
+        model.seen()
+        model.refreshSheet()
+        session.answerReads()
+        assertEquals(input + listOf(R.string.chat_output, "late"), pieces())
+
+        // No result can come any more.
+        session.rows = listOf(tool("3.0"))
+        model.open((model.seen().single() as ChatItem.Tool).source)
+        session.rows = listOf(tool("3.0"), note("4.0", ChatRow.Kind.Resumed))
+        model.seen()
+        model.refreshSheet()
+        assertEquals(
+            listOf(R.string.chat_input, "in", R.string.chat_without_result),
+            pieces(),
+        )
+    }
+
+    @Test
+    fun chat_a_list_opens_at_its_end() {
+        val session = StandIn()
+        session.rows = listOf(jack("1.0"), jack("2.0"), jack("3.0"))
+        val model = model(session)
+        model.seen()
+        assertEquals(2, model.startAt)
+
+        model.listAt(item = 2, offset = 0, atEnd = true, isMoving = true)
+        model.listAt(item = 0, offset = 0, atEnd = false, isMoving = true)
+        assertEquals(0, model.startAt)
+    }
+
+    @Test
+    fun chat_nothing_is_said_to_go_later_while_the_chat_comes_in() {
+        val session = StandIn()
+        session.isCaughtUp = false
+        session.link = LinkState.Connecting
+        val model = model(session)
+        assertFalse(model.saysGoesLater)
+
+        model.reveal()
+        assertTrue(model.saysGoesLater)
+        session.link = LinkState.Live
+        assertFalse(model.saysGoesLater)
+    }
+
+    @Test
+    fun chat_an_old_resume_error_does_not_come_back() {
+        val session = StandIn()
+        val model = model(session)
+        session.needsResume = true
+        model.resume()
+        requests[0].second(Answer.NotSent)
+
+        model.forgetResumeProblem()
+        assertEquals(R.string.home_not_sent, model.resumeProblem?.why)
+
+        session.needsResume = false
+        model.forgetResumeProblem()
+        session.needsResume = true
+        assertNull(model.resumeProblem)
     }
 
     @Test

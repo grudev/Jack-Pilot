@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -28,7 +29,6 @@ import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackPairs
 import dev.jackpilot.android.ui.theme.JackShapes
 import dev.jackpilot.android.ui.theme.JackType
-import dev.jackpilot.core.session.LinkState
 
 /** Below the list: what needs a word, and the field. */
 @Composable
@@ -55,8 +55,7 @@ internal fun Writing(model: ChatModel) {
         // One at a time, the oldest first.
         model.returned.firstOrNull()?.let { ReturnedCard(model, it) }
         model.fieldProblem?.let { Hint(stringResource(it)) }
-        val link = model.session?.link
-        if (link != null && link != LinkState.Live) Hint(stringResource(R.string.chat_goes_later))
+        if (model.saysGoesLater) Hint(stringResource(R.string.chat_goes_later))
         InputBar(
             value = model.field,
             onValueChange = model::write,
@@ -68,6 +67,7 @@ internal fun Writing(model: ChatModel) {
 
 @Composable
 private fun ResumeBar(model: ChatModel) {
+    LaunchedEffect(model, model.showsResume) { model.forgetResumeProblem() }
     if (!model.showsResume) return
     Card {
         Said(stringResource(R.string.chat_not_running))
@@ -88,7 +88,7 @@ private fun ReturnedCard(model: ChatModel, one: Returned) {
     Card {
         Said(stringResource(one.why, one.message.orEmpty()))
         val text = one.text
-        if (text != null && !one.isInField) Said(shown(text, PREVIEW, keepLines = true))
+        if (text != null && !one.isInField) Said(shown(text, PREVIEW, keepLines = true, keepEmoji = true))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (text != null && !one.isInField) {
                 JackButton(

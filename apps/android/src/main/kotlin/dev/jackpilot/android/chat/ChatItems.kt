@@ -15,7 +15,13 @@ private const val LINE = 300
 internal const val PREVIEW = 200
 
 /** A part of what the sheet shows: [head], and then [rest]. */
-internal data class Part(@StringRes val heading: Int?, val head: String, val rest: Ref? = null)
+internal data class Part(
+    @StringRes val heading: Int?,
+    val head: String,
+    val rest: Ref? = null,
+    /** See [shown]. Never for a part of a tool. */
+    val keepEmoji: Boolean = false,
+)
 
 /** What a tap opens. [verb] and [detail] are safe to show; the [parts] are not yet. */
 internal data class Source(
@@ -24,6 +30,8 @@ internal data class Source(
     val detail: String? = null,
     val cutBytes: Long? = null,
     @StringRes val noOutput: Int? = null,
+    /** The row of the tool, to find what it has become. */
+    val key: String? = null,
 )
 
 internal enum class Who { Me, Other, Jack }
@@ -116,7 +124,8 @@ internal fun itemOf(row: ChatRow): ChatItem = when (row) {
         row.key,
         row.prompts.map { lost ->
             val name = if (lost.isMine) null else shown(lost.author.orEmpty())
-            LostLine(lost, name, shown(lost.text, PREVIEW, keepLines = true))
+            val preview = shown(lost.text, PREVIEW, keepLines = true, keepEmoji = true)
+            LostLine(lost, name, preview)
         },
         row.mayBeIncomplete,
     )
@@ -126,20 +135,21 @@ internal fun pendingItem(prompt: Prompt, isLeftOver: Boolean, mayBeThere: Boolea
     ChatItem.Pending(
         key = (if (isLeftOver) "l." else "w.") + prompt.id,
         id = prompt.id,
-        text = shown(prompt.text, ROW_TEXT, keepLines = true),
-        more = textSource(prompt.text, null).takeIf { prompt.text.length > ROW_TEXT },
+        text = shown(prompt.text, ROW_TEXT, keepLines = true, keepEmoji = true),
+        more = textSource(prompt.text, null, keepEmoji = true).takeIf { prompt.text.length > ROW_TEXT },
         isLeftOver = isLeftOver,
         mayBeThere = mayBeThere,
     )
 
-private fun textSource(head: String, rest: Ref?) = Source(listOf(Part(null, head, rest)))
+private fun textSource(head: String, rest: Ref?, keepEmoji: Boolean = false) =
+    Source(listOf(Part(null, head, rest, keepEmoji)))
 
 private fun said(key: String, who: Who, name: String?, text: String, rest: Ref?) = ChatItem.Said(
     key,
     who,
     name,
-    shown(text, ROW_TEXT, keepLines = true),
-    rest?.let { textSource(text, it) },
+    shown(text, ROW_TEXT, keepLines = true, keepEmoji = true),
+    rest?.let { textSource(text, it, keepEmoji = true) },
 )
 
 private fun sourceOf(row: ChatRow.Tool): Source {
@@ -156,6 +166,7 @@ private fun sourceOf(row: ChatRow.Tool): Source {
                 R.string.chat_no_output
             else -> null
         },
+        key = row.key,
     )
 }
 

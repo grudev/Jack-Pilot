@@ -43,7 +43,9 @@ internal sealed interface SheetPiece {
     data class Note(@StringRes val text: Int) : SheetPiece
 }
 
-internal class OpenSheet(val verb: String?, val detail: String?) {
+internal class OpenSheet(var source: Source) {
+    val verb get() = source.verb
+    val detail get() = source.detail
     val pieces = mutableStateListOf<SheetPiece>()
     var isLoading by mutableStateOf(true)
 }
@@ -107,6 +109,19 @@ internal class ChatModel(
 
     /** While the history comes in, the list stays hidden. */
     val isLoading: Boolean get() = !isRevealed && session?.isCaughtUp != true
+
+    /** Whether to say that a prompt goes later. Not while the connection is only being made. */
+    val saysGoesLater: Boolean
+        get() {
+            val link = session?.link ?: return false
+            return !isLoading && link != LinkState.Live
+        }
+
+    /**
+     * The item that the list shows first: the last one for a reader at the end, or the top of the
+     * chat is seen before the jump there.
+     */
+    val startAt: Int get() = if (follows) items.lastIndex.coerceAtLeast(0) else 0
 
     private var builtFrom = emptyList<ChatRow>()
     private val built = ArrayList<ChatItem>()
@@ -294,6 +309,11 @@ internal class ChatModel(
         dismissed = session?.problem
     }
 
+    /** An error of a resume belongs to the bar that it was on. */
+    fun forgetResumeProblem() {
+        if (!showsResume) resumeProblem = null
+    }
+
     fun resume() {
         if (isResuming) return
         isResuming = true
@@ -315,16 +335,36 @@ internal class ChatModel(
 
     /** Reads what was tapped, a part at a time. */
     fun open(source: Source) {
-        val open = OpenSheet(source.verb, source.detail)
+        val open = OpenSheet(source)
         sheet = open
-        read(open, source, 0)
+        read(open, 0)
+    }
+
+    /**
+     * A sheet that was opened while its tool ran gets what the tool has come to. It goes after what
+     * is there, so the reader keeps their place.
+     */
+    fun refreshSheet() {
+        val open = sheet ?: return
+        if (open.source.noOutput != R.string.chat_still_running) return
+        val now = items.firstOrNull { it.key == open.source.key } as? ChatItem.Tool ?: return
+        if (now.source.noOutput == R.string.chat_still_running) return
+        val read = open.source.parts.size
+        open.source = now.source
+        // A read that goes on takes the new one.
+        if (open.isLoading) return
+        // The note that it was still running.
+        open.pieces.removeAt(open.pieces.lastIndex)
+        open.isLoading = true
+        read(open, read)
     }
 
     fun closeSheet() {
         sheet = null
     }
 
-    private fun read(open: OpenSheet, source: Source, index: Int) {
+    private fun read(open: OpenSheet, index: Int) {
+        val source = open.source
         val part = source.parts.getOrNull(index)
         if (part == null) {
             source.noOutput?.let { open.pieces += SheetPiece.Note(it) }
@@ -335,14 +375,14 @@ internal class ChatModel(
             source.cutBytes?.let { open.pieces += SheetPiece.Cut(it) }
         }
         part.heading?.let { open.pieces += SheetPiece.Heading(it) }
-        val pieces = Pieces { open.pieces += SheetPiece.Text(it) }
+        val pieces = Pieces(part.keepEmoji) { open.pieces += SheetPiece.Text(it) }
         pieces.add(part.head)
         val ref = part.rest
         val session = session
         fun next(from: Int) {
             if (ref == null || session == null || from >= ref.length) {
                 pieces.end()
-                read(open, source, index + 1)
+                read(open, index + 1)
                 return
             }
             session.read(ref, from, PIECE) { text ->
@@ -350,7 +390,7 @@ internal class ChatModel(
                 if (text.isEmpty()) {
                     pieces.end()
                     open.pieces += SheetPiece.Note(R.string.chat_unreadable_rest)
-                    read(open, source, index + 1)
+                    read(open, index + 1)
                 } else {
                     pieces.add(text)
                     next(from + text.length)

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +31,7 @@ internal fun DetailSheet(model: ChatModel) {
     // What was shown last, for while the sheet moves away.
     var last by remember { mutableStateOf<OpenSheet?>(null) }
     model.sheet?.let { last = it }
+    LaunchedEffect(model, model.sheet, model.items) { model.refreshSheet() }
     val open = last ?: return
     val context = LocalContext.current
     val title = open.verb?.let { "$it ${open.detail.orEmpty()}" }
