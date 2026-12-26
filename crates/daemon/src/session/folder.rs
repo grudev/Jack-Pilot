@@ -120,7 +120,7 @@ pub(super) fn check(
 }
 
 /// Jack trusts exactly the folders in its list, not those below them. It compares real paths.
-fn check_trust(real: &Path, jack_config: &Path) -> Result<(), Error> {
+pub(super) fn check_trust(real: &Path, jack_config: &Path) -> Result<(), Error> {
     let file = jack_config.join(TRUSTED);
     let refused = |why: String| Err(Error::new(ErrorKind::FolderNotTrusted, why));
     // Jack would look for a relative one in the session's folder, which could then trust itself.

@@ -743,8 +743,9 @@ fn admin_help_lists_the_commands() {
         .collect();
     assert_eq!(
         commands,
-        ["run", "devices", "revoke", "pair", "help"],
+        ["run", "devices", "revoke", "pair", "doctor", "help"],
         "{said}"
     );
     assert!(help(&["revoke", "--help"]).contains("--state"));
+    assert!(help(&["doctor", "--help"]).contains("--json"));
 }

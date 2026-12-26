@@ -5,6 +5,7 @@
 //! not there when the daemon starts, on a disk that is not connected for example, is no project until
 //! the daemon starts again.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use super::folder::Identity;
@@ -21,26 +22,40 @@ pub(super) struct Project {
 /// The home folder and those above it stay in, because a folder below them may be allowed through them.
 /// They never hold a session, so no client ever gets their names.
 pub(super) fn resolve(listed: &[PathBuf], home: Option<&Path>) -> Vec<Project> {
+    let (projects, missing) = find(listed, home);
+    for (folder, e) in missing {
+        note(&format!(
+            "{} is no project until the daemon starts again: {e}",
+            printable(&folder.to_string_lossy())
+        ));
+    }
+    projects
+}
+
+/// [`resolve`] that says nothing: the folders that are not there are the caller's to report.
+pub(super) fn find(
+    listed: &[PathBuf],
+    home: Option<&Path>,
+) -> (Vec<Project>, Vec<(PathBuf, io::Error)>) {
     let home = home.and_then(|home| identity(home).ok());
     let mut found: Vec<(Identity, PathBuf)> = Vec::new();
+    let mut missing = Vec::new();
     for folder in listed {
         let real = folder.canonicalize();
         match real.and_then(|real| Ok((identity(&real)?, real))) {
             Ok((this, _)) if found.iter().any(|(other, _)| *other == this) => {}
             Ok(new) => found.push(new),
-            Err(e) => note(&format!(
-                "{} is no project until the daemon starts again: {e}",
-                printable(&folder.to_string_lossy())
-            )),
+            Err(e) => missing.push((folder.clone(), e)),
         }
     }
     let parts: Vec<_> = found.iter().map(|(_, path)| parts(path, home)).collect();
     let paths = found.into_iter().map(|(_, path)| path);
     let named = names(&parts).into_iter().zip(paths);
-    named.map(|(name, path)| Project { name, path }).collect()
+    let projects = named.map(|(name, path)| Project { name, path }).collect();
+    (projects, missing)
 }
 
-fn identity(folder: &Path) -> std::io::Result<Identity> {
+fn identity(folder: &Path) -> io::Result<Identity> {
     Ok(Identity::from(&std::fs::metadata(folder)?))
 }
 

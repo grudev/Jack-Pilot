@@ -19,7 +19,8 @@ use tokio::signal::unix::{signal, SignalKind};
 
 use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Socket};
 use crate::control;
-use crate::jack::guard;
+use crate::doctor;
+use crate::jack::{guard, launch};
 use crate::net::{Entrance, Options};
 use crate::own_log;
 use crate::pair;
@@ -73,6 +74,14 @@ enum Command {
         #[command(flatten)]
         state: StateDir,
     },
+    /// Report every step of the setup, what needs attention and what to do next. It changes nothing.
+    Doctor {
+        /// For programs
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        state: StateDir,
+    },
     /// Jack runs this before every tool call; people never do.
     #[command(hide = true)]
     Guard {
@@ -101,6 +110,7 @@ pub fn main() -> ExitCode {
         Command::Devices { state } => state.dir().and_then(|dir| devices(&dir)),
         Command::Revoke { device, state } => revoke(state, device),
         Command::Pair { state } => pair(state),
+        Command::Doctor { json, state } => state.dir().and_then(|dir| doctor(dir, json)),
         Command::Guard { git } => return guard::run(&git),
     };
     match result {
@@ -148,7 +158,7 @@ fn run(dir: &Path) -> Result<()> {
         manager.clean_logs(state.config());
         let handler = move |connection| control::handle(connection, manager.clone());
         let entrance = Entrance::open(&state, Options::new(state.config(), handler)).await?;
-        let admin = Admin::open(socket, &state, entrance.live())?;
+        let admin = Admin::open(socket, &state, entrance.live(), entrance.listening())?;
         let listening = entrance.listening().borrow().clone();
         let addrs: Vec<_> = listening.iter().map(ToString::to_string).collect();
         let line = if addrs.is_empty() {
@@ -171,13 +181,17 @@ fn run(dir: &Path) -> Result<()> {
     ended
 }
 
+/// It succeeds whenever the report was written, whatever is in it.
+fn doctor(dir: PathBuf, json: bool) -> Result<()> {
+    let report = doctor::report(&mut doctor::Setup::real(dir)?);
+    let text = if json { report.json()? } else { report.text() };
+    writeln!(io::stdout(), "{}", text.trim_end()).context("cannot write the report")
+}
+
 /// A daemon that launchd started has none of them. Only the names are written, never a value.
 fn say_missing_model_settings() {
-    let needed = ["JACK_BASE_URL", "JACK_MODEL"];
-    let missing: Vec<_> = needed
-        .into_iter()
-        .filter(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
-        .collect();
+    let env: Vec<_> = std::env::vars_os().collect();
+    let missing = launch::missing_model_settings(&env);
     if !missing.is_empty() {
         let _ = writeln!(
             io::stderr(),

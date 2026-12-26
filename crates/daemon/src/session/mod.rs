@@ -23,6 +23,8 @@ mod serve;
 mod tests;
 
 use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use jack_pilot_proto::wire::error_code;
 
@@ -35,6 +37,23 @@ pub use process::{End, State, Times};
 pub use serve::serve;
 
 use crate::jack::version;
+
+/// The listed folders that are there, each with the name that a phone gets and its real path. And those
+/// that are not, with why. For code that only looks: see `project.rs`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn find_projects(
+    listed: &[PathBuf],
+    home: Option<&Path>,
+) -> (Vec<(String, PathBuf)>, Vec<(PathBuf, io::Error)>) {
+    let (found, missing) = project::find(listed, home);
+    let found = found.into_iter().map(|p| (p.name, p.path)).collect();
+    (found, missing)
+}
+
+/// Whether Jack trusts the folder with this real path, as it is checked before a session starts.
+pub(crate) fn is_trusted(real: &Path, home: &Path) -> bool {
+    folder::check_trust(real, &folder::jack_config(home)).is_ok()
+}
 
 /// Why something was refused, for code that answers a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -86,19 +86,32 @@ impl Launch {
     }
 }
 
+/// The names of the model settings that are missing, empty or only spaces in `env`.
+pub(crate) fn missing_model_settings(env: &[(OsString, OsString)]) -> Vec<&'static str> {
+    let set = |name: &&str| {
+        env.iter()
+            .any(|(k, v)| k == name && !v.to_string_lossy().trim().is_empty())
+    };
+    MODEL.into_iter().filter(|name| !set(name)).collect()
+}
+
+/// Asks Jack for its version and nothing else: no update, and no settings of a project.
+pub(crate) fn version_command(jack: &Path) -> Command {
+    let mut command = Command::new(jack);
+    command
+        .arg("--version")
+        .current_dir("/")
+        .env("JACK_AUTO_UPDATE", "0");
+    command
+}
+
 /// Builds the launch and proves that the guard works. `inherited` is the environment Jack will get.
 pub fn prepare(
     request: &Request<'_>,
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Result<Launch> {
     let mut env: Vec<(OsString, OsString)> = inherited.into_iter().collect();
-    let missing: Vec<&str> = MODEL
-        .into_iter()
-        .filter(|name| {
-            !env.iter()
-                .any(|(k, v)| k == name && !v.to_string_lossy().trim().is_empty())
-        })
-        .collect();
+    let missing = missing_model_settings(&env);
     ensure!(
         missing.is_empty(),
         "Jack has no model configured: {} not set for the daemon",
@@ -340,10 +353,21 @@ fn unstartable(servers: &[Value], path: Option<&OsString>, folder: &Path) -> Vec
 /// Runs a short command in its own process group, which is gone when this returns. What it writes to
 /// `stderr` is in the output if that is a pipe.
 pub(super) fn run(
+    command: Command,
+    input: &[u8],
+    limit: Duration,
+    stderr: Stdio,
+) -> Result<Output> {
+    run_keeping(command, input, limit, stderr, u64::MAX)
+}
+
+/// [`run`] that keeps at most `most` bytes of each output. The rest is read and dropped.
+pub(crate) fn run_keeping(
     mut command: Command,
     input: &[u8],
     limit: Duration,
     stderr: Stdio,
+    most: u64,
 ) -> Result<Output> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
@@ -360,8 +384,8 @@ pub(super) fn run(
             // It may exit without reading.
             let _ = stdin.take().map(|mut s| s.write_all(input));
         });
-        let stdout = scope.spawn(move || read_all(stdout));
-        let stderr = scope.spawn(move || read_all(stderr));
+        let stdout = scope.spawn(move || read_all(stdout, most));
+        let stderr = scope.spawn(move || read_all(stderr, most));
         let deadline = Instant::now() + limit;
         let status = loop {
             match child.try_wait() {
@@ -389,8 +413,12 @@ pub(super) fn run(
     })
 }
 
-fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
+fn read_all(pipe: Option<impl Read>, most: u64) -> Vec<u8> {
     let mut all = Vec::new();
-    let _ = pipe.map(|mut p| p.read_to_end(&mut all));
+    if let Some(mut pipe) = pipe {
+        let _ = (&mut pipe).take(most).read_to_end(&mut all);
+        // So that it never stands still with a full pipe.
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+    }
     all
 }

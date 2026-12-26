@@ -5,7 +5,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,6 +16,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use crate::admin;
 use crate::cli::find_jack_in;
+use crate::jack::launch;
 use crate::state::State;
 
 /// The label of the daemon that people use.
@@ -27,6 +28,8 @@ const LAUNCHCTL: &str = "/bin/launchctl";
 const PLUTIL: &str = "/usr/bin/plutil";
 /// For one call of one of the two.
 const CALL_TIME: Duration = Duration::from_secs(30);
+/// Of what one of the two prints.
+const MOST_SAID: u64 = 1 << 20;
 /// For launchd to forget a job and for its process to end. It kills one that takes too long.
 const STOP_TIME: Duration = Duration::from_secs(40);
 /// For a new program to answer.
@@ -251,7 +254,12 @@ impl Agent {
     }
 
     pub fn status(&self) -> Result<Status> {
-        Ok(match self.loaded()? {
+        self.status_with(Path::new(LAUNCHCTL), CALL_TIME)
+    }
+
+    /// [`Self::status`] for who must not wait long: `launchctl` gets at most `limit` for each call.
+    pub(crate) fn status_with(&self, launchctl: &Path, limit: Duration) -> Result<Status> {
+        Ok(match self.loaded_with(launchctl, limit)? {
             Some((_, job)) => match job.pid {
                 Some(pid) => Status::Running { pid },
                 None => Status::NotRunning {
@@ -394,10 +402,14 @@ impl Agent {
     /// Where launchd has the label, if it has it. Both domains, so that no other call needs to know which
     /// session the agent was installed for.
     fn loaded(&self) -> Result<Option<(String, Job)>> {
+        self.loaded_with(Path::new(LAUNCHCTL), CALL_TIME)
+    }
+
+    fn loaded_with(&self, launchctl: &Path, limit: Duration) -> Result<Option<(String, Job)>> {
         self.plist_path()?;
         for session in [Session::Screen, Session::Background] {
             let target = format!("{}/{}", domain(session), self.label);
-            if let Some(job) = job_at(&target)? {
+            if let Some(job) = job_at_with(launchctl, &target, limit)? {
                 return Ok(Some((target, job)));
             }
         }
@@ -579,7 +591,11 @@ fn is_alive(pid: u32) -> bool {
 
 /// `None` if launchd does not know `target`.
 fn job_at(target: &str) -> Result<Option<Job>> {
-    let out = call(LAUNCHCTL, &["print".as_ref(), target.as_ref()])?;
+    job_at_with(Path::new(LAUNCHCTL), target, CALL_TIME)
+}
+
+fn job_at_with(launchctl: &Path, target: &str, limit: Duration) -> Result<Option<Job>> {
+    let out = call_within(launchctl, &["print".as_ref(), target.as_ref()], limit)?;
     match out.code {
         Some(0) => {}
         Some(code) if UNKNOWN.contains(&code) => return Ok(None),
@@ -639,37 +655,19 @@ struct Output {
 
 /// Runs a program of the system, with a time limit.
 fn call(program: &str, args: &[&OsStr]) -> Result<Output> {
-    let failed = || format!("cannot run {program}");
+    call_within(Path::new(program), args, CALL_TIME)
+}
+
+fn call_within(program: &Path, args: &[&OsStr], limit: Duration) -> Result<Output> {
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null());
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().with_context(failed)?;
-    // Read while it runs, so that it cannot stand still with a full pipe.
-    let read = |mut from: Box<dyn Read + Send>| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = from.read_to_end(&mut bytes);
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    };
-    let stdout = read(Box::new(child.stdout.take().with_context(failed)?));
-    let stderr = read(Box::new(child.stderr.take().with_context(failed)?));
-    let deadline = Instant::now() + CALL_TIME;
-    let status = loop {
-        if let Some(status) = child.try_wait().with_context(failed)? {
-            break status;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("{program} does not end");
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
+    command.args(args);
+    // What it started ends with it, so that nothing keeps the pipes open.
+    let out = launch::run_keeping(command, b"", limit, Stdio::piped(), MOST_SAID)?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     Ok(Output {
-        code: status.code(),
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        code: out.status.code(),
+        stdout: text(&out.stdout),
+        stderr: text(&out.stderr),
     })
 }
 

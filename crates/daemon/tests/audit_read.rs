@@ -216,6 +216,59 @@ async fn audit_pages_of_1000_entries_have_no_gap_and_no_repeat() {
     assert_eq!(count(phone.page(None, Some(0)).await), 1);
 }
 
+/// A prompt whose line in the log has so many bytes, its end included.
+fn prompt_line_of(bytes: usize, mark: char) -> (String, String) {
+    let empty = prompt("").len();
+    let text = mark.to_string().repeat(bytes - empty);
+    let line = prompt(&text);
+    assert_eq!(line.len(), bytes);
+    (line, text)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_lines_at_the_edge_of_a_block() {
+    // The daemon looks for the start of a line in blocks of this size, from the end backwards.
+    const BLOCK: usize = 64 << 10;
+    let mut lines = String::new();
+    let mut written = Vec::new();
+    // Each length behind a short line and behind a long one.
+    let lengths = [
+        200,
+        BLOCK - 1,
+        200,
+        BLOCK,
+        200,
+        BLOCK + 1,
+        BLOCK,
+        BLOCK - 1,
+        BLOCK + 1,
+        200,
+    ];
+    for (length, mark) in lengths.into_iter().zip('a'..) {
+        let (line, text) = prompt_line_of(length, mark);
+        lines += &line;
+        written.push(text);
+    }
+    written.reverse();
+    let (setup, keys) = setup(&["Phone"], lines.as_bytes()).await;
+    let mut phone = Client::control(&setup, &keys[0]).await;
+    let expected = ids(&setup);
+
+    let (all, _) = phone.all(Some(1)).await;
+    let got: Vec<_> = all.iter().map(id_of).collect();
+    assert_eq!(got, expected);
+    let texts: Vec<_> = all.iter().filter_map(|e| e["text"].as_str()).collect();
+    assert_eq!(texts.len(), written.len());
+    for (entry, (got, written)) in texts.iter().zip(&written).enumerate() {
+        assert!(
+            got == written,
+            "entry {entry}: {} bytes of {}",
+            got.len(),
+            written.len()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_pages_stay_right_while_entries_are_written() {
     let lines: String = (0..60).map(|n| prompt(&numbered(n))).collect();

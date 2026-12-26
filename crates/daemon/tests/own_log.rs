@@ -328,7 +328,7 @@ fn run_names_the_model_settings_that_are_missing() {
     const URL: &str = "http://192.0.2.10/invented-url";
     const MODEL: &str = "invented-model";
     const KEY: &str = "invented-key";
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (&[], &["JACK_BASE_URL", "JACK_MODEL"]),
         (
             &[("JACK_BASE_URL", URL), ("JACK_MODEL", "")],
@@ -339,6 +339,11 @@ fn run_names_the_model_settings_that_are_missing() {
             &["JACK_BASE_URL"],
         ),
         (&[("JACK_BASE_URL", URL), ("JACK_MODEL", MODEL)], &[]),
+        // Only spaces are no value, as for the start of a session.
+        (
+            &[("JACK_BASE_URL", "  "), ("JACK_MODEL", MODEL)],
+            &["JACK_BASE_URL"],
+        ),
     ];
     for (set, missing) in cases {
         let dir = state_folder();
@@ -364,5 +369,36 @@ fn run_names_the_model_settings_that_are_missing() {
                 "{out}{errors}"
             );
         }
+    }
+}
+
+#[test]
+fn own_log_a_copy_left_by_a_killed_daemon_is_removed() {
+    let dir = state_folder();
+    // What a daemon leaves that is killed while it cuts its log, and names that only look like it.
+    let left = dir.path().join("daemon.log.1.tmp4294967");
+    let kept = [
+        "daemon.log.1",
+        "daemon.log.tmp4242",
+        "daemon.log.2.tmp4242",
+        "daemon.log.1.tmp",
+        "daemon.log.1.tmp42x",
+        "daemon.log.1.tmp42.old",
+        "old.daemon.log.1.tmp42",
+    ]
+    .map(|name| dir.path().join(name));
+    for file in kept.iter().chain([&left]) {
+        std::fs::write(file, "half").unwrap();
+    }
+    let out = dir.path().join("out");
+    let mut command = run(dir.path());
+    command.stdout(File::create(&out).unwrap());
+    command.stderr(Stdio::null());
+    let mut daemon = Running(command.spawn().unwrap());
+    until("it is up", || read(&out).contains(UP));
+    daemon.stop();
+    assert!(!left.exists());
+    for file in kept {
+        assert_eq!(read(&file), "half", "{}", file.display());
     }
 }

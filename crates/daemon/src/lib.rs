@@ -3,9 +3,11 @@
 mod admin;
 pub mod audit;
 mod awake;
+mod checks;
 pub mod cli;
 mod control;
 pub mod devices;
+pub mod doctor;
 pub mod jack;
 pub mod net;
 pub mod own_log;

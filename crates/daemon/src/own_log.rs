@@ -17,7 +17,7 @@ use anyhow::{ensure, Context, Result};
 use crate::service::launchd::LOG;
 
 /// Beside the log, what was last in it before it was emptied.
-const OLD: &str = "daemon.log.1";
+pub(crate) const OLD: &str = "daemon.log.1";
 /// How often `run` looks at the size.
 pub const EVERY: Duration = Duration::from_secs(60);
 
@@ -63,7 +63,8 @@ pub fn trim(file: &File, dir: &Path, limits: Limits) -> Result<bool> {
     let old = dir.join(OLD);
     let fresh = dir.join(format!("{OLD}.tmp{}", std::process::id()));
     let failed = || format!("cannot write {}", old.display());
-    // What a daemon that was killed here may have left.
+    // Only an earlier process with the same number can have left this name. What others left is removed when
+    // the state is opened.
     let _ = std::fs::remove_file(&fresh);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);
