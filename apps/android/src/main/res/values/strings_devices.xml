@@ -1,4 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="devices_title">Devices</string>
+    <string name="devices_asking">Asking your Mac…</string>
+
+    <string name="devices_this_phone">This phone</string>
+    <string name="devices_connected">Connected now</string>
+    <string name="devices_paired">Paired %1$s</string>
+    <string name="devices_last_connected">Last connected %1$s</string>
+    <string name="devices_never_connected">Never connected</string>
+    <string name="devices_removing">Removing…</string>
+
+    <string name="devices_lost_phone">Lost a phone? Remove it here at once. Then ask your VPN’s administrator to remove its access, and switch off its account on your push server.</string>
+
+    <string name="devices_remove_title">Remove “%1$s”?</string>
+    <string name="devices_remove_text">Its connections close at once. Its sessions go on.</string>
+    <string name="devices_remove_this_phone">This phone will be removed. To use it with your Mac again, you have to pair it again, at the Mac.</string>
+    <string name="devices_remove">Remove</string>
+    <string name="devices_screen_lock">Set a screen lock on this phone first.</string>
+    <string name="devices_unlock_title">Remove “%1$s”</string>
+
+    <string name="devices_gone_already">This device was removed already.</string>
+    <string name="devices_not_sent">There’s no connection to your Mac. Nothing was sent.</string>
+    <string name="devices_unknown">The connection broke. Asking your Mac what happened…</string>
+    <string name="devices_unknown_there">The connection broke. %1$s is still on your Mac’s list.</string>
+    <string name="devices_unknown_gone">The connection broke. %1$s is no longer on your Mac’s list.</string>
 </resources>
