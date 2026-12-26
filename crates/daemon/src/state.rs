@@ -296,38 +296,32 @@ impl Folder {
     /// Open a file to read it and to add to its end, creating it on first use.
     pub(crate) fn open_to_append(&self, name: &str) -> Result<File> {
         let path = self.path_of(name);
-        let file = match checked(self.open_here(name, 0), &path)? {
+        let flags = libc::O_RDWR | libc::O_APPEND;
+        let file = match checked(self.open_here(name, flags), &path)? {
             Some(file) => file,
             None => {
-                let new = self.open_here(name, libc::O_CREAT | libc::O_EXCL);
+                let new = self.open_here(name, flags | libc::O_CREAT | libc::O_EXCL);
                 let file = checked(new, &path)?
                     .with_context(|| format!("cannot create {}", path.display()))?;
                 self.sync()?;
                 file
             }
         };
-        let meta = file.metadata()?;
-        ensure!(meta.is_file(), "{} is not a regular file", path.display());
-        // Under a second name it could be read or changed where nobody looks for it.
-        ensure!(
-            meta.nlink() == 1,
-            "{} has {} hard links, and only one is allowed",
-            path.display(),
-            meta.nlink()
-        );
-        Ok(file)
+        only_one_file(file, &path)
     }
 
+    /// Open a file only to read it, with the checks of [`Self::open_to_append`]. It is not created.
+    pub(crate) fn open_to_read(&self, name: &str) -> Result<File> {
+        let path = self.path_of(name);
+        let file = checked(self.open_here(name, libc::O_RDONLY), &path)?;
+        let file = file.with_context(|| format!("there is no {}", path.display()))?;
+        only_one_file(file, &path)
+    }
     /// Looks in the folder that is locked, even if another one has taken its path since. The checks
     /// compare with the path, so then they refuse.
     fn open_here(&self, name: &str, flags: i32) -> io::Result<File> {
         let name = CString::new(name)?;
-        let flags = flags
-            | libc::O_RDWR
-            | libc::O_APPEND
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC;
+        let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         let mode: libc::c_uint = 0o600;
         // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
         let fd = unsafe { libc::openat(self.handle.as_raw_fd(), name.as_ptr(), flags, mode) };
@@ -429,6 +423,19 @@ impl Folder {
         }
         Ok(())
     }
+}
+
+fn only_one_file(file: File, path: &Path) -> Result<File> {
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    // Under a second name it could be read or changed where nobody looks for it.
+    ensure!(
+        meta.nlink() == 1,
+        "{} has {} hard links, and only one is allowed",
+        path.display(),
+        meta.nlink()
+    );
+    Ok(file)
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {

@@ -74,6 +74,59 @@ class SamplesTest {
         ),
     )
 
+    private val auditSession = AuditSession("s-0001", "login-fix")
+
+    private val auditPhone = AuditDevice("My Android", phoneKey)
+
+    /** One entry for each set of fields. */
+    private val auditEntries = listOf(
+        AuditEntry(
+            id = 1800,
+            ts = 1_700_000_500_000,
+            action = "prompt",
+            by = auditPhone,
+            session = auditSession,
+            text = "Fix the login test.\nThen run it.",
+        ),
+        AuditEntry(
+            id = 1500,
+            ts = 1_700_000_400_000,
+            action = "renamed",
+            by = auditPhone,
+            session = auditSession,
+            newName = "login",
+        ),
+        AuditEntry(
+            id = 1200,
+            ts = 1_700_000_300_000,
+            action = "revoked",
+            by = auditPhone,
+            device = AuditDevice("My tablet", tabletKey),
+        ),
+        AuditEntry(
+            id = 900,
+            ts = 1_700_000_200_000,
+            action = "pairing_refused",
+            by = AuditDevice(null, key(9)),
+            reason = "The code has expired.",
+        ),
+        AuditEntry(
+            id = 600,
+            ts = 1_700_000_100_000,
+            action = "refused_keys_left_out",
+            count = 12,
+            last = "0909-0909-0909-0909",
+        ),
+        AuditEntry(
+            id = 450,
+            ts = 1_700_000_050_000,
+            action = "from_the_future",
+            by = auditPhone,
+            session = auditSession,
+        ),
+        AuditEntry(id = 300, ts = 0, action = "unreadable"),
+    )
+
     private val pairRequest = PairRequest(PROTO, "AgICAgICAgICAgICAgICAg", "My Android")
 
     private val pairReplies: Samples<PairReply> = mapOf(
@@ -98,6 +151,9 @@ class SamplesTest {
         "control_request.resume_session.json" to request(7, ControlOp.ResumeSession("s-0001")),
         "control_request.list_devices.json" to request(10, ControlOp.ListDevices),
         "control_request.revoke_device.json" to request(11, ControlOp.RevokeDevice(tabletKey)),
+        "control_request.list_audit.json" to
+            request(13, ControlOp.ListAudit(before = 300, limit = 20)),
+        "control_request.list_audit.newest.json" to request(14, ControlOp.ListAudit()),
         "control_request.unknown.json" to
             unknown("""{"id": 8, "op": "from_the_future", "detail": "example"}""", requestId = 8),
     )
@@ -118,6 +174,14 @@ class SamplesTest {
         "control_reply.resumed.json" to reply(7, ControlResult.Resumed(session)),
         "control_reply.devices.json" to reply(10, ControlResult.Devices(devices)),
         "control_reply.revoked.json" to reply(11, ControlResult.Revoked),
+        "control_reply.audit.json" to reply(14, ControlResult.Audit(auditEntries, next = 300)),
+        "control_reply.audit.last.json" to reply(
+            13,
+            ControlResult.Audit(
+                listOf(AuditEntry(id = 0, ts = 1_700_000_000_000, action = "log_created")),
+                next = null,
+            ),
+        ),
         "control_reply.error.no_such_device.json" to
             reply(12, ControlResult.Error(ErrorCode.NO_SUCH_DEVICE, "There is no such device.")),
         "control_reply.error.json" to reply(
@@ -350,6 +414,18 @@ class SamplesTest {
         )
         checkAll(replies, ControlMessage::decode)
         assertEquals("0404-0404-0404-0404", tabletKey.short)
+    }
+
+    @Test
+    fun audit_messages_match_the_samples() {
+        fun <T> Samples<T>.of(vararg names: String): Samples<T> = names.associateWith { getValue(it) }
+        val requests = controlRequests.of(
+            "control_request.list_audit.json",
+            "control_request.list_audit.newest.json",
+        )
+        checkAll(requests, ControlRequest::decode)
+        val replies = controlMessages.of("control_reply.audit.json", "control_reply.audit.last.json")
+        checkAll(replies, ControlMessage::decode)
     }
 
     /** The classes that a message of this type can have. The compiler lists them in the class file. */

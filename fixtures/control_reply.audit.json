@@ -1,0 +1,82 @@
+{
+  "id": 14,
+  "result": "audit",
+  "entries": [
+    {
+      "id": 1800,
+      "ts": 1700000500000,
+      "action": "prompt",
+      "by": {
+        "name": "My Android",
+        "fingerprint": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+      },
+      "session": {
+        "id": "s-0001",
+        "name": "login-fix"
+      },
+      "text": "Fix the login test.\nThen run it."
+    },
+    {
+      "id": 1500,
+      "ts": 1700000400000,
+      "action": "renamed",
+      "by": {
+        "name": "My Android",
+        "fingerprint": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+      },
+      "session": {
+        "id": "s-0001",
+        "name": "login-fix"
+      },
+      "new_name": "login"
+    },
+    {
+      "id": 1200,
+      "ts": 1700000300000,
+      "action": "revoked",
+      "by": {
+        "name": "My Android",
+        "fingerprint": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+      },
+      "device": {
+        "name": "My tablet",
+        "fingerprint": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+      }
+    },
+    {
+      "id": 900,
+      "ts": 1700000200000,
+      "action": "pairing_refused",
+      "by": {
+        "fingerprint": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"
+      },
+      "reason": "The code has expired."
+    },
+    {
+      "id": 600,
+      "ts": 1700000100000,
+      "action": "refused_keys_left_out",
+      "count": 12,
+      "last": "0909-0909-0909-0909"
+    },
+    {
+      "id": 450,
+      "ts": 1700000050000,
+      "action": "from_the_future",
+      "by": {
+        "name": "My Android",
+        "fingerprint": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+      },
+      "session": {
+        "id": "s-0001",
+        "name": "login-fix"
+      }
+    },
+    {
+      "id": 300,
+      "ts": 0,
+      "action": "unreadable"
+    }
+  ],
+  "next": 300
+}

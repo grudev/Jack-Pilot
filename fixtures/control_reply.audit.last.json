@@ -1,0 +1,11 @@
+{
+  "id": 13,
+  "result": "audit",
+  "entries": [
+    {
+      "id": 0,
+      "ts": 1700000000000,
+      "action": "log_created"
+    }
+  ]
+}

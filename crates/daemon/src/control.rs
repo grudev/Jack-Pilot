@@ -1,5 +1,5 @@
 //! What clients ask for on a control connection: the projects, to list, start, resume, name and stop
-//! sessions, and to list and revoke devices.
+//! sessions, to list and revoke devices, and to read the audit log.
 //!
 //! What changes something is in the audit log first, with the device that asked. If that fails, it does not
 //! happen. A client names a project by a name from the list and a session by its id, and never a path.
@@ -259,6 +259,7 @@ async fn carry_out(
         ControlOp::RevokeDevice { fingerprint } => {
             revoke(id, fingerprint, manager, device, here).await
         }
+        ControlOp::ListAudit { before, limit } => list_audit(manager, before, limit).await,
     }
 }
 
@@ -274,6 +275,29 @@ fn list_devices(asking: &Device, here: &Here) -> ControlResult {
     };
     let devices = here.devices.list().into_iter().map(about).collect();
     ControlResult::Devices { devices }
+}
+
+/// Reading is not an action, so it is not recorded. Any paired device may, as it may list devices.
+async fn list_audit(
+    manager: &Manager,
+    before: Option<u64>,
+    limit: Option<u64>,
+) -> Result<ControlResult, Error> {
+    let audit = manager.audit().clone();
+    let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
+    let page = blocking(move || Ok(audit.page(before, limit))).await?;
+    Ok(match page {
+        Ok(Some(audit::Page { entries, next })) => ControlResult::Audit { entries, next },
+        Ok(None) => {
+            let what = "the audit log is another one now; load it again";
+            error(error_code::BAD_FRAME, what)
+        }
+        // The path is only for the log on this Mac.
+        Err(e) => {
+            note(&printable(&format!("{e:#}")));
+            error(error_code::BUSY, "the Mac cannot read the audit log now")
+        }
+    })
 }
 
 /// Until there are roles, any paired device may do this, so a stolen phone could revoke the others:

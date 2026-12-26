@@ -67,6 +67,16 @@ sealed interface ControlOp {
      */
     data class RevokeDevice(val fingerprint: Fingerprint) : ControlOp
 
+    /**
+     * Read the audit log, newest first, in pages. Any paired device may, and nothing changes it.
+     *
+     * @property before the `next` of the page before this one. Without it, the page begins with the
+     * newest entry. A number that only the daemon understands.
+     * @property limit the most entries in the page: 1 to 100, and 50 without it. A page can have fewer
+     * and still not be the last.
+     */
+    data class ListAudit(val before: Long? = null, val limit: Long? = null) : ControlOp
+
     companion object {
         internal fun read(fields: Fields, name: String): ControlOp? = with(fields) {
             when (name) {
@@ -78,6 +88,7 @@ sealed interface ControlOp {
                 "resume_session" -> ResumeSession(text("session"))
                 "list_devices" -> ListDevices
                 "revoke_device" -> RevokeDevice(fingerprint())
+                "list_audit" -> ListAudit(optionalNumber("before"), optionalNumber("limit"))
                 else -> null
             }
         }
@@ -110,6 +121,11 @@ private fun ControlOp.write(json: JsonObjectBuilder) = with(json) {
         is ControlOp.RevokeDevice -> {
             put("op", "revoke_device")
             put("fingerprint", op.fingerprint.toString())
+        }
+        is ControlOp.ListAudit -> {
+            put("op", "list_audit")
+            op.before?.let { put("before", it) }
+            op.limit?.let { put("limit", it) }
         }
     }
 }
@@ -215,6 +231,13 @@ sealed interface ControlResult {
     /** If this phone revoked itself, this is the last message, or only the connection closes. */
     data object Revoked : ControlResult
 
+    /**
+     * A page of the audit log, newest first.
+     *
+     * @property next what to send as `before` for the page after this one. Null at the end of the log.
+     */
+    data class Audit(val entries: List<AuditEntry>, val next: Long?) : ControlResult
+
     /** See [ErrorCode]. */
     data class Error(val code: String, val message: String) : ControlResult
 
@@ -229,6 +252,7 @@ sealed interface ControlResult {
                 "stopped" -> Stopped
                 "devices" -> Devices(innerList("devices", DeviceInfo::read))
                 "revoked" -> Revoked
+                "audit" -> Audit(innerList("entries", AuditEntry::read), optionalNumber("next"))
                 "error" -> Error(text("code"), text("message"))
                 else -> null
             }
@@ -264,6 +288,11 @@ private fun ControlResult.write(json: JsonObjectBuilder) = with(json) {
             put("devices", buildJsonArray { result.devices.forEach { add(it.toJson()) } })
         }
         ControlResult.Revoked -> put("result", "revoked")
+        is ControlResult.Audit -> {
+            put("result", "audit")
+            put("entries", buildJsonArray { result.entries.forEach { add(it.toJson()) } })
+            result.next?.let { put("next", it) }
+        }
         is ControlResult.Error -> {
             put("result", "error")
             put("code", result.code)
@@ -345,6 +374,93 @@ data class DeviceInfo(
                 connected = flag("connected"),
                 thisDevice = flag("this_device"),
             )
+        }
+    }
+}
+
+/**
+ * One entry of the audit log. It says that something was about to happen, not that it worked. Which of
+ * the optional fields it has depends on [action]. The daemon has made invisible and direction-changing
+ * characters in its texts visible.
+ *
+ * @property id unique, and larger for a newer entry
+ * @property ts milliseconds since the Unix epoch. 0 for `unreadable`
+ * @property action the list is open: show one you don't know with its name
+ * @property by the device that did it. Null means at the Mac itself, except for `unreadable`
+ * @property device the device that was revoked
+ * @property text the prompt
+ * @property last the short form of the key of the last device that is counted in [count]
+ */
+data class AuditEntry(
+    val id: Long,
+    val ts: Long,
+    val action: String,
+    val by: AuditDevice? = null,
+    val session: AuditSession? = null,
+    val device: AuditDevice? = null,
+    val text: String? = null,
+    val newName: String? = null,
+    val reason: String? = null,
+    val count: Long? = null,
+    val last: String? = null,
+) : WireMessage {
+    override fun toJson(): JsonObject = buildJsonObject {
+        put("id", id)
+        put("ts", ts)
+        put("action", action)
+        by?.let { put("by", it.toJson()) }
+        session?.let { put("session", it.toJson()) }
+        device?.let { put("device", it.toJson()) }
+        text?.let { put("text", it) }
+        newName?.let { put("new_name", it) }
+        reason?.let { put("reason", it) }
+        count?.let { put("count", it) }
+        last?.let { put("last", it) }
+    }
+
+    companion object {
+        internal fun read(fields: Fields) = with(fields) {
+            AuditEntry(
+                id = number("id"),
+                ts = number("ts"),
+                action = text("action"),
+                by = if (has("by")) inner("by", AuditDevice::read) else null,
+                session = if (has("session")) inner("session", AuditSession::read) else null,
+                device = if (has("device")) inner("device", AuditDevice::read) else null,
+                text = optionalText("text"),
+                newName = optionalText("new_name"),
+                reason = optionalText("reason"),
+                count = optionalNumber("count"),
+                last = optionalText("last"),
+            )
+        }
+    }
+}
+
+/** A device in an [AuditEntry]. It has no [name] if it was refused before it said one. */
+data class AuditDevice(val name: String?, val fingerprint: Fingerprint) : WireMessage {
+    override fun toJson(): JsonObject = buildJsonObject {
+        name?.let { put("name", it) }
+        put("fingerprint", fingerprint.toString())
+    }
+
+    companion object {
+        internal fun read(fields: Fields) = with(fields) {
+            AuditDevice(name = optionalText("name"), fingerprint = fingerprint())
+        }
+    }
+}
+
+/** A session in an [AuditEntry], with the name it had then. */
+data class AuditSession(val id: String, val name: String) : WireMessage {
+    override fun toJson(): JsonObject = buildJsonObject {
+        put("id", id)
+        put("name", name)
+    }
+
+    companion object {
+        internal fun read(fields: Fields) = with(fields) {
+            AuditSession(id = text("id"), name = text("name"))
         }
     }
 }
