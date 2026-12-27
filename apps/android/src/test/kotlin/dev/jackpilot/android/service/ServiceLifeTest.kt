@@ -521,6 +521,29 @@ class ServiceLifeTest {
         assertNull(questions.refused)
     }
 
+    /** The first session begins before the question, so the notification is there too early. */
+    @Test
+    fun service_a_yes_to_notifications_brings_the_permanent_one() {
+        val phone = connected()
+        phone.isNotificationAllowed = false
+        phone.resumeScreen()
+        phone.request(ControlOp.StartSession("shop-api"))
+        phone.until("active") { phone.isInForeground }
+        assertFalse(phone.isNotificationShown)
+
+        // Android's dialog, with a yes.
+        phone.isNotificationAllowed = true
+        phone.resumeScreen()
+        assertTrue(phone.isNotificationShown)
+
+        // Without a session there is none, whatever comes to the front.
+        phone.until("s1 is stored") { rig.active.values["sessions"] == setOf("s1") }
+        phone.request(ControlOp.StopSession("s1"))
+        phone.until("over") { !phone.isInForeground }
+        phone.resumeScreen()
+        assertFalse(phone.isNotificationShown)
+    }
+
     @Test
     fun service_the_ping_interval_is_at_one_place() {
         val usual = DaemonClient.DEFAULT_PING_INTERVAL
@@ -600,6 +623,7 @@ class ServiceLifeTest {
         }
 
         override fun stay() = mayStay
+        override fun showAgain() = Unit
         override fun leave() = Unit
         override fun end() {
             hasEnded = true

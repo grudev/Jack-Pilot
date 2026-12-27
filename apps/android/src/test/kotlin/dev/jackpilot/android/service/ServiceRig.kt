@@ -124,6 +124,14 @@ class ServiceRig : AutoCloseable {
         @Volatile
         var isInForeground = false
 
+        /** What the user has said to notifications. */
+        @Volatile
+        var isNotificationAllowed = true
+
+        /** The permanent one. As Android does it, one that is not allowed never comes later. */
+        @Volatile
+        var isNotificationShown = false
+
         /** How often it went there. */
         @Volatile
         var stays = 0
@@ -143,12 +151,18 @@ class ServiceRig : AutoCloseable {
 
             override fun stay(): Boolean {
                 isInForeground = true
+                showAgain()
                 stays++
                 return true
             }
 
+            override fun showAgain() {
+                isNotificationShown = isNotificationAllowed
+            }
+
             override fun leave() {
                 isInForeground = false
+                isNotificationShown = false
             }
 
             override fun end() {
@@ -231,6 +245,9 @@ class ServiceRig : AutoCloseable {
             // As the service does it when a screen binds to it, and then the activity.
             if (link == null || needsNewTry(state)) connect()
         }
+
+        /** Also after a question of Android's, which does not close the screen behind it. */
+        fun resumeScreen() = onMain { life.screenResumed() }
 
         fun closeScreen() = onMain { life.screenClosed() }
 

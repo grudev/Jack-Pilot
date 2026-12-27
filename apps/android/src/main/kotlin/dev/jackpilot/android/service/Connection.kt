@@ -52,6 +52,11 @@ object Connection {
 
     fun screenClosed() = OpenScreens.closed()
 
+    /** Call it when an activity comes to the front, also from a question of Android's. */
+    fun screenResumed() {
+        service?.screenResumed()
+    }
+
     /** What [isHeld] says has changed. */
     internal fun holdChanged() {
         service?.settle()

@@ -115,6 +115,8 @@ class ConnectionService : Service() {
         if (link == null && latestStart == null) connect()
     }
 
+    fun screenResumed() = life.screenResumed()
+
     override fun onDestroy() {
         connectivity.unregisterNetworkCallback(networks)
         Connection.service = null
@@ -211,6 +213,8 @@ class ConnectionService : Service() {
             tell(ServiceEvent.NotAllowed)
             false
         }
+
+        override fun showAgain() = notifications.showConnection(Connection.state)
 
         override fun leave() {
             stopForeground(STOP_FOREGROUND_REMOVE)

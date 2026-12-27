@@ -100,6 +100,58 @@ class ActiveSessionsTest {
     }
 
     @Test
+    fun `a second start does not hide one whose answer was lost`() {
+        list()
+        sessions.asked(ControlOp.StartSession("shop-api"))(Answer.Unknown)
+        now += Duration.ofSeconds(20)
+        sessions.asked(ControlOp.StartSession("shop-api"))(
+            Answer.Result(ControlResult.Started(info("s2", true))),
+        )
+        // The Mac has said itself which start this one belongs to.
+        list(info("s2", true))
+        assertEquals(setOf("s2"), ids)
+        assertTrue(sessions.needsList("s2"))
+        list(info("s2", true), info("s1", true))
+        assertEquals(setOf("s1", "s2"), ids)
+        list(info("s2", false), info("s1", true))
+        assertEquals(setOf("s1"), ids)
+        list(info("s2", false), info("s1", false))
+        assertFalse(sessions.isActive)
+        assertTrue(preferences.values.isEmpty())
+    }
+
+    @Test
+    fun `each session that is found settles one lost start`() {
+        list()
+        sessions.asked(ControlOp.StartSession("shop-api"))(Answer.Unknown)
+        now += Duration.ofSeconds(20)
+        sessions.asked(ControlOp.StartSession("shop-api"))(Answer.Unknown)
+        list(info("s1", true))
+        assertEquals(setOf("s1"), ids)
+
+        // Also after a restart of the app, which still waits for the other one.
+        val again = stored()
+        again.asked(ControlOp.ListSessions)(lists(info("s1", false)))
+        assertTrue(again.isActive)
+        again.asked(ControlOp.ListSessions)(lists(info("s1", false), info("s2", true)))
+        assertEquals(setOf("s2"), ids)
+        again.asked(ControlOp.ListSessions)(lists(info("s1", false), info("s2", false)))
+        assertFalse(again.isActive)
+    }
+
+    @Test
+    fun `two lost starts that one list shows are both settled`() {
+        list(info("old", true))
+        sessions.asked(ControlOp.StartSession("shop-api"))(Answer.Unknown)
+        sessions.asked(ControlOp.StartSession("shop-api"))(Answer.Unknown)
+        list(info("old", true), info("s1", true), info("s2", true))
+        assertEquals(setOf("s1", "s2"), ids)
+        list(info("old", true), info("s1", false), info("s2", false))
+        assertFalse(sessions.isActive)
+        assertTrue(preferences.values.isEmpty())
+    }
+
+    @Test
     fun `after a resume without an answer a list decides`() {
         fun lose() = sessions.asked(ControlOp.ResumeSession("s1"))(Answer.Unknown)
         lose()

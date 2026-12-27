@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity() {
         pairing.refresh()
         // Android's settings may have changed.
         questions.look()
+        Connection.screenResumed()
     }
 
     override fun onStop() {

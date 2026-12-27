@@ -20,10 +20,10 @@ import java.time.Duration
  * - One that has ended is forgotten. If somebody else resumes it, this phone has to open it again,
  *   unless its chat is open and hears of it.
  * - One that was stopped and resumed before the Mac was asked again has never ended for this phone.
- * - A start or resume whose answer was lost may run all the same. A list decides: after a start, the
- *   sessions that are new in that project and run are taken for it. The Mac lists a session as
- *   running only when Jack has answered, so a list without it says something only after
- *   [LONGEST_START].
+ * - A start or resume whose answer was lost may run all the same. A list decides: after a start, a
+ *   session that is new in that project and runs is taken for it, unless it is known already, as
+ *   from the answer to another start. The Mac lists a session as running only when Jack has
+ *   answered, so a list without it says something only after [LONGEST_START].
  *
  * They are stored, for when Android ends the process. Main thread only.
  *
@@ -34,12 +34,12 @@ internal class ActiveSessions(
     private val clock: () -> Duration,
 ) {
     /**
-     * Starts whose answer was lost.
+     * A start whose answer was lost.
      *
-     * @property before the sessions that were known when the first of them was asked for
+     * @property before the sessions that were known when it was asked for
      * @property until when a list without a new session says that there is none
      */
-    private class LostStart(val projects: Set<String>, val before: Set<String>, val until: Duration)
+    private class LostStart(val project: String, val before: Set<String>, val until: Duration)
 
     private var mac: Fingerprint? = null
 
@@ -48,7 +48,9 @@ internal class ActiveSessions(
 
     /** Starts and resumes without an answer yet. */
     private val starting = mutableSetOf<Any>()
-    private var lostStart: LostStart? = null
+
+    /** The oldest first. */
+    private val lostStarts = mutableListOf<LostStart>()
 
     /** Those in [running] whose resume got no answer, and until when "stopped" says nothing. */
     private val lostResumes = mutableMapOf<String, Duration>()
@@ -62,14 +64,14 @@ internal class ActiveSessions(
 
     /** Also while the Mac has not answered to a start, which can take more than a minute. */
     val isActive: Boolean
-        get() = running.isNotEmpty() || starting.isNotEmpty() || lostStart != null
+        get() = running.isNotEmpty() || starting.isNotEmpty() || lostStarts.isNotEmpty()
 
     /** Whether one became active while the app was in use, and not only from what was stored. */
     val hasNew: Boolean get() = isNew && running.isNotEmpty()
 
     /** Whether only a list can say how it is. The open chat says it for the session [heard]. */
     fun needsList(heard: String?): Boolean =
-        lostStart != null || running.keys.any { it != heard || it in lostResumes }
+        lostStarts.isNotEmpty() || running.keys.any { it != heard || it in lostResumes }
 
     /** Goes back to what was stored for this Mac. What belongs to another one is forgotten. */
     fun belongTo(mac: Fingerprint) {
@@ -81,8 +83,6 @@ internal class ActiveSessions(
 
         val ids = texts(SESSIONS)
         val resumes = texts(LOST_RESUMES)
-        val projects = texts(LOST_STARTS)
-        val before = texts(BEFORE)
         val isSame = saved[MAC] == mac.toString()
         clear()
         this.mac = mac
@@ -91,7 +91,10 @@ internal class ActiveSessions(
         // The clock may have begun anew, so they get the whole time again.
         val until = clock() + LONGEST_START
         for (id in resumes) if (id in running) lostResumes[id] = until
-        if (projects.isNotEmpty()) lostStart = LostStart(projects, before, until)
+        for (i in saved.keys.indices) {
+            val project = saved[LOST_START + i] as? String ?: break
+            lostStarts += LostStart(project, texts(BEFORE + i), until)
+        }
         store()
     }
 
@@ -99,7 +102,7 @@ internal class ActiveSessions(
         mac = null
         running.clear()
         starting.clear()
-        lostStart = null
+        lostStarts.clear()
         lostResumes.clear()
         listed = emptySet()
         known = emptySet()
@@ -130,12 +133,7 @@ internal class ActiveSessions(
     }
 
     private fun lostStart(project: String, before: Set<String>) {
-        val earlier = lostStart
-        lostStart = LostStart(
-            earlier?.projects.orEmpty() + project,
-            earlier?.before ?: before,
-            clock() + LONGEST_START,
-        )
+        lostStarts += LostStart(project, before, clock() + LONGEST_START)
         store()
     }
 
@@ -191,19 +189,24 @@ internal class ActiveSessions(
         listed = sessions.filter { it.running }.mapTo(HashSet()) { it.session }
         known = sessions.mapTo(HashSet()) { it.session }
         listed.filter { it in lostResumes }.forEach(::runs)
-        findLostStart(sessions, now)
+        findLostStarts(sessions, now)
         end(number) { it !in listed && now >= (lostResumes[it] ?: now) }
     }
 
-    private fun findLostStart(sessions: List<SessionInfo>, now: Duration) {
-        val lost = lostStart ?: return
-        val found = sessions.filter {
-            it.running && it.project in lost.projects && it.session !in lost.before
+    private fun findLostStarts(sessions: List<SessionInfo>, now: Duration) {
+        if (lostStarts.isEmpty()) return
+        val new = sessions.filter { it.running && it.session !in running }
+        val found = mutableSetOf<String>()
+        val taken = mutableSetOf<String>()
+        val isSettled = lostStarts.removeAll { lost ->
+            val mine = new.filter { it.project == lost.project && it.session !in lost.before }
+                .map { it.session }
+            // Which of them it is can't be told, so they all count. But each settles only one start.
+            found += mine
+            mine.any(taken::add) || now >= lost.until
         }
-        if (found.isEmpty() && now < lost.until) return
-        lostStart = null
-        store()
-        found.forEach { runs(it.session) }
+        if (isSettled) store()
+        found.forEach(::runs)
     }
 
     private fun runs(session: String) {
@@ -226,14 +229,13 @@ internal class ActiveSessions(
     private fun store() = preferences.edit {
         clear()
         val mac = mac ?: return@edit
-        val lost = lostStart
-        if (running.isEmpty() && lost == null) return@edit
+        if (running.isEmpty() && lostStarts.isEmpty()) return@edit
         putString(MAC, mac.toString())
         putStringSet(SESSIONS, running.keys.toSet())
         if (lostResumes.isNotEmpty()) putStringSet(LOST_RESUMES, lostResumes.keys.toSet())
-        if (lost != null) {
-            putStringSet(LOST_STARTS, lost.projects)
-            putStringSet(BEFORE, lost.before)
+        lostStarts.forEachIndexed { i, lost ->
+            putString(LOST_START + i, lost.project)
+            putStringSet(BEFORE + i, lost.before)
         }
     }
 
@@ -243,8 +245,10 @@ internal class ActiveSessions(
         private const val MAC = "mac"
         private const val SESSIONS = "sessions"
         private const val LOST_RESUMES = "lost_resumes"
-        private const val LOST_STARTS = "lost_starts"
-        private const val BEFORE = "before"
+
+        /** With a number behind it, as [BEFORE]. */
+        private const val LOST_START = "lost_start_"
+        private const val BEFORE = "before_"
 
         /** Longer than the Mac waits for Jack, with what it does before that. */
         val LONGEST_START: Duration = Duration.ofMinutes(3)

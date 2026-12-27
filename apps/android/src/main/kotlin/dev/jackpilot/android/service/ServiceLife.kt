@@ -25,6 +25,9 @@ internal class ServiceLife(
         /** Goes to the foreground, to live on without a screen. False if Android doesn't allow it. */
         fun stay(): Boolean
 
+        /** Shows the notification of [stay] again. */
+        fun showAgain()
+
         /** Leaves the foreground. From here on only an open screen keeps the service. */
         fun leave()
 
@@ -64,6 +67,14 @@ internal class ServiceLife(
         hasScreen = true
         hasEnded = false
         decide()
+    }
+
+    /**
+     * A screen is in front, maybe with a yes to notifications behind it. Android drops one that came
+     * before the yes, and does not show it later.
+     */
+    fun screenResumed() {
+        if (isStaying) host.showAgain()
     }
 
     fun screenClosed() {
