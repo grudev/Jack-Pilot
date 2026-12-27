@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -88,6 +88,9 @@ enum Command {
         /// Take back what the setup has changed, the newest first
         #[arg(long)]
         undo: bool,
+        /// Keep the change to SSH that the setup has just made: only in a new SSH session from another device
+        #[arg(long, conflicts_with = "undo")]
+        confirm_ssh: bool,
         #[command(flatten)]
         state: StateDir,
     },
@@ -131,7 +134,11 @@ pub fn main() -> ExitCode {
         Command::Devices { state } => state.dir().and_then(|dir| devices(&dir)),
         Command::Revoke { device, state } => revoke(state, device),
         Command::Pair { state } => pair(state),
-        Command::Setup { undo, state } => setup(state, undo),
+        Command::Setup {
+            undo,
+            confirm_ssh,
+            state,
+        } => setup(state, undo, confirm_ssh),
         Command::Doctor { json, state } => state.dir().and_then(|dir| doctor(dir, json)),
         Command::Guard { git, state } => return guard::run(&git, state.as_deref()),
     };
@@ -404,11 +411,14 @@ fn pair(state: StateDir) -> Result<()> {
 }
 
 /// The only place that makes a real [`Place`].
-fn setup(state: StateDir, undo: bool) -> Result<()> {
+fn setup(state: StateDir, undo: bool, confirm_ssh: bool) -> Result<()> {
     // Before anything is read or written.
     check_person(CHANGES_THE_MAC)?;
     end_with_the_terminal();
     let mut place = Place::real(&state.dir()?)?;
+    if confirm_ssh {
+        return setup::confirm_ssh(&mut place);
+    }
     let mut steps = setup::steps();
     if undo {
         setup::undo(&mut place, &mut steps)
@@ -600,7 +610,7 @@ fn is_below_jack(parent: i32) -> Result<bool> {
     bail!("the list of parent processes has no end")
 }
 
-fn parent_and_name(pid: i32) -> Result<(i32, String)> {
+pub(crate) fn parent_and_name(pid: i32) -> Result<(i32, String)> {
     // SAFETY: the struct has only numbers, for which zero is valid.
     let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
     let size = size_of_val(&info) as i32;
@@ -618,6 +628,13 @@ fn parent_and_name(pid: i32) -> Result<(i32, String)> {
 }
 
 fn file_name(pid: i32) -> Result<String> {
+    let program = program_of(pid)?;
+    let name = program.file_name().unwrap_or_default();
+    Ok(name.to_string_lossy().into_owned())
+}
+
+/// The full path of the program that a process runs.
+pub(crate) fn program_of(pid: i32) -> Result<PathBuf> {
     let mut path: [c_char; libc::PROC_PIDPATHINFO_MAXSIZE as usize] =
         [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer is valid for its whole size.
@@ -627,9 +644,47 @@ fn file_name(pid: i32) -> Result<String> {
         let error = io::Error::last_os_error();
         return Err(error).with_context(|| format!("the program of process {pid} is not known"));
     }
-    let path = text(&path);
-    let name = Path::new(&path).file_name().unwrap_or_default();
-    Ok(name.to_string_lossy().into_owned())
+    Ok(text(&path).into())
+}
+
+/// When a process started, by the clock of that moment. This also works for a process of another user, for
+/// which `proc_pidinfo` refuses it.
+pub(crate) fn started(pid: i32) -> Result<SystemTime> {
+    // `struct kinfo_proc` of macOS on 64 bits, which `libc` does not have. It begins with the time: the
+    // seconds in 8 bytes and the microseconds in 4.
+    const SIZE: usize = 648;
+    const PID_AT: usize = 40;
+    let mut info = [0u8; SIZE];
+    let mut size = SIZE;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: both buffers are valid for the sizes that are given, and nothing is written to the system.
+    let result = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            info.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        return Err(error).with_context(|| format!("the start of process {pid} is not known"));
+    }
+    let number = |at: usize| i32::from_ne_bytes([0, 1, 2, 3].map(|i| info[at + i]));
+    // No such process gives a size of zero. Another layout would have another number here.
+    ensure!(
+        size == SIZE && number(PID_AT) == pid,
+        "the start of process {pid} is not known"
+    );
+    let seconds = i64::from_ne_bytes([0, 1, 2, 3, 4, 5, 6, 7].map(|i| info[i]));
+    let (seconds, micros) = (u64::try_from(seconds)?, u32::try_from(number(8))?);
+    ensure!(
+        seconds > 0 && micros < 1_000_000,
+        "the start of process {pid} is not known"
+    );
+    Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, micros * 1000))
 }
 
 /// Up to the first zero byte. A name that fills its place has none.
@@ -665,6 +720,28 @@ mod tests {
         assert_eq!(quoted("A\" wants"), "\"A\\\" wants\"");
         let long = quoted(&"a".repeat(64));
         assert_eq!(long, format!("\"{}…\"", "a".repeat(40)));
+    }
+
+    #[test]
+    fn setup_the_start_of_a_process_is_known_also_for_one_of_root() {
+        // Its own start, as the call says it that only works for processes of the same user.
+        let pid = std::process::id() as i32;
+        // SAFETY: the struct has only numbers, for which zero is valid, and the buffer has its size.
+        let info = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = size_of_val(&info) as i32;
+            let buffer = (&raw mut info).cast();
+            let filled = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, buffer, size);
+            assert_eq!(filled, size);
+            info
+        };
+        let own = Duration::new(info.pbi_start_tvsec, info.pbi_start_tvusec as u32 * 1000);
+        assert_eq!(started(pid).unwrap(), SystemTime::UNIX_EPOCH + own);
+
+        // launchd belongs to root and is older than everything else.
+        assert_eq!(program_of(1).unwrap(), Path::new("/sbin/launchd"));
+        assert!(started(1).unwrap() < started(pid).unwrap());
+        assert!(started(i32::MAX).is_err());
     }
 
     #[test]
