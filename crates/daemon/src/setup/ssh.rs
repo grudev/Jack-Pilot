@@ -188,11 +188,29 @@ fn plan(place: &mut Place) -> Result<Plan> {
             "Run the setup as yourself and not with sudo. Nothing was changed.".into(),
         ));
     }
-    if way_back::is_there(place)? {
+    let is_left = way_back::is_there(place)?;
+    if is_left {
         let now = conf(place)?.map(String::into_bytes);
         if now != way_back::old(place)? {
             return wait_again(place);
         }
+    }
+    // Before the person is asked to turn Remote Login on: without the clock this step can never be done, and until
+    // it is done, SSH also accepts passwords.
+    if !way_back::has_clock(place)? {
+        if is_left && way_back::removes_itself(place)? {
+            tell(
+                place,
+                "An earlier run ended before it changed SSH. Its way back is still there, and it removes itself when \
+                 macOS runs it.",
+            )?;
+        }
+        let what = "The setup can't change SSH safely on this Mac. It has to be able to take the change back by \
+                    itself in time, or you could be locked out, and this Mac does not tell the time that it needs \
+                    for that.";
+        return leave(place, what, &[], "");
+    }
+    if is_left {
         tell(
             place,
             "An earlier run ended before it changed SSH. Its way back still waits, but it has nothing to bring \
@@ -434,6 +452,11 @@ fn make(place: &mut Place, change: &Change) -> Result<()> {
         .as_text()
         .context("the SSH file has to be a text")?;
     let rules = rehearse(place, text)?;
+    // Once more before the first command as an administrator: `plan` asked before all the questions.
+    ensure!(
+        way_back::has_clock(place)?,
+        "this Mac does not tell the time that the way back needs, so nothing was changed"
+    );
     // The command of the change can still wait for a password if only the setup itself was ended.
     way_back::disarm(place)?;
     // One of an earlier run that ended before the change. With a change that waits, `plan` doesn't come here.

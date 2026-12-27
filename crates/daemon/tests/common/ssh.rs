@@ -2,7 +2,7 @@
 //!
 //! Its administrator and its launchd are pretend. The script of the way back, `install`, `mv`, `rm` and the test modes
 //! of `sshd` are the real ones, and only work with files in the temporary folder. The clock that the script
-//! reads is pretend too, except where a test runs the script itself.
+//! reads is pretend too, except where a test runs the script itself on a Mac that has this clock.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -71,6 +71,8 @@ pub struct World {
     fired: u64,
     pub boot: String,
     pub clock: u64,
+    /// What `sysctl` says instead of the time: its exit code and its whole output.
+    pub no_clock: Option<(i32, String)>,
     pub remote_login: bool,
     /// Nobody enters the password any more, so `sudo` gives up.
     pub no_password: bool,
@@ -108,6 +110,7 @@ impl Mac {
             fired: 0,
             boot: "0000AAAA-0000-0000-0000-000000000001".into(),
             clock: 5000,
+            no_clock: None,
             remote_login: true,
             no_password: false,
             accounts: vec![("daemon", 1, "/usr/bin/false"), ("dev", 501, "/bin/zsh")],
@@ -309,28 +312,23 @@ impl Mac {
 
     /// Runs the job as its plist says, only with the pretend clock.
     fn fire(&self) {
-        let (boot, clock) = {
+        let (boot, (code, clock)) = {
             let mut world = self.world.borrow_mut();
             world.fired = world.clock;
-            (world.boot.clone(), world.clock)
+            let clock = world.no_clock.clone();
+            let clock = clock.unwrap_or_else(|| (0, format!("{}\n", world.clock)));
+            (format!("{}\n", world.boot), clock)
         };
         let words = self.job();
         assert_eq!(
             (words[0].as_str(), words[5].as_str()),
             ("/bin/sh", "/pretend/launchctl")
         );
-        let Ok(mut script) = std::fs::read_to_string(&words[1]) else {
+        let Ok(script) = std::fs::read_to_string(&words[1]) else {
             return;
         };
-        // No program is made for this: macOS looks at each new one before it runs, and that takes long.
-        for (name, value) in [
-            ("kern.bootsessionuuid", boot),
-            ("kern.monotonicclock", clock.to_string()),
-        ] {
-            let asks = format!("/usr/sbin/sysctl -n {name}");
-            assert_eq!(script.matches(&asks).count(), 1);
-            script = script.replace(&asks, &format!("/bin/echo '{value}'"));
-        }
+        let script = with_answer(&script, "kern.bootsessionuuid", 0, &boot);
+        let script = with_answer(&script, "kern.monotonicclock", code, &clock);
         self.write("way-back-with-the-pretend-clock", &script, 0o644);
         let mut command = Command::new("/bin/sh");
         command
@@ -531,7 +529,11 @@ impl Outside for Mac {
                     ["-n", "kern.bootsessionuuid", "kern.monotonicclock"]
                 );
                 let world = self.world.borrow();
-                done(0, format!("{}\n{}\n", world.boot, world.clock))
+                let (code, said) = world
+                    .no_clock
+                    .clone()
+                    .unwrap_or_else(|| (0, format!("{}\n{}\n", world.boot, world.clock)));
+                done(code, said)
             }
             "/pretend/open" => done(0, String::new()),
             "/pretend/dscl" | "/pretend/dsmemberutil" => {
@@ -644,6 +646,14 @@ impl Outside for Mac {
     fn ssh_connection(&mut self) -> Result<Option<OsString>> {
         Ok(self.world.borrow().connection.map(OsString::from))
     }
+}
+
+/// The script of the way back with a pretend answer of `sysctl` to its question for this name. No program is made
+/// for it: macOS looks at each new one before it runs, and that takes long.
+pub fn with_answer(script: &str, name: &str, code: i32, said: &str) -> String {
+    let asks = format!("/usr/sbin/sysctl -n {name}");
+    assert_eq!(script.matches(&asks).count(), 1);
+    script.replace(&asks, &format!("{{ printf '%s' '{said}'; exit {code}; }}"))
 }
 
 pub fn steps() -> Vec<Box<dyn Step>> {

@@ -143,6 +143,19 @@ pub fn is_before_the_change(place: &Place) -> Result<bool> {
     exists(&Files::of(&place.folders).next)
 }
 
+/// Whether launchd still has something to run: then a way back whose change never came removes itself. Its script
+/// alone does nothing.
+pub fn removes_itself(place: &Place) -> Result<bool> {
+    let files = Files::of(&place.folders);
+    Ok(exists(&files.plist)? && exists(&files.script)?)
+}
+
+/// Whether this Mac tells the time that the way back needs. Without it, the script would take each change back at
+/// once.
+pub fn has_clock(place: &mut Place) -> Result<bool> {
+    Ok(ask_time(place)?.is_some())
+}
+
 /// When its time began. No two ways back have the same line here.
 pub fn since(place: &Place) -> Result<Option<Vec<u8>>> {
     read(&Files::of(&place.folders).since)
@@ -417,12 +430,17 @@ impl Moment {
 }
 
 fn now(place: &mut Place) -> Result<Moment> {
+    ask_time(place)?.context("this Mac does not tell the time that the way back needs")
+}
+
+/// `None` if the answer can't be read. An error if there is none, because `sysctl` can't be started or hangs.
+fn ask_time(place: &mut Place) -> Result<Option<Moment>> {
     let mut command = Command::new(&place.programs.sysctl);
     command.args(["-n", "kern.bootsessionuuid", "kern.monotonicclock"]);
     let out = place.run(command, LIMIT)?;
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut lines = said.lines();
-    let moment = match (lines.next(), lines.next(), lines.next()) {
+    Ok(match (lines.next(), lines.next(), lines.next()) {
         (Some(boot), Some(second), None) if out.status.success() => {
             let plain =
                 !boot.is_empty() && boot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
@@ -433,6 +451,5 @@ fn now(place: &mut Place) -> Result<Moment> {
             })
         }
         _ => None,
-    };
-    moment.context("this version of macOS does not tell the time that the way back needs")
+    })
 }

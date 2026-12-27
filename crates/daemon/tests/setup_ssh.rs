@@ -3,12 +3,13 @@
 
 mod common;
 
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-use common::ssh::{key, usual, Ended, Mac, APPLES, EARLIER, FILE, JOB, NEW, PHONE};
+use common::ssh::{key, usual, with_answer, Ended, Mac, APPLES, EARLIER, FILE, JOB, NEW, PHONE};
 use jack_pilot::setup::{confirm_ssh, Change, Place, Ssh, Step, Thing, Value};
 
 const SCRIPT: &str = include_str!("../src/setup/ssh/way-back.sh");
@@ -222,15 +223,95 @@ fn setup_ssh_a_file_that_is_left_of_an_old_way_back_does_not_come_back() {
     assert!(!mac.path("ssh_own").exists());
 }
 
-/// The real script in a folder of its own, with the real clock of this Mac.
+/// What the script alone goes by in a test.
+#[derive(Clone, Copy)]
+enum Clock {
+    Real,
+    /// It stands still at [`PRETEND`].
+    Pretend,
+}
+
+/// More than a test goes back. The 8 and the 9 are there for the line with a zero in front: the shell would take that
+/// for an octal number, and with other digits it could be one.
+const PRETEND: u64 = 6890;
+
+impl Clock {
+    /// The real one, if this Mac has it and has run for so many seconds.
+    fn reaching(seconds: u64) -> Self {
+        match real_clock() {
+            Ok(now) if now >= seconds => Self::Real,
+            _ => Self::Pretend,
+        }
+    }
+
+    fn now(self) -> u64 {
+        match self {
+            Self::Real => real_clock().unwrap(),
+            Self::Pretend => PRETEND,
+        }
+    }
+
+    /// As the setup writes it.
+    fn ago(self, seconds: u64) -> String {
+        format!("{} {}\n", boot(), self.now() - seconds)
+    }
+}
+
+/// The answer of the real `sysctl`. If it can't be started or is killed, that is no answer, and the test fails.
+fn sysctl(name: &str) -> Output {
+    let mut command = Command::new("/usr/sbin/sysctl");
+    let out = command.args(["-n", name]).output().unwrap();
+    assert!(out.status.code().is_some(), "{name}: {out:?}");
+    out
+}
+
+fn boot() -> String {
+    let out = sysctl("kern.bootsessionuuid");
+    let boot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(out.status.success() && !boot.is_empty(), "{out:?}");
+    boot
+}
+
+/// The seconds of the clock that the script reads, or the answer if that is no whole number: a virtual Mac can be
+/// without this clock.
+fn real_clock() -> Result<u64, Output> {
+    let out = sysctl("kern.monotonicclock");
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if said.is_empty() || !said.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(out);
+    }
+    assert!(out.status.success(), "{out:?}");
+    Ok(said.parse().unwrap_or_else(|e| panic!("{e}: {out:?}")))
+}
+
+/// Says what a test leaves out on this Mac, if it does, also when it passes: the harness hides what `eprintln!`
+/// prints then. `most` is how many seconds the test goes back.
+fn tell_what_is_left_out(test: &str, most: u64, without_clock: &str) {
+    let line = match real_clock() {
+        Ok(now) if now >= most => return,
+        Ok(now) => format!(
+            "the real clock for each time before the start of this Mac (a pretend one took its place). \
+             sysctl gave {now}"
+        ),
+        Err(out) => format!("{without_clock}. sysctl gave {out:?}"),
+    };
+    // In one piece, and on a line of its own.
+    let line = format!("\nLEFT OUT in {test}: {line}\n");
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
+}
+
+/// The real script in a folder of its own, with the real clock of this Mac where that is possible.
 struct Alone {
     dir: tempfile::TempDir,
+    clock: Clock,
 }
 
 impl Alone {
     fn new(old: Option<(&[u8], u32)>, seconds_ago: u64) -> Self {
+        let clock = Clock::reaching(seconds_ago);
         let alone = Self {
             dir: tempfile::tempdir().unwrap(),
+            clock,
         };
         for folder in ["own folder", "sshd_config.d", "daemons"] {
             std::fs::create_dir(alone.path(folder)).unwrap();
@@ -252,12 +333,7 @@ impl Alone {
                 .set_modified(then)
                 .unwrap();
         }
-        let since = format!(
-            "{} {}\n",
-            sysctl("kern.bootsessionuuid"),
-            clock() - seconds_ago
-        );
-        alone.since(&since);
+        alone.since(&clock.ago(seconds_ago));
         alone
     }
 
@@ -272,8 +348,15 @@ impl Alone {
     /// Whether it ended well, and what it told launchctl last, which is `echo` here.
     fn run(&self) -> (bool, String) {
         let own = self.path("own folder");
+        let mut script = own.join("ssh-way-back.sh");
+        if let Clock::Pretend = self.clock {
+            let text = std::fs::read_to_string(&script).unwrap();
+            let text = with_answer(&text, "kern.monotonicclock", 0, &format!("{PRETEND}\n"));
+            script = self.path("way-back-with-the-pretend-clock");
+            std::fs::write(&script, text).unwrap();
+        }
         let mut command = Command::new("/bin/sh");
-        command.arg(own.join("ssh-way-back.sh")).arg(&own);
+        command.arg(script).arg(&own);
         command
             .arg(self.path("sshd_config.d").join(FILE))
             .arg(self.path("daemons/job.plist"));
@@ -295,20 +378,13 @@ impl Alone {
     }
 }
 
-fn sysctl(name: &str) -> String {
-    let out = Command::new("/usr/sbin/sysctl")
-        .args(["-n", name])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().into()
-}
-
-fn clock() -> u64 {
-    sysctl("kern.monotonicclock").parse().unwrap()
-}
-
 #[test]
 fn setup_ssh_the_way_back_restores_exactly_and_removes_itself() {
+    tell_what_is_left_out(
+        "setup_ssh_the_way_back_restores_exactly_and_removes_itself",
+        300,
+        "that the script reads the real clock (it got a pretend one)",
+    );
     let odd: &[u8] = b"# older \xff\nPasswordAuthentication no";
     for old in [None, Some((odd, 0o640)), Some((b"".as_slice(), 0o444))] {
         let mac = Alone::new(old, 100);
@@ -409,49 +485,65 @@ fn setup_ssh_the_time_holds_after_a_restart_and_a_changed_clock() {
     for clock in ["date", "boottime", "$SECONDS"] {
         assert!(!SCRIPT.contains(clock), "{clock}");
     }
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // On macOS, this is the clock that also counts sleep.
-    // SAFETY: the place is valid during the call.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut now) },
-        0
+    tell_what_is_left_out(
+        "setup_ssh_the_time_holds_after_a_restart_and_a_changed_clock",
+        5000,
+        "that the real clock agrees with CLOCK_MONOTONIC_RAW, and that the script reads it (it got a pretend one)",
     );
-    let difference = clock().abs_diff(now.tv_sec as u64);
-    assert!(difference <= 5, "{difference}");
+    if let Ok(clock) = real_clock() {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // On macOS, this is the clock that also counts sleep.
+        // SAFETY: the place is valid during the call.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut now) },
+            0
+        );
+        let difference = clock.abs_diff(now.tv_sec as u64);
+        assert!(difference <= 5, "{difference}");
+    }
 
-    let boot = sysctl("kern.bootsessionuuid");
-    let is_back = |text: &str| {
-        let mac = Alone::new(None, 0);
+    let is_back = |clock: Clock, text: &str| {
+        let mac = Alone {
+            clock,
+            ..Alone::new(None, 0)
+        };
         mac.since(text);
         assert!(mac.run().0);
         mac.conf().is_none()
     };
-    let ago = |seconds: u64| format!("{boot} {}\n", clock() - seconds);
-    for early in [0, 100, 270] {
-        assert!(!is_back(&ago(early)), "{early}");
+    for (seconds, is_late) in [
+        (0, false),
+        (100, false),
+        (270, false),
+        (286, true),
+        (5000, true),
+    ] {
+        let clock = Clock::reaching(seconds);
+        assert_eq!(is_back(clock, &clock.ago(seconds)), is_late, "{seconds}");
     }
+    let clock = Clock::reaching(10);
+    let boot = boot();
+    let ago = |seconds: u64| clock.ago(seconds);
     for late in [
-        ago(286),
-        ago(5000),
         // Of another run of the system.
         ago(10).replace(&boot, "0000AAAA-0000-0000-0000-000000000001"),
         // From the future.
-        format!("{boot} {}\n", clock() + 1000),
+        format!("{boot} {}\n", clock.now() + 1000),
         // Not what the setup writes.
         String::new(),
         format!("{boot}\n"),
         format!("{boot} \n"),
         format!("{boot} x\n"),
         format!("{boot} -5\n"),
-        format!("{boot} 0{}\n", clock()),
+        format!("{boot} 0{}\n", clock.now()),
         format!("{boot} 99999999999999999999\n"),
         ago(10).replace('\n', " more\n"),
         ago(10).replace('\n', ""),
     ] {
-        assert!(is_back(&late), "{late:?}");
+        assert!(is_back(clock, &late), "{late:?}");
     }
     let mac = Alone::new(None, 0);
     std::fs::remove_file(mac.path("own folder/ssh-way-back.since")).unwrap();
@@ -1006,6 +1098,145 @@ fn nothing_changed(mac: &Mac, before: &common::ssh::Listing) {
     assert!(!record.contains("SSH settings file"), "{record}");
 }
 
+/// What `sysctl` could say for the time on a Mac without the clock, and its exit code.
+const NO_CLOCK: [(i32, &str); 5] = [
+    (0, "-536870201\n"),
+    (0, "\n"),
+    (0, "unknown\n"),
+    (0, "5000.5\n"),
+    (1, ""),
+];
+
+/// The run ends at the first event with this in it.
+fn stopped_at(what: &'static str) -> Mac {
+    let mac = Mac::new();
+    mac.when(move |_, event| {
+        if event.contains(what) {
+            std::panic::resume_unwind(Box::new(common::ssh::Stopped));
+        }
+    });
+    assert_eq!(mac.run(), Ended::Stopped);
+    mac.when(|_, _| {});
+    mac
+}
+
+#[test]
+fn setup_ssh_without_the_clock_nothing_changes() {
+    let boot = Mac::new().world.borrow().boot.clone();
+    let mut answers = NO_CLOCK
+        .map(|(code, line)| (code, format!("{boot}\n{line}")))
+        .to_vec();
+    // One line where there should be two, and nothing at all.
+    answers.extend([(0, format!("{boot}\n")), (1, String::new())]);
+    // An Enter would never end the question for Remote Login while it is off.
+    let leaves_ssh = |mac: &Mac, answer: &'static str| {
+        mac.answers(move |question| {
+            assert!(!question.starts_with("Press Enter"), "{question}");
+            if question.starts_with("Leave SSH like this") {
+                return Some(answer.into());
+            }
+            usual(question)
+        });
+    };
+    let refused = |mac: &Mac, before: &common::ssh::Listing| {
+        assert_eq!(mac.run(), Ended::Well);
+        let said = mac.said();
+        for part in [
+            "can't change SSH safely on this Mac",
+            "SSH stays as it is. Nothing was changed.",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        // Nobody is led to turn SSH on for a step that can't be done, or asked anything for it.
+        for part in ["Remote Login", "Do you know this key", "It is replaced"] {
+            assert!(!said.contains(part), "{part}: {said}");
+        }
+        assert!(!mac.events().iter().any(|e| e.contains("/pretend/open")));
+        nothing_changed(mac, before);
+        said
+    };
+    for answer in &answers {
+        for new in [Mac::new, Mac::with_earlier_file] {
+            for remote_login in [true, false] {
+                let mac = new();
+                mac.world.borrow_mut().remote_login = remote_login;
+                mac.world.borrow_mut().no_clock = Some(answer.clone());
+                let before = mac.listing();
+                leaves_ssh(&mac, "n");
+                let said = refused(&mac, &before);
+                assert!(said.contains("SSH: the setup stopped here"), "{said}");
+                // With a yes, the other steps can go on.
+                leaves_ssh(&mac, "y");
+                let said = refused(&mac, &before);
+                assert!(said.contains("SSH: skipped. You left SSH"), "{said}");
+            }
+        }
+
+        // A way back is left whose change was never made. It goes by itself only if launchd can run it.
+        let nothing = Mac::new().listing();
+        for (stop, goes) in [
+            // The command that would put the plist in place.
+            ("setup-ssh/dev.jackpilot.ssh-way-back.plist|", false),
+            ("|bootstrap|", true),
+            (CHANGE, true),
+        ] {
+            let mac = stopped_at(stop);
+            mac.world.borrow_mut().no_clock = Some(answer.clone());
+            let before = mac.listing();
+            assert!(before.len() > nothing.len());
+            let said = refused(&mac, &before);
+            assert_eq!(said.contains("it removes itself"), goes, "{stop}: {said}");
+            mac.restart();
+            assert_eq!(mac.listing() == nothing, goes, "{stop}");
+        }
+
+        // A change that waits can still be confirmed, and nobody asks for the time.
+        let mac = waiting();
+        mac.world.borrow_mut().no_clock = Some(answer.clone());
+        mac.confirms_soon();
+        assert_eq!(mac.run(), Ended::Well);
+        let said = mac.said();
+        assert!(said.contains("is confirmed now, and it stays"), "{said}");
+        assert_eq!(mac.conf().as_deref(), Some(NEW));
+        assert!(!mac.events().iter().any(|e| e.contains("sysctl")));
+
+        // The time can't be read any more after all the questions. Then no command runs as an administrator.
+        for mac in [Mac::new(), Mac::with_earlier_file(), stopped_at(CHANGE)] {
+            let before = mac.listing();
+            let lost = answer.clone();
+            mac.when(move |mac, event| {
+                if event.starts_with("ask Do this now?") {
+                    mac.world.borrow_mut().no_clock = Some(lost.clone());
+                }
+            });
+            let why = refusal(mac.run());
+            assert!(why.contains("this Mac does not tell the time"), "{why}");
+            assert_eq!(mac.root_commands(), [""; 0]);
+            assert_eq!(mac.listing(), before);
+            assert!(!mac.path("state/setup-ssh").exists());
+        }
+    }
+}
+
+#[test]
+fn setup_ssh_without_the_clock_the_old_state_comes_back_at_once() {
+    for new in [Mac::new, Mac::with_earlier_file] {
+        let before = new().listing();
+        for (code, said) in NO_CLOCK {
+            let mac = waiting_on(new());
+            // launchd runs the script once in this time, and with the clock there is time left.
+            mac.later(10);
+            assert_eq!(mac.conf().as_deref(), Some(NEW));
+            assert!(mac.world.borrow().loaded);
+
+            mac.world.borrow_mut().no_clock = Some((code, said.into()));
+            mac.later(10);
+            assert_eq!(mac.listing(), before, "{code} {said:?}");
+            assert!(!mac.world.borrow().loaded, "{code} {said:?}");
+        }
+    }
+}
+
 #[test]
 fn setup_ssh_without_a_confirmed_key_nothing_changes() {
     let keys = "home/.ssh/authorized_keys";
@@ -1317,9 +1548,12 @@ fn setup_ssh_other_accounts_stop_it() {
 
 /// A Mac with the change, and the wizard's window closed.
 fn waiting() -> Mac {
-    let mac = Mac::new();
+    waiting_on(Mac::new())
+}
+
+fn waiting_on(mac: Mac) -> Mac {
     mac.when(|mac, event| {
-        if event == "wait" && mac.conf().is_some() {
+        if event == "wait" && mac.conf().as_deref() == Some(NEW) {
             std::panic::resume_unwind(Box::new(common::ssh::Stopped));
         }
     });
