@@ -105,6 +105,10 @@ enum Command {
         /// The git to ask about a repository.
         #[arg(long)]
         git: PathBuf,
+        /// The state folder of the daemon, which the file tools must not reach. A session from before an
+        /// update calls this without it, and has to get a refusal that says so.
+        #[arg(long)]
+        state: Option<PathBuf>,
     },
 }
 
@@ -129,7 +133,7 @@ pub fn main() -> ExitCode {
         Command::Pair { state } => pair(state),
         Command::Setup { undo, state } => setup(state, undo),
         Command::Doctor { json, state } => state.dir().and_then(|dir| doctor(dir, json)),
-        Command::Guard { git } => return guard::run(&git),
+        Command::Guard { git, state } => return guard::run(&git, state.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

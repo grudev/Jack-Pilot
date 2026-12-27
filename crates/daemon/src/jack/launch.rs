@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::guard;
 use crate::model::ForJack;
+use crate::session::holds_home;
 
 /// The tools that can run shell commands. Jack takes exact names here, no patterns.
 const ASK: &str = "Bash,Monitor,WatchOutput";
@@ -152,8 +153,9 @@ pub(crate) fn prepare_with(
     let path = path.map(|(_, v)| v.clone());
     let git = find_git(path.as_ref(), &folder);
     let plugin = request.state_dir.join("jack-plugin");
-    let hook = write_plugin(&plugin, request.guard, &git)?;
+    let hook = write_plugin(&plugin, request.guard, &git, request.state_dir)?;
     let plugin = std::fs::canonicalize(plugin)?;
+    let state = std::fs::canonicalize(request.state_dir)?;
     let guard = std::fs::canonicalize(request.guard)
         .with_context(|| format!("the guard program {} is missing", request.guard.display()))?;
     // Jack may write anywhere in the folder, so a session could replace its own guard.
@@ -161,6 +163,14 @@ pub(crate) fn prepare_with(
         ensure!(
             !own.starts_with(&folder),
             "{} contains Jack Pilot's own files",
+            folder.display()
+        );
+    }
+    // By identity, because macOS shows the same folder under more than one real path.
+    for (above, below) in [(&folder, &state), (&state, &folder)] {
+        ensure!(
+            !holds_home(above, below).context("the state folder cannot be compared")?,
+            "{} contains or belongs to Jack Pilot's own files",
             folder.display()
         );
     }
@@ -194,7 +204,7 @@ pub(crate) fn prepare_with(
         anyhow::Ok((output.status, output.stdout))
     };
 
-    check_guard(&folder, |input| {
+    check_guard(&folder, &state, |input| {
         let args = ["-c".as_ref(), hook.as_ref()];
         let command = here("/bin/sh".as_ref(), &args);
         run(command, input, CHECK_TIME_LIMIT, Stdio::piped())
@@ -279,7 +289,7 @@ fn is_executable(file: &Path) -> bool {
 }
 
 /// Writes the plugin that adds the guard to a session, and returns the hook's command.
-fn write_plugin(plugin: &Path, guard: &Path, git: &Path) -> Result<String> {
+fn write_plugin(plugin: &Path, guard: &Path, git: &Path, state: &Path) -> Result<String> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     ensure!(guard.is_absolute(), "the path to the guard is not absolute");
@@ -287,7 +297,14 @@ fn write_plugin(plugin: &Path, guard: &Path, git: &Path) -> Result<String> {
         .to_str()
         .context("the path to the guard is not valid UTF-8")?;
     let git = git.to_str().context("the path to git is not valid UTF-8")?;
-    let command = guard::command(guard, git);
+    ensure!(
+        state.is_absolute(),
+        "the path to the state folder is not absolute"
+    );
+    let state = state
+        .to_str()
+        .context("the path to the state folder is not valid UTF-8")?;
+    let command = guard::command(guard, git, state);
     let hooks = json!({ "hooks": { "PreToolUse": [{ "hooks": [
         { "type": "command", "command": command, "timeout": HOOK_TIME_LIMIT }
     ] }] } });
@@ -306,18 +323,34 @@ fn write_plugin(plugin: &Path, guard: &Path, git: &Path) -> Result<String> {
 
 /// Runs the hook the way Jack does. A guard that refuses everything is as broken as one that allows
 /// everything, so both answers are checked.
-fn check_guard(folder: &Path, run: impl Fn(&[u8]) -> Result<Output>) -> Result<()> {
-    for (file, allowed) in [
-        (".git/hooks/pre-commit", false),
-        (".jack/settings.json", false),
-        (".mcp.json", false),
-        ("jack-pilot-guard-check.txt", true),
+fn check_guard(folder: &Path, state: &Path, run: impl Fn(&[u8]) -> Result<Output>) -> Result<()> {
+    const ANY: &str = "jack-pilot-guard-check.txt";
+    let write = |file: &str| ("Write", folder.join(file), file.to_string());
+    let own = |tool| {
+        let what = format!("a {tool} in Jack Pilot's own folder");
+        (tool, state.join(ANY), what)
+    };
+    for ((tool, path, what), allowed) in [
+        (write(".git/hooks/pre-commit"), false),
+        (write(".jack/settings.json"), false),
+        (write(".mcp.json"), false),
+        (write(ANY), true),
+        (own("Read"), false),
+        (own("Write"), false),
+        (
+            ("Read", folder.join(ANY), "a Read in the project".into()),
+            true,
+        ),
     ] {
+        let mut input = json!({ "file_path": path });
+        if tool == "Write" {
+            input["content"] = "".into();
+        }
         let call = json!({
             "hook_event_name": "PreToolUse",
             "cwd": folder,
-            "tool_name": "Write",
-            "tool_input": { "file_path": folder.join(file), "content": "" },
+            "tool_name": tool,
+            "tool_input": input,
         });
         let output = run(call.to_string().as_bytes())?;
         let status = output.status;
@@ -329,7 +362,7 @@ fn check_guard(folder: &Path, run: impl Fn(&[u8]) -> Result<Output>) -> Result<(
             if let Some(reason) = reason.lines().find(|line| line.contains(guard::NO_ANSWER)) {
                 bail!("Jack is not started, because git does not answer the guard here. {reason}");
             }
-            bail!("the guard gives a wrong answer for {file} ({status}), so Jack is not started");
+            bail!("the guard gives a wrong answer for {what} ({status}), so Jack is not started");
         }
     }
     Ok(())
