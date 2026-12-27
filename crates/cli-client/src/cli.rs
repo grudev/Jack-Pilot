@@ -7,7 +7,9 @@ use std::process::ExitCode;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use jack_pilot_proto::wire::{path, ControlOp, ControlResult, SessionInfo};
+use jack_pilot_proto::wire::{
+    error_code, path, ControlEvent, ControlOp, ControlResult, SessionInfo,
+};
 use serde_json::{json, Value};
 
 use crate::client::Client;
@@ -59,6 +61,10 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Stay connected, and show and confirm the tests that `jack-pilot setup` sends from the Mac.
+    ///
+    /// It ends when the connection does. Ctrl-C ends it at once.
+    Listen,
     /// List the projects in which a session can start.
     Projects,
     /// List the sessions.
@@ -137,6 +143,7 @@ fn run(cli: Cli, screen: Screen) -> Result<()> {
                 let session = session_id(session)?;
                 return chat::run(screen, &Client::open(&dir)?, session).await;
             }
+            Command::Listen => return listen(screen, &Client::open(&dir)?).await,
             Command::Projects => ControlOp::ListProjects,
             Command::Sessions => ControlOp::ListSessions,
             Command::Start { project, name } => ControlOp::StartSession { project, name },
@@ -157,6 +164,37 @@ fn run(cli: Cli, screen: Screen) -> Result<()> {
         control.close().await;
         print(screen, &result, &raw)
     })
+}
+
+async fn listen(screen: Screen, client: &Client) -> Result<()> {
+    let mut control = Control::open(client).await?;
+    screen.note(
+        &json!({ "client": "listening" }),
+        "Connected. Waiting for a test from the Mac. Ctrl-C ends this.",
+    )?;
+    loop {
+        let (event, raw) = control.next_test().await?;
+        let (test, text) = match event {
+            ControlEvent::TestMessage { id, text } => {
+                (id, format!("Message: {}", printable(&text)))
+            }
+            // As something that would show up over whatever is on the screen.
+            ControlEvent::TestNotification { id, text } => {
+                (id, format!("*** Notification: {} ***", printable(&text)))
+            }
+            ControlEvent::Addresses { .. } => continue,
+        };
+        screen.show(&raw, &text)?;
+        // Only now, because the Mac takes it as proof that somebody could see the test.
+        match control.ask(ControlOp::ConfirmTest { test }).await {
+            Ok((_, raw)) => screen.show_json(&raw)?,
+            Err(Failure::Refused { code, .. }) if code == error_code::NOT_PENDING => screen.note(
+                &json!({ "client": "too_late" }),
+                "The Mac was not waiting for this any more.",
+            )?,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// It becomes a part of a path and the name of a file, so nothing else may be in it.

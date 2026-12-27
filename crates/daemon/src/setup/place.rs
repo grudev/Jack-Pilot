@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::identity::write_private;
+use jack_pilot_proto::Fingerprint;
 
 use crate::admin::printable;
 use crate::cli::{self, drop_what_was_typed, find_jack_in, is_yes};
@@ -127,6 +128,13 @@ pub trait Outside {
     /// What sshd says about both ends of the connection, in a variable. Anybody can set it.
     fn ssh_connection(&mut self) -> Result<Option<OsString>> {
         bail!("the SSH connection is not known here")
+    }
+
+    // Only the last step needs this one.
+
+    /// Pairs a device in this terminal, with the daemon of this state folder. Returns its key.
+    fn pair(&mut self, _state: &Path) -> Result<Fingerprint> {
+        bail!("no device can be paired here")
     }
 }
 
@@ -400,6 +408,11 @@ impl Place {
     pub(super) fn ssh_connection(&mut self) -> Result<Option<OsString>> {
         self.outside.ssh_connection()
     }
+
+    /// The code is shown and the question is asked without this place, so that neither passes through it.
+    pub(super) fn pair(&mut self) -> Result<Fingerprint> {
+        self.outside.pair(&self.folders.state)
+    }
 }
 
 fn sync_folder_of(path: &Path) -> Result<()> {
@@ -584,6 +597,10 @@ impl Outside for ThisMac {
 
     fn ssh_connection(&mut self) -> Result<Option<OsString>> {
         Ok(std::env::var_os("SSH_CONNECTION"))
+    }
+
+    fn pair(&mut self, state: &Path) -> Result<Fingerprint> {
+        cli::pair_here(state)?.context("the daemon does not run any more")
     }
 }
 

@@ -1,19 +1,26 @@
 //! What clients ask for on a control connection: the projects, to list, start, resume, name and stop
-//! sessions, to list and revoke devices, and to read the audit log.
+//! sessions, to list and revoke devices, and to read the audit log. And what the setup sends to a device to try
+//! it out: see [`Tests`].
 //!
 //! What changes something is in the audit log first, with the device that asked. If that fails, it does not
 //! happen. A client names a project by a name from the list and a session by its id, and never a path.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use jack_pilot_proto::wire::{
     error_code, ControlEvent, ControlLink, ControlMessage, ControlOp, ControlReply, ControlRequest,
     ControlResult, DeviceInfo, Incoming, SessionInfo,
 };
 use jack_pilot_proto::{Fingerprint, PROTO};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
+use uuid::Uuid;
 
 use crate::admin::printable;
 use crate::audit::{self, Action, Recorded, Who};
@@ -26,10 +33,193 @@ use crate::session::{self, blocking, note, session_id, Error, ErrorKind, Manager
 const AT_ONCE: usize = 8;
 
 /// Serves any connection of a paired device, by its path.
-pub(crate) async fn handle(connection: Connection, manager: Manager) {
+pub(crate) async fn handle(connection: Connection, manager: Manager, tests: Tests) {
     match connection.path {
-        Path::Control => serve(connection, manager).await,
+        Path::Control => serve(connection, manager, tests).await,
         Path::Session(_) => session::serve(connection, manager).await,
+    }
+}
+
+/// What the person at the Mac sends to a device to try it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Test {
+    Message,
+    Notification,
+}
+
+/// How a test ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Tested {
+    Confirmed,
+    /// The device has no control connection, and didn't get one in time.
+    NotConnected,
+    /// It was connected and didn't confirm, and then the last of its control connections ended, also of those
+    /// that it opened after the test.
+    WentAway,
+    /// It is connected, but it didn't confirm in time.
+    NoAnswer,
+}
+
+/// The tests that wait for a confirmation, and the control connections that can take one. A cheap handle:
+/// every clone is the same list.
+///
+/// A test is in no log: nobody sent a prompt with it, or approved or denied anything.
+#[derive(Clone, Default)]
+pub(crate) struct Tests(Arc<Mutex<List>>);
+
+#[derive(Default)]
+struct List {
+    next: u64,
+    /// Those that are ready, by a number that is never used again.
+    connections: HashMap<u64, (Fingerprint, Outgoing)>,
+    /// By the id that only the device that was asked gets to know.
+    open: HashMap<String, Open>,
+    /// Told of each new connection.
+    changed: watch::Sender<()>,
+}
+
+struct Open {
+    device: Fingerprint,
+    /// Dropped when the device has no connection any more.
+    confirmed: oneshot::Sender<()>,
+}
+
+type Opened<'a> = (OpenId<'a>, oneshot::Receiver<()>, Vec<Outgoing>);
+
+impl Tests {
+    /// Sends a test to one device, on each control connection that it has, and waits for the confirmation. It
+    /// may take up to `connect` until the device is connected, and then up to `answer`.
+    pub async fn send(
+        &self,
+        device: &Fingerprint,
+        test: Test,
+        connect: Duration,
+        answer: Duration,
+    ) -> Tested {
+        let mut changed = self.list().changed.subscribe();
+        let connected = async {
+            loop {
+                changed.borrow_and_update();
+                let opened = self.open(device);
+                // The sender is in the list, so it is never gone.
+                if opened.is_some() || changed.changed().await.is_err() {
+                    return opened;
+                }
+            }
+        };
+        let Ok(Some((id, mut confirmed, connections))) = timeout(connect, connected).await else {
+            return Tested::NotConnected;
+        };
+
+        let message = encode(&ControlMessage::Event(event(test, &id.0)));
+        let sends = async {
+            for to_client in connections {
+                // An error means that this one is gone.
+                let _ = to_client.send(message.clone()).await;
+            }
+            // How it ends, only `confirmed` tells.
+            std::future::pending().await
+        };
+        let end = async {
+            tokio::select! {
+                biased;
+                end = &mut confirmed => end,
+                end = sends => end,
+            }
+        };
+        match timeout(answer, end).await {
+            Ok(Ok(())) => Tested::Confirmed,
+            Ok(Err(_)) => Tested::WentAway,
+            Err(_) => Tested::NoAnswer,
+        }
+    }
+
+    /// Whether this was the confirmation of an open test. From anybody but the device that was asked it changes
+    /// nothing.
+    fn confirm(&self, test: &str, device: &Fingerprint) -> bool {
+        let mut list = self.list();
+        if list
+            .open
+            .get(test)
+            .is_none_or(|open| open.device != *device)
+        {
+            return false;
+        }
+        let open = list.open.remove(test);
+        open.is_some_and(|open| open.confirmed.send(()).is_ok())
+    }
+
+    /// A new test for a device, and the connections that it has now. `None` if it has none.
+    ///
+    /// Both in one step, so that a test is only open while the device is connected.
+    fn open(&self, device: &Fingerprint) -> Option<Opened<'_>> {
+        let mut list = self.list();
+        let connections = list.connections.values().filter(|(d, _)| d == device);
+        let connections: Vec<_> = connections
+            .map(|(_, to_client)| to_client.clone())
+            .collect();
+        if connections.is_empty() {
+            return None;
+        }
+        let (confirmed, wait) = oneshot::channel();
+        let (id, device) = (Uuid::new_v4().to_string(), *device);
+        list.open.insert(id.clone(), Open { device, confirmed });
+        Some((OpenId(id, self), wait, connections))
+    }
+
+    /// From now on this connection gets the tests for its device, until the result is dropped.
+    fn enter(&self, device: Fingerprint, to_client: Outgoing) -> Ready {
+        let mut list = self.list();
+        let number = list.next;
+        list.next += 1;
+        list.connections.insert(number, (device, to_client));
+        list.changed.send_replace(());
+        Ready(number, self.clone())
+    }
+
+    fn list(&self) -> MutexGuard<'_, List> {
+        // No change here can panic halfway.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A test is open until this is dropped, until it is confirmed, or until its device has no connection any more.
+struct OpenId<'a>(String, &'a Tests);
+
+impl Drop for OpenId<'_> {
+    fn drop(&mut self) {
+        self.1.list().open.remove(&self.0);
+    }
+}
+
+/// A control connection that can take a test.
+struct Ready(u64, Tests);
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        let mut list = self.1.list();
+        let Some((device, _)) = list.connections.remove(&self.0) else {
+            return;
+        };
+        if !list.connections.values().any(|(d, _)| *d == device) {
+            list.open.retain(|_, open| open.device != device);
+        }
+    }
+}
+
+fn event(test: Test, id: &str) -> ControlEvent {
+    let id = id.into();
+    match test {
+        Test::Message => ControlEvent::TestMessage {
+            id,
+            text: "Messages from your Mac arrive here.".into(),
+        },
+        Test::Notification => ControlEvent::TestNotification {
+            id,
+            text: "Notifications from your Mac arrive here.".into(),
+        },
     }
 }
 
@@ -39,9 +229,10 @@ struct Here {
     to_client: Outgoing,
     devices: Devices,
     live: Live,
+    tests: Tests,
 }
 
-async fn serve(mut connection: Connection, manager: Manager) {
+async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
     let Some(hello) = connection.incoming.next().await else {
         return;
     };
@@ -49,6 +240,7 @@ async fn serve(mut connection: Connection, manager: Manager) {
         to_client: connection.outgoing,
         devices: connection.devices,
         live: connection.live,
+        tests,
     };
     let to_client = here.to_client.clone();
     let mut listening = connection.listening;
@@ -62,6 +254,8 @@ async fn serve(mut connection: Connection, manager: Manager) {
     {
         return;
     }
+
+    let ready = here.tests.enter(connection.device, to_client.clone());
 
     let mut running = JoinSet::new();
     loop {
@@ -91,6 +285,8 @@ async fn serve(mut connection: Connection, manager: Manager) {
     // What has begun is in the audit log, so it is also done, with or without the client. That includes
     // a device that was revoked meanwhile: it does not get the replies, and starts nothing new.
     while running.join_next().await.is_some() {}
+    // Only now, because one of them can be the confirmation of a test.
+    drop(ready);
 }
 
 async fn send_addresses(
@@ -261,6 +457,12 @@ async fn carry_out(
             revoke(id, fingerprint, manager, device, here).await
         }
         ControlOp::ListAudit { before, limit } => list_audit(manager, before, limit).await,
+        ControlOp::ConfirmTest { test } => {
+            Ok(match here.tests.confirm(&test, &device.fingerprint) {
+                true => ControlResult::Confirmed,
+                false => error(error_code::NOT_PENDING, "this test is not open"),
+            })
+        }
     }
 }
 

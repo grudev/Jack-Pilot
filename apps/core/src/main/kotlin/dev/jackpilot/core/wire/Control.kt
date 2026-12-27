@@ -77,6 +77,14 @@ sealed interface ControlOp {
      */
     data class ListAudit(val before: Long? = null, val limit: Long? = null) : ControlOp
 
+    /**
+     * This phone has shown a [ControlEvent.TestMessage] or a [ControlEvent.TestNotification]. It counts
+     * once, and only from the device that got the test.
+     *
+     * @property test the `id` of the event, and not of a request
+     */
+    data class ConfirmTest(val test: String) : ControlOp
+
     companion object {
         internal fun read(fields: Fields, name: String): ControlOp? = with(fields) {
             when (name) {
@@ -89,6 +97,7 @@ sealed interface ControlOp {
                 "list_devices" -> ListDevices
                 "revoke_device" -> RevokeDevice(fingerprint())
                 "list_audit" -> ListAudit(optionalNumber("before"), optionalNumber("limit"))
+                "confirm_test" -> ConfirmTest(text("test"))
                 else -> null
             }
         }
@@ -126,6 +135,10 @@ private fun ControlOp.write(json: JsonObjectBuilder) = with(json) {
             put("op", "list_audit")
             op.before?.let { put("before", it) }
             op.limit?.let { put("limit", it) }
+        }
+        is ControlOp.ConfirmTest -> {
+            put("op", "confirm_test")
+            put("test", op.test)
         }
     }
 }
@@ -194,11 +207,36 @@ sealed interface ControlEvent : ControlMessage {
         }
     }
 
+    /**
+     * The person at the Mac tries out whether messages get to this phone. Show the [text], escaped, and
+     * answer with [ControlOp.ConfirmTest]. It belongs to no session.
+     *
+     * @property id only for the confirmation
+     */
+    data class TestMessage(val id: String, val text: String) : ControlEvent {
+        override fun toJson() = buildJsonObject {
+            put("event", "test_message")
+            put("id", id)
+            put("text", text)
+        }
+    }
+
+    /** The same for notifications: show it as one. */
+    data class TestNotification(val id: String, val text: String) : ControlEvent {
+        override fun toJson() = buildJsonObject {
+            put("event", "test_notification")
+            put("id", id)
+            put("text", text)
+        }
+    }
+
     companion object {
         internal fun read(fields: Fields, name: String): ControlEvent? = when (name) {
             "addresses" -> Addresses(
                 fields.list("addrs") { json -> textOrNull(json)?.let(::parseIpAddress) },
             )
+            "test_message" -> TestMessage(fields.text("id"), fields.text("text"))
+            "test_notification" -> TestNotification(fields.text("id"), fields.text("text"))
             else -> null
         }
     }
@@ -238,6 +276,9 @@ sealed interface ControlResult {
      */
     data class Audit(val entries: List<AuditEntry>, val next: Long?) : ControlResult
 
+    /** The daemon has taken the [ControlOp.ConfirmTest]. */
+    data object Confirmed : ControlResult
+
     /** See [ErrorCode]. */
     data class Error(val code: String, val message: String) : ControlResult
 
@@ -253,6 +294,7 @@ sealed interface ControlResult {
                 "devices" -> Devices(innerList("devices", DeviceInfo::read))
                 "revoked" -> Revoked
                 "audit" -> Audit(innerList("entries", AuditEntry::read), optionalNumber("next"))
+                "confirmed" -> Confirmed
                 "error" -> Error(text("code"), text("message"))
                 else -> null
             }
@@ -293,6 +335,7 @@ private fun ControlResult.write(json: JsonObjectBuilder) = with(json) {
             put("entries", buildJsonArray { result.entries.forEach { add(it.toJson()) } })
             result.next?.let { put("next", it) }
         }
+        ControlResult.Confirmed -> put("result", "confirmed")
         is ControlResult.Error -> {
             put("result", "error")
             put("code", result.code)
