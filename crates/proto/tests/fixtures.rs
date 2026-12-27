@@ -301,6 +301,15 @@ fn control_requests() -> Samples<Incoming<ControlRequest>> {
             ),
         ),
         (
+            "control_request.confirm_test.json",
+            request(
+                15,
+                ControlOp::ConfirmTest {
+                    test: "t-0001".into(),
+                },
+            ),
+        ),
+        (
             "control_request.unknown.json",
             unknown(json!({"id": 8, "op": "from_the_future", "detail": "example"})),
         ),
@@ -390,6 +399,10 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
             ),
         ),
         (
+            "control_reply.confirmed.json",
+            reply(15, ControlResult::Confirmed),
+        ),
+        (
             "control_reply.error.no_such_device.json",
             reply(
                 12,
@@ -420,6 +433,20 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
                     "192.0.2.10".parse().unwrap(),
                     "2001:db8::10".parse().unwrap(),
                 ],
+            }),
+        ),
+        (
+            "control_event.test_message.json",
+            event(ControlEvent::TestMessage {
+                id: "t-0001".into(),
+                text: "Messages from your Mac arrive here.".into(),
+            }),
+        ),
+        (
+            "control_event.test_notification.json",
+            event(ControlEvent::TestNotification {
+                id: "t-0002".into(),
+                text: "Notifications from your Mac arrive here.".into(),
             }),
         ),
         (
@@ -804,6 +831,26 @@ fn every_file_matches_its_value() {
     );
 }
 
+#[test]
+fn test_messages_match_the_samples() {
+    let requests = control_requests();
+    let (file, confirm) = requests
+        .iter()
+        .find(|(file, _)| *file == "control_request.confirm_test.json")
+        .unwrap();
+    check(file, confirm);
+    let messages = control_messages();
+    let files = [
+        "control_event.test_message.json",
+        "control_event.test_notification.json",
+        "control_reply.confirmed.json",
+    ];
+    for wanted in files {
+        let (file, message) = messages.iter().find(|(file, _)| *file == wanted).unwrap();
+        check(file, message);
+    }
+}
+
 /// Writes a `match` without a wildcard and the list of its names from one source. A new variant does
 /// not compile until it is here, and once it is here it needs a fixture.
 macro_rules! variants {
@@ -835,6 +882,7 @@ variants!(ControlOp, control_op, CONTROL_OPS, {
     ControlOp::ListDevices => "list_devices",
     ControlOp::RevokeDevice { .. } => "revoke_device",
     ControlOp::ListAudit { .. } => "list_audit",
+    ControlOp::ConfirmTest { .. } => "confirm_test",
 });
 variants!(ControlLink, control_link, CONTROL_LINKS, {
     ControlLink::Ready { .. } => "ready",
@@ -850,10 +898,13 @@ variants!(ControlResult, control_result, CONTROL_RESULTS, {
     ControlResult::Devices { .. } => "devices",
     ControlResult::Revoked => "revoked",
     ControlResult::Audit { .. } => "audit",
+    ControlResult::Confirmed => "confirmed",
     ControlResult::Error { .. } => "error",
 });
 variants!(ControlEvent, control_event, CONTROL_EVENTS, {
     ControlEvent::Addresses { .. } => "addresses",
+    ControlEvent::TestMessage { .. } => "test_message",
+    ControlEvent::TestNotification { .. } => "test_notification",
 });
 variants!(ClientFrame, client_frame, CLIENT_FRAMES, {
     ClientFrame::Hello { .. } => "hello",

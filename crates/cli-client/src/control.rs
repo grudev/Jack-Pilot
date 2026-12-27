@@ -1,5 +1,6 @@
-//! The control connection: one request at a time.
+//! The control connection: one request at a time, and the tests of the setup, which come by themselves.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use jack_pilot_proto::wire::{
@@ -21,6 +22,8 @@ pub(crate) struct Control<'a> {
     client: &'a Client,
     link: Link,
     last_id: u64,
+    /// Those that came while a request was waiting for its answer, decoded and as they came.
+    tests: VecDeque<(ControlEvent, Value)>,
 }
 
 impl<'a> Control<'a> {
@@ -44,7 +47,35 @@ impl<'a> Control<'a> {
             client,
             link,
             last_id: 0,
+            tests: VecDeque::new(),
         })
+    }
+
+    /// Waits for the next test message or test notification, for as long as the connection lasts. Returns it
+    /// decoded and as it came.
+    pub async fn next_test(&mut self) -> Result<(ControlEvent, Value), Failure> {
+        loop {
+            if let Some(test) = self.tests.pop_front() {
+                return Ok(test);
+            }
+            let (raw, message) = read(&self.link.next().await?);
+            if let Ok(Incoming::Known(ControlMessage::Event(event))) = message {
+                self.take(event, raw);
+            }
+        }
+    }
+
+    fn take(&mut self, event: ControlEvent, raw: Value) {
+        match event {
+            ControlEvent::Addresses { addrs } => {
+                // Only for the next time, so it is no reason to fail now.
+                let folder = &self.client.folder;
+                let _ = folder.set_addresses(self.client.daemon(), &addrs);
+            }
+            ControlEvent::TestMessage { .. } | ControlEvent::TestNotification { .. } => {
+                self.tests.push_back((event, raw));
+            }
+        }
     }
 
     /// Returns the answer decoded and as it came. An error of the daemon is a [`Failure::Refused`], and
@@ -77,11 +108,7 @@ impl<'a> Control<'a> {
                             result => Ok((result, raw)),
                         };
                     }
-                    Incoming::Known(ControlMessage::Event(ControlEvent::Addresses { addrs })) => {
-                        // Only for the next time, so it is no reason to fail now.
-                        let folder = &self.client.folder;
-                        let _ = folder.set_addresses(self.client.daemon(), &addrs);
-                    }
+                    Incoming::Known(ControlMessage::Event(event)) => self.take(event, raw),
                     // The daemon could not read the `id`, and there is only this one request.
                     Incoming::Known(ControlMessage::Link(ControlLink::Error { code, message })) => {
                         return Err(Failure::Refused { code, message });

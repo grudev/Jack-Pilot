@@ -21,6 +21,7 @@ use jack_pilot::net::Present;
 use jack_pilot::service::launchd::{Agent, Status};
 use jack_pilot::setup::{self, Folders, Outside, Place, Programs, Service, Step};
 use jack_pilot::state::NO_BACKUP_MARK;
+use jack_pilot_proto::Fingerprint;
 
 use super::{eventually, pretend_names, DAEMON};
 
@@ -296,6 +297,7 @@ impl Ended {
 }
 
 type Hook = Box<dyn FnOnce()>;
+type Pairing = Box<dyn FnMut() -> Result<Fingerprint>>;
 
 #[derive(Default)]
 pub struct World {
@@ -310,6 +312,8 @@ pub struct World {
     pub firewall: &'static str,
     /// What happens at the first point with this name.
     pub meanwhile: Option<(String, Hook)>,
+    /// Pairs a device with the daemon of the test. Without it nothing may ask for that.
+    pub pair: Option<Pairing>,
     /// Everything that happened, in order.
     events: Vec<String>,
     points: usize,
@@ -397,6 +401,15 @@ impl Outside for Terminal {
 
     fn start_agent(&mut self, agent: &Agent) -> Result<()> {
         agent.start()
+    }
+
+    fn pair(&mut self, _: &Path) -> Result<Fingerprint> {
+        self.note("pair".into());
+        // Not borrowed meanwhile: what it does can look at this world.
+        let mut pair = self.0.borrow_mut().pair.take().expect("a pairing");
+        let paired = pair();
+        self.0.borrow_mut().pair = Some(pair);
+        paired
     }
 
     fn now(&mut self) -> SystemTime {

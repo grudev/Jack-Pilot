@@ -77,6 +77,17 @@ In the last two cases, an `oldest_seq` above 1 in `ready` means that older histo
 - **Escaping:** the daemon has made invisible and direction-changing characters visible, as `\u202e` and the like. Line breaks and tabs stay in `text`. In every field but `text`, the path of the home folder is `~`. A prompt can hold anything a person typed, also a password.
 - **Code `busy`:** the Mac cannot read its log now.
 
+### The test at the end of the setup
+
+`test_message` and `test_notification` are control events. The daemon sends them only when the person at the Mac tries out a paired device, as `jack-pilot setup` does after the pairing, and only to that device. They belong to no session, and neither a session nor the audit log keeps them.
+
+- **What the client does:** it shows the `text`, a `test_notification` as a notification, and then sends the control request `confirm_test`. Its `test` is the `id` of the event. Its own `id` is the one that every request has. The reply is `confirmed`.
+- **What counts:** a confirmation from the device that was asked, for a test that is still open, and once. Anything else gets the code `not_pending` and changes nothing.
+- **How long a test is open:** until it is confirmed, the time that the Mac waits is over, or the device has no control connection any more. It stays open if one connection ends while the device has another one. The daemon doesn't send it again by itself. The person can try again, and that is a new test with another `id`.
+- **More than one connection:** each control connection that the device has when the test is sent gets the event, with the same `id`. One that it opens later doesn't get it, but the device can confirm the test there too. One confirmation is enough.
+- **A client that doesn't know them:** it ignores them, like any unknown event. The Mac then says that the device is connected but didn't confirm.
+- **`text`:** escape it before showing it.
+
 ### Permission requests and questions
 
 Jack waits until somebody answers a `permission_request` or a `question_request`. The phone answers with `permission_reply` or `question_reply`.
@@ -156,7 +167,7 @@ A newer app or daemon can send a type that the other side does not know. This mu
 | `no_such_device` | No paired device has this fingerprint. |
 | `not_running` | The session exists, but Jack does not run in it. Also an answer to `start_session` and `resume_session`: see below. |
 | `busy` | The session or the daemon cannot do this now. Try again later. |
-| `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. |
+| `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. For `confirm_test`: this device has no open test with that `id`. |
 
 `start_session` and `resume_session` get `not_running` for one of three reasons, and `message` says which. What Jack wrote first is not what the daemon expects, so this version of Jack isn't supported. Or Jack did not write its first message in time. In both cases the daemon has stopped it. Or the daemon can't use its file with the model settings, and its environment has not all that Jack needs. Then Jack was not started, and this stays so until the daemon is started again. Each time there is no new session, and a resumed one is as before; don't try again by itself. A Jack that ends by itself without writing anything is not this error: the reply is `started` or `resumed`, and `pilot_session_stopped` with `requested` false follows in the session.
 

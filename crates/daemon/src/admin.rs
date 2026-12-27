@@ -34,6 +34,7 @@ use tokio::task::{spawn_blocking, JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
 use crate::audit::{self, Audit, Who};
+use crate::control::{Test, Tested, Tests};
 use crate::devices::{self, Device, Devices, Revoked};
 use crate::net::Live;
 use crate::pair::{self, Pairs};
@@ -55,6 +56,8 @@ const ANSWER_TIME: Duration = Duration::from_secs(30);
 const LOCKED_TIME: Duration = Duration::from_secs(15);
 /// Commands at the same time. More of them wait.
 const MAX_TALKS: usize = 16;
+/// The most that a test of a device may wait, for each of its two parts.
+const LONGEST_TEST: Duration = Duration::from_secs(5 * 60);
 /// For the open conversations when the daemon stops.
 const STOP_TIME: Duration = Duration::from_secs(1);
 
@@ -71,6 +74,16 @@ pub(crate) enum Request {
     /// Open the port for a new device. The daemon answers with [`Reply::PairingOpen`], maybe with
     /// [`Reply::MayPair`], which waits for an [`Answer`], and then with how it ended.
     Pair,
+    /// Send a test to one device, and wait until it has confirmed it. For a person at the terminal, like
+    /// [`Request::Pair`], and the command has to check that.
+    Test {
+        device: Fingerprint,
+        test: Test,
+        /// How long the device may take to connect.
+        connect_ms: u64,
+        /// And then to confirm.
+        answer_ms: u64,
+    },
 }
 
 /// What the person at the Mac says to [`Reply::MayPair`].
@@ -127,6 +140,11 @@ pub(crate) enum Reply {
     NotPaired {
         reason: String,
     },
+    Tested {
+        tested: Tested,
+        /// Whether the device has ever been connected.
+        seen: bool,
+    },
     /// For the person at the Mac: it can name files.
     Failed {
         reason: String,
@@ -160,18 +178,20 @@ struct Desk {
     live: Option<Live>,
     /// Where the daemon listens now. `None` without a daemon.
     listening: Option<Listening>,
+    tests: Tests,
 }
 
 /// The addresses of the open entrance, as they change.
 type Listening = watch::Receiver<Vec<SocketAddr>>;
 
 impl Desk {
-    fn new(state: &State, live: Option<Live>, listening: Option<Listening>) -> Self {
+    fn new(state: &State, live: Option<Live>, listening: Option<Listening>, tests: Tests) -> Self {
         Self {
             devices: state.devices(),
             audit: state.audit(),
             live,
             listening,
+            tests,
         }
     }
 
@@ -193,6 +213,30 @@ impl Desk {
             Request::Pair => Reply::Failed {
                 reason: "only a running daemon can pair a device".into(),
             },
+            Request::Test { .. } => Reply::Failed {
+                reason: "only a running daemon can send a test".into(),
+            },
+        }
+    }
+
+    fn find(&self, device: &Fingerprint) -> Option<Device> {
+        let mut devices = self.devices.list().into_iter();
+        devices.find(|d| d.fingerprint == *device)
+    }
+
+    async fn test(&self, device: Fingerprint, test: Test, times: [u64; 2]) -> Reply {
+        if self.find(&device).is_none() {
+            return Reply::Unknown;
+        }
+        let [connect, answer] = times.map(|ms| Duration::from_millis(ms).min(LONGEST_TEST));
+        let tested = self.tests.send(&device, test, connect, answer).await;
+        // Again, because it may have been revoked meanwhile.
+        match self.find(&device) {
+            Some(device) => Reply::Tested {
+                tested,
+                seen: device.last_seen.is_some(),
+            },
+            None => Reply::Unknown,
         }
     }
 
@@ -337,8 +381,14 @@ pub(crate) struct Admin {
 }
 
 impl Admin {
-    pub fn open(socket: Socket, state: &State, live: Live, listening: Listening) -> Result<Self> {
-        Self::open_for(this_user(), socket, state, live, listening)
+    pub fn open(
+        socket: Socket,
+        state: &State,
+        live: Live,
+        listening: Listening,
+        tests: Tests,
+    ) -> Result<Self> {
+        Self::open_for(this_user(), socket, state, live, listening, tests)
     }
 
     /// Only `user` gets an answer. It is an argument because a test cannot be somebody else.
@@ -348,12 +398,13 @@ impl Admin {
         state: &State,
         live: Live,
         listening: Listening,
+        tests: Tests,
     ) -> Result<Self> {
         let Socket { socket, file } = socket;
         let listener = socket
             .listen(MAX_TALKS as u32)
             .with_context(|| format!("cannot listen on {}", file.0.display()))?;
-        let desk = Desk::new(state, Some(live), Some(listening));
+        let desk = Desk::new(state, Some(live), Some(listening), tests);
         let pairs = Arc::new(Pairs::new(state)?);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(serve(listener, file, desk, pairs, user, stopped));
@@ -407,6 +458,17 @@ async fn talk(desk: Desk, pairs: Arc<Pairs>, user: u32, stream: tokio::net::Unix
     let mut link = Link::new(stream);
     let reply = match link.receive().await {
         Ok(Request::Pair) => return pairs.converse(link).await,
+        Ok(Request::Test {
+            device,
+            test,
+            connect_ms,
+            answer_ms,
+        }) => tokio::select! {
+            reply = desk.test(device, test, [connect_ms, answer_ms]) => reply,
+            // The command says nothing more, so it is gone. Then nobody wants to know, and the device must not
+            // get a test when it connects later.
+            _ = read_message::<Answer>(&mut link.read) => return,
+        },
         // It goes on to its end, even if nobody waits for the answer any more.
         Ok(request) => match spawn_blocking(move || desk.answer(&request)).await {
             Ok(reply) => reply,
@@ -505,7 +567,7 @@ pub(crate) fn ask(dir: &Path, request: &Request) -> Result<Reply> {
             );
         }
         if let Some(state) = try_open(&dir)? {
-            return Ok(Desk::new(&state, None, None).answer(request));
+            return Ok(Desk::new(&state, None, None, Tests::default()).answer(request));
         }
         if let Some(stream) = connect(&dir, deadline)? {
             return converse(stream, request);
@@ -516,8 +578,7 @@ pub(crate) fn ask(dir: &Path, request: &Request) -> Result<Reply> {
 /// Whether a daemon answers on the socket of this folder. Unlike [`ask`] this never opens or locks the
 /// state and creates nothing, so it cannot answer in the daemon's place or keep one from starting.
 pub(crate) fn daemon_answers(dir: &Path, limit: Duration) -> bool {
-    let reply = ask_running(dir, &Request::Devices, limit);
-    matches!(reply, Ok(Reply::Devices { .. }))
+    daemon_devices(dir, limit).is_some()
 }
 
 /// Where the daemon of this folder listens, asked like [`daemon_answers`]. `None` if none answers, and
@@ -528,6 +589,32 @@ pub(crate) fn daemon_status(dir: &Path, limit: Duration) -> Option<Option<Vec<So
         Ok(Reply::Failed { .. }) => Some(None),
         _ => None,
     }
+}
+
+/// The paired devices as the daemon of this folder knows them. `None` if none answers.
+pub(crate) fn daemon_devices(dir: &Path, limit: Duration) -> Option<Vec<Listed>> {
+    match ask_running(dir, &Request::Devices, limit) {
+        Ok(Reply::Devices { devices }) => Some(devices),
+        _ => None,
+    }
+}
+
+/// Has the daemon of this folder send a test to a device. Returns when the device has confirmed it, or when one
+/// of the two times is over.
+pub(crate) fn send_test(
+    dir: &Path,
+    device: Fingerprint,
+    test: Test,
+    connect: Duration,
+    answer: Duration,
+) -> Result<Reply> {
+    let request = Request::Test {
+        device,
+        test,
+        connect_ms: connect.as_millis() as u64,
+        answer_ms: answer.as_millis() as u64,
+    };
+    ask_running(dir, &request, connect + answer + ANSWER_TIME)
 }
 
 /// One question to a daemon that runs, and nothing else.
@@ -652,7 +739,9 @@ fn converse(mut stream: UnixStream, request: &Request) -> Result<Reply> {
         Ok(serde_json::from_slice(&line_back)?)
     };
     exchange().context(match request {
-        Request::Devices | Request::Status | Request::Pair => "no answer from the daemon",
+        Request::Devices | Request::Status | Request::Pair | Request::Test { .. } => {
+            "no answer from the daemon"
+        }
         Request::Revoke { .. } => {
             "no answer from the daemon, so the device may still be paired. See: jack-pilot devices"
         }
@@ -698,7 +787,8 @@ mod tests {
         let refused = UnixStream::connect(&path).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
 
-        let admin = Admin::open(socket, &state, Live::default(), nowhere()).unwrap();
+        let admin =
+            Admin::open(socket, &state, Live::default(), nowhere(), Tests::default()).unwrap();
         assert!(UnixStream::connect(&path).is_ok());
         admin.close().await;
         assert!(!path.exists());
@@ -751,7 +841,15 @@ mod tests {
         // shows that the same request works.
         for (user, let_in) in [(this_user() + 1, false), (this_user(), true)] {
             let socket = Socket::bind(&state).unwrap();
-            let admin = Admin::open_for(user, socket, &state, Live::default(), nowhere()).unwrap();
+            let admin = Admin::open_for(
+                user,
+                socket,
+                &state,
+                Live::default(),
+                nowhere(),
+                Tests::default(),
+            )
+            .unwrap();
             let mut stream = UnixStream::connect(tmp.path().join(SOCKET)).unwrap();
             stream.set_read_timeout(Some(ANSWER_TIME)).unwrap();
             // Both can fail when the daemon hangs up.
@@ -774,7 +872,8 @@ mod tests {
         state.devices().add(device(1, "Phone")).unwrap();
         let path = tmp.path().join(SOCKET);
         let socket = Socket::bind(&state).unwrap();
-        let admin = Admin::open(socket, &state, Live::default(), nowhere()).unwrap();
+        let admin =
+            Admin::open(socket, &state, Live::default(), nowhere(), Tests::default()).unwrap();
 
         let long = vec![b'a'; MAX_REQUEST + 1];
         let begin = Instant::now();
@@ -828,7 +927,8 @@ mod tests {
         let socket = Socket::bind(&state).unwrap();
         // A socket that does not listen yet, and then the daemon.
         assert!(!daemon_answers(tmp.path(), LIMIT));
-        let admin = Admin::open(socket, &state, Live::default(), nowhere()).unwrap();
+        let admin =
+            Admin::open(socket, &state, Live::default(), nowhere(), Tests::default()).unwrap();
         assert!(daemon_answers(tmp.path(), LIMIT));
         admin.close().await;
         assert!(!daemon_answers(tmp.path(), LIMIT));

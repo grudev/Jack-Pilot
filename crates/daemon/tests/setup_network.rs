@@ -402,6 +402,11 @@ impl Mac {
         let jack = self.path("jack");
         std::fs::write(&jack, "#!/bin/sh\necho '9.8.7 (Jack)'\n").unwrap();
         std::fs::set_permissions(&jack, PermissionsExt::from_mode(0o700)).unwrap();
+        // macOS looks at each new program when it starts for the first time, at one after the other for the
+        // whole Mac. On a busy one that takes longer than the wizard waits for an answer. So the first start is
+        // here, without a limit.
+        let said = std::process::Command::new(&jack).output().unwrap();
+        assert!(said.status.success());
     }
 
     /// A daemon of launchd that runs, with the state folder of this Mac.

@@ -29,7 +29,7 @@ use super::conn::Server;
 use super::listen::Door;
 use super::*;
 use crate::audit::Who;
-use crate::control::handle;
+use crate::control::{handle, Tests};
 use crate::devices::{Device, Revoked};
 use crate::session::{Manager, Settings, Times};
 use crate::state::tests::{chmod, open, private_tempdir};
@@ -212,7 +212,7 @@ fn daemon() -> impl Fn(Connection) -> BoxFuture<'static, ()> + Clone + Send + Sy
     move |connection| {
         let (manager, dir) = (manager.clone(), dir.clone());
         Box::pin(async move {
-            handle(connection, manager).await;
+            handle(connection, manager, Tests::default()).await;
             drop(dir);
         })
     }

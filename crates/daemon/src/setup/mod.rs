@@ -16,6 +16,7 @@
 
 mod config;
 mod folders;
+mod pair;
 mod place;
 mod record;
 mod service;
@@ -27,6 +28,7 @@ mod wireguard;
 use anyhow::{ensure, Context, Result};
 
 pub use folders::ProjectFolders;
+pub use pair::PairDevice;
 pub use place::{Folders, Outside, Place, Programs};
 pub use record::{Change, Thing, Value};
 use record::{Entry, Progress, Record};
@@ -47,6 +49,7 @@ pub(crate) fn steps() -> Vec<Box<dyn Step>> {
         Box::new(Sleep),
         Box::new(ProjectFolders::default()),
         Box::new(Service::from_terminal()),
+        Box::new(PairDevice::default()),
     ]
 }
 
@@ -127,12 +130,23 @@ pub trait Step {
         Ok(Undo::Go)
     }
 
+    /// Whether [`Step::before_undo`] answers [`Undo::Stay`] to every change of this step. Then an undo goes on
+    /// also if [`Step::look`] fails: there is nothing to take back, and the older changes still wait.
+    fn always_stays(&self) -> bool {
+        false
+    }
+
     /// Brings `change.before` back. It can be a change from an earlier run, so everything that is needed has to
     /// be in it or outside.
     fn undo(&mut self, place: &mut Place, change: &Change) -> Result<()>;
 
     /// Whether the step does what it is for, after all its changes. The frame has checked each value already.
     fn verify(&mut self, place: &mut Place) -> Result<()>;
+
+    /// The last line of the step, after [`Step::verify`].
+    fn done(&self) -> &'static str {
+        "Done and checked."
+    }
 }
 
 /// Goes through the steps, and on from where an earlier run stopped.
@@ -344,7 +358,7 @@ impl Frame<'_> {
         step.verify(self.place).context(
             "the changes were made, but the step does not work yet. The setup can undo them with --undo",
         )?;
-        self.tell("Done and checked.")?;
+        self.tell(step.done())?;
         Ok(End::Changed(changed))
     }
 
@@ -485,7 +499,10 @@ impl Frame<'_> {
     fn undo_one(&mut self, step: &mut dyn Step, entry: &Entry) -> Result<bool> {
         let change = &entry.change;
         let shown = change.thing.shown();
-        let mut now = step.look(self.place, &change.thing)?;
+        let mut now = match step.look(self.place, &change.thing) {
+            Err(_) if step.always_stays() => Value::not_kept(),
+            looked => looked?,
+        };
         if now.is(&change.before) {
             self.tell(&format!("\n{shown}: it is {} again already.", now.shown()))?;
             return Ok(true);

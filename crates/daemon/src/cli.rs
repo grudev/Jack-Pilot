@@ -18,7 +18,7 @@ use qrcode::{EcLevel, QrCode};
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Socket};
-use crate::control;
+use crate::control::{self, Tests};
 use crate::doctor;
 use crate::jack::guard;
 use crate::model::{self, ForJack, Model};
@@ -185,9 +185,13 @@ fn run(dir: &Path) -> Result<()> {
         // Before a phone can take one of the names.
         manager.recover();
         manager.clean_logs(state.config());
-        let handler = move |connection| control::handle(connection, manager.clone());
+        let tests = Tests::default();
+        let for_devices = tests.clone();
+        let handler =
+            move |connection| control::handle(connection, manager.clone(), for_devices.clone());
         let entrance = Entrance::open(&state, Options::new(state.config(), handler)).await?;
-        let admin = Admin::open(socket, &state, entrance.live(), entrance.listening())?;
+        let (live, listening) = (entrance.live(), entrance.listening());
+        let admin = Admin::open(socket, &state, live, listening, tests)?;
         let listening = entrance.listening().borrow().clone();
         let addrs: Vec<_> = listening.iter().map(ToString::to_string).collect();
         let line = if addrs.is_empty() {
@@ -343,21 +347,30 @@ fn revoke(state: StateDir, wanted: String) -> Result<()> {
     }
 }
 
-/// Ctrl-C and closing the window just end this process. The daemon notices it, refuses and closes the
-/// port.
 fn pair(state: StateDir) -> Result<()> {
     check_person(CHANGES_TRUST)?;
     // Or the port would stay open to the end of its time.
     end_with_the_terminal();
     let named = state.dir.is_some();
     let dir = state.dir()?;
-    let Some(mut pairing) = Pairing::open(&dir)? else {
+    if pair_here(&dir)?.is_none() {
         let option = if named { " with the same --state" } else { "" };
         bail!(
             "no daemon is running for {}, and only a running one can pair a phone. Start it in another \
              terminal window with `jack-pilot run`{option}, and then run this again",
             dir.display()
         );
+    }
+    Ok(())
+}
+
+/// One pairing in this terminal, for whoever has checked that a person sits at it. Returns the device, which can
+/// have been paired before. `None` if no daemon runs.
+///
+/// Ctrl-C and closing the window just end this process. The daemon notices it, refuses and closes the port.
+pub(crate) fn pair_here(dir: &Path) -> Result<Option<Fingerprint>> {
+    let Some(mut pairing) = Pairing::open(dir)? else {
+        return Ok(None);
     };
     // Whether the cursor is still behind the question.
     let mid_line = Arc::new(AtomicBool::new(false));
@@ -394,14 +407,14 @@ fn pair(state: StateDir) -> Result<()> {
                          connect. If you do not want that, remove it with `jack-pilot revoke`.",
                     );
                 }
-                return Ok(());
+                return Ok(Some(fingerprint));
             }
             Reply::AlreadyPaired { name, fingerprint } => {
                 let (name, key) = (printable(&name), fingerprint.short());
                 say(&format!(
                     "This device is already paired, as {name} ({key}). Nothing was changed."
                 ));
-                return Ok(());
+                return Ok(Some(fingerprint));
             }
             Reply::NotPaired { reason } => bail!("no device was added: {reason}"),
             Reply::Failed { reason } => bail!(reason),
@@ -512,7 +525,7 @@ pub(crate) fn is_yes(line: &str) -> bool {
 
 /// A name that a device chose, short enough to leave the rest of the line on the screen, and without a
 /// quotation mark that could end it early.
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     const LONGEST: usize = 40;
     let name = printable(name.trim()).replace('"', "\\\"");
     let mut short: String = name.chars().take(LONGEST).collect();

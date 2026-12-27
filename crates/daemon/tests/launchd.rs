@@ -10,6 +10,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -19,9 +20,9 @@ use common::service::*;
 use common::*;
 use jack_pilot::net::Present;
 use jack_pilot::service::launchd::{Agent, Session, Status, LOG};
-use jack_pilot::setup::{ProjectFolders, Sleep, Step, System, WireGuard};
+use jack_pilot::setup::{PairDevice, ProjectFolders, Sleep, Step, System, WireGuard};
 use jack_pilot::state::State;
-use jack_pilot_proto::PairingCode;
+use jack_pilot_proto::{Identity, PairingCode};
 use serde_json::{json, Value};
 
 const PLUTIL: &str = "/usr/bin/plutil";
@@ -882,9 +883,9 @@ const SETTINGS: [(&str, &str); 3] = [
 ];
 
 /// The whole wizard on a Mac of its own: the step and not the test makes the agent, and the real launchd runs
-/// the real daemon.
+/// the real daemon. In the last step the real client is paired and gets the test.
 struct SetUp {
-    mac: Mac,
+    mac: Rc<Mac>,
     wizard: Wizard,
 }
 
@@ -954,6 +955,18 @@ impl SetUp {
         }
         // For the client, and for the end of the test.
         mac.agent.program = wizard.copy();
+        let mac = Rc::new(mac);
+        let mut listening = None;
+        let pair = {
+            let mac = mac.clone();
+            move || {
+                mac.pair();
+                // It stays connected to the end of the test.
+                listening.replace(mac.client(&["listen"]));
+                Ok(Identity::load_or_create(&mac.root.join("client"))?.fingerprint)
+            }
+        };
+        wizard.world.borrow_mut().pair = Some(Box::new(pair));
         Self { mac, wizard }
     }
 
@@ -965,6 +978,7 @@ impl SetUp {
             Box::new(Sleep),
             Box::<ProjectFolders>::default(),
             self.wizard.step(),
+            Box::new(PairDevice::pretend(PATIENCE, PATIENCE)),
         ];
         self.wizard.go_with(undo, steps)
     }
@@ -979,9 +993,12 @@ fn launchd_setup_lists_exactly_the_chosen_projects() {
     assert_eq!(homes.trim_end(), mac.root.join("alex").to_str().unwrap());
     let port = mac.said();
     let port = port.lines().find_map(|l| l.strip_prefix("listening on "));
-    wizard.says(&[&format!("The daemon answers on {}.", port.unwrap())]);
+    wizard.says(&[
+        &format!("The daemon answers on {}.", port.unwrap()),
+        "Test message: the device has confirmed it.",
+        "Test notification: the device has confirmed it.",
+    ]);
 
-    mac.pair();
     let said = mac.ask(&["projects"]);
     let listed = said["projects"].as_array().unwrap();
     let names: Vec<_> = listed.iter().map(|p| p.as_str().unwrap()).collect();
@@ -1011,7 +1028,6 @@ fn launchd_setup_model_settings_reach_a_session() {
         }
     }
 
-    mac.pair();
     let got = mac.root.join("bin/got");
     // What came before is from the wizard, which asked for the version. On a busy Mac it doesn't wait for that.
     let before = std::fs::read_to_string(&got).unwrap_or_default();
@@ -1042,6 +1058,7 @@ fn launchd_setup_undo_leaves_nothing() {
     assert!(wizard.copy().exists() && wizard.settings().exists());
 
     assert_eq!(set_up.go(true), Ended::Well, "{}", wizard.said());
+    wizard.says(&["paired device 1: this stays."]);
     assert_ne!(started(pid), Some(was));
     assert_eq!(mac.agent.status().unwrap(), Status::NotInstalled);
     for domain in ["gui", "user"] {

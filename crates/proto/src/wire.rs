@@ -15,7 +15,9 @@
 //! 2. daemon: [`ControlLink::Ready`];
 //! 3. daemon: [`ControlEvent::Addresses`];
 //! 4. client: any number of [`ControlRequest`]s. The daemon answers each with one [`ControlReply`]
-//!    that has the same `id`, not always in order. A [`ControlEvent`] can come at any time.
+//!    that has the same `id`, not always in order. A [`ControlEvent`] can come at any time. To
+//!    [`ControlEvent::TestMessage`] and [`ControlEvent::TestNotification`] the client answers with
+//!    the request [`ControlOp::ConfirmTest`], once it has shown them.
 //!
 //! **Session**, one for each session the client follows:
 //! 1. client: [`ClientFrame::Hello`];
@@ -111,13 +113,18 @@ pub mod error_code {
     pub const NO_SUCH_SESSION: &str = "no_such_session";
     /// No paired device has this fingerprint, or not any more.
     pub const NO_SUCH_DEVICE: &str = "no_such_device";
-    /// The session exists, but its Jack process does not run. Resume it first.
+    /// The session exists, but Jack does not run in it. `start_session` and `resume_session` get it too,
+    /// when Jack could not be started, or was stopped because its first message did not come in time or
+    /// is not the one that the daemon expects. Then there is no new session, a resumed one is as before,
+    /// and `message` says why.
     pub const NOT_RUNNING: &str = "not_running";
     /// The session cannot do this now, for example because it is still stopping. Try again later.
     pub const BUSY: &str = "busy";
     /// A reply to a request that is not open: it was already answered, its turn was interrupted, its
     /// session ended, or there never was one of that kind with this `request_id`. A reply gets this
     /// and not [`NOT_RUNNING`], so that a second phone can say "already answered" and not "failed".
+    ///
+    /// Also for a test that this device was not asked to confirm, or not any more.
     pub const NOT_PENDING: &str = "not_pending";
 }
 
@@ -277,6 +284,7 @@ impl Tagged for ControlRequest {
             "list_devices",
             "revoke_device",
             "list_audit",
+            "confirm_test",
         ],
     )];
 }
@@ -323,6 +331,12 @@ pub enum ControlOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
     },
+    /// This device has shown a [`ControlEvent::TestMessage`] or a [`ControlEvent::TestNotification`]. It
+    /// counts once, and only from the device that got the test.
+    ConfirmTest {
+        /// The `id` of the event. The `id` of the request is its own, as in every request.
+        test: String,
+    },
 }
 
 /// Daemon to client, on a control connection. Each kind names its type in a field of its own, so an
@@ -346,11 +360,20 @@ impl Tagged for ControlMessage {
         (
             "result",
             &[
-                "projects", "sessions", "started", "resumed", "renamed", "stopped", "devices",
-                "revoked", "audit", "error",
+                "projects",
+                "sessions",
+                "started",
+                "resumed",
+                "renamed",
+                "stopped",
+                "devices",
+                "revoked",
+                "audit",
+                "confirmed",
+                "error",
             ],
         ),
-        ("event", &["addresses"]),
+        ("event", &["addresses", "test_message", "test_notification"]),
     ];
 }
 
@@ -372,6 +395,15 @@ pub enum ControlEvent {
     /// the list changes, so a phone paired on the LAN learns the VPN address without pairing again.
     /// A client ignores addresses in it that are not private.
     Addresses { addrs: Vec<IpAddr> },
+    /// The person at the Mac tries out whether messages get to this device, at the end of the setup. The
+    /// client shows the text and answers with [`ControlOp::ConfirmTest`]. It belongs to no session.
+    TestMessage {
+        /// Only for the confirmation.
+        id: String,
+        text: String,
+    },
+    /// The same for notifications: the client shows it as one.
+    TestNotification { id: String, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +446,8 @@ pub enum ControlResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<u64>,
     },
+    /// The daemon has taken the [`ControlOp::ConfirmTest`].
+    Confirmed,
     /// See [`error_code`].
     Error {
         code: String,
@@ -822,6 +856,10 @@ mod tests {
         fails::<ControlMessage>(r#"{"type":"ready"}"#);
         fails::<ControlMessage>(r#"{"result":"stopped"}"#);
         fails::<ControlMessage>(r#"{"event":"addresses","addrs":["shop-api"]}"#);
+        fails::<ControlMessage>(r#"{"event":"test_message","text":"t"}"#);
+        fails::<ControlMessage>(r#"{"event":"test_notification","id":"t-0001"}"#);
+        // The request has an `id` of its own, which doesn't say which test it confirms.
+        fails::<ControlRequest>(r#"{"id":1,"op":"confirm_test"}"#);
         fails::<ClientFrame>(r#"{"type":"say","id":"p1"}"#);
         fails::<AgentFrame>(r#"{"type":"accepted","ref":7}"#);
 

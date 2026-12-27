@@ -154,6 +154,7 @@ class SamplesTest {
         "control_request.list_audit.json" to
             request(13, ControlOp.ListAudit(before = 300, limit = 20)),
         "control_request.list_audit.newest.json" to request(14, ControlOp.ListAudit()),
+        "control_request.confirm_test.json" to request(15, ControlOp.ConfirmTest("t-0001")),
         "control_request.unknown.json" to
             unknown("""{"id": 8, "op": "from_the_future", "detail": "example"}""", requestId = 8),
     )
@@ -182,6 +183,7 @@ class SamplesTest {
                 next = null,
             ),
         ),
+        "control_reply.confirmed.json" to reply(15, ControlResult.Confirmed),
         "control_reply.error.no_such_device.json" to
             reply(12, ControlResult.Error(ErrorCode.NO_SUCH_DEVICE, "There is no such device.")),
         "control_reply.error.json" to reply(
@@ -195,6 +197,10 @@ class SamplesTest {
                 listOf("192.0.2.10", "2001:db8::10").map { checkNotNull(parseIpAddress(it)) },
             ),
         ),
+        "control_event.test_message.json" to
+            Known(ControlEvent.TestMessage("t-0001", "Messages from your Mac arrive here.")),
+        "control_event.test_notification.json" to
+            Known(ControlEvent.TestNotification("t-0002", "Notifications from your Mac arrive here.")),
         "control_event.unknown.json" to
             unknown("""{"event": "from_the_future", "detail": "example"}"""),
         // This id is not a request's.
@@ -414,6 +420,18 @@ class SamplesTest {
         )
         checkAll(replies, ControlMessage::decode)
         assertEquals("0404-0404-0404-0404", tabletKey.short)
+    }
+
+    @Test
+    fun test_messages_match_the_samples() {
+        fun <T> Samples<T>.of(vararg names: String): Samples<T> = names.associateWith { getValue(it) }
+        checkAll(controlRequests.of("control_request.confirm_test.json"), ControlRequest::decode)
+        val messages = controlMessages.of(
+            "control_event.test_message.json",
+            "control_event.test_notification.json",
+            "control_reply.confirmed.json",
+        )
+        checkAll(messages, ControlMessage::decode)
     }
 
     @Test
