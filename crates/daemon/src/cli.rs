@@ -83,8 +83,6 @@ enum Command {
     ///
     /// It can be stopped at any time with Ctrl-C and run again: it goes on where it stopped. It only runs in
     /// a terminal, and not from Jack.
-    // Not in the list of commands while no step sets up anything.
-    #[command(hide = true)]
     Setup {
         /// Take back what the setup has changed, the newest first
         #[arg(long)]

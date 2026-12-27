@@ -22,14 +22,14 @@ use serde::Serialize;
 
 pub(crate) use daemon::{daemon, listening};
 pub(crate) use devices::devices;
-pub(crate) use filevault::filevault;
+pub(crate) use filevault::{filevault, filevault_command, filevault_is_on};
 pub(crate) use jack::{jack, model_settings};
 pub(crate) use key::key;
-pub(crate) use macos::macos;
+pub(crate) use macos::{macos, macos_by, version_command};
 pub(crate) use projects::projects;
 pub(crate) use remote_login::remote_login;
 pub(crate) use sleep::sleep;
-pub(crate) use vpn::vpn;
+pub(crate) use vpn::{configured, is_private, tunnels, vpn};
 
 use crate::jack::launch;
 

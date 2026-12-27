@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Command;
 
 use super::{said, About, Check};
@@ -8,15 +9,23 @@ use crate::jack::version::shown;
 const UNLOCKS_OVER_SSH: u32 = 26;
 
 pub(crate) fn macos(setup: &Setup) -> Check {
-    let about = About("macos", "macOS version");
-    let mut command = Command::new(&setup.sw_vers);
+    macos_by(said(version_command(&setup.sw_vers), setup.limit).as_deref())
+}
+
+pub(crate) fn version_command(sw_vers: &Path) -> Command {
+    let mut command = Command::new(sw_vers);
     command.arg("-productVersion");
-    let version = said(command, setup.limit);
-    let major = version.as_deref().and_then(major);
+    command
+}
+
+/// By what [`version_command`] printed. `None` if it failed.
+pub(crate) fn macos_by(version: Option<&str>) -> Check {
+    let about = About("macos", "macOS version");
+    let major = version.and_then(major);
     let (Some(version), Some(major)) = (version, major) else {
         return about.unknown("See the version in System Settings > General > About.");
     };
-    let version = shown(&version);
+    let version = shown(version);
     if major < UNLOCKS_OVER_SSH {
         // A remark and no fault: everything else works.
         about.ok(format!(

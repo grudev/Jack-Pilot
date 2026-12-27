@@ -17,7 +17,8 @@ use jack_pilot_proto::identity::write_private;
 use crate::admin::printable;
 use crate::cli::{drop_what_was_typed, find_jack_in, is_yes};
 use crate::jack::launch;
-use crate::service::launchd::Agent;
+use crate::net::{this_machine, Present};
+use crate::service::launchd::{Agent, Status, LABEL};
 use crate::state;
 
 /// Of what one program prints.
@@ -43,6 +44,8 @@ pub struct Folders {
 #[derive(Clone, Debug)]
 pub struct Programs {
     pub sudo: PathBuf,
+    pub sw_vers: PathBuf,
+    pub fdesetup: PathBuf,
     pub pmset: PathBuf,
     pub launchctl: PathBuf,
     pub plutil: PathBuf,
@@ -69,6 +72,14 @@ pub trait Outside {
     fn run_here(&mut self, command: Command) -> Result<ExitStatus>;
     /// Whether something takes a TCP connection there.
     fn answers(&mut self, addr: SocketAddr, limit: Duration) -> bool;
+    /// The addresses that this Mac has now.
+    fn addresses(&mut self) -> Result<Vec<Present>>;
+    /// The launchd agent with the label, folder and programs of `named`, as its plist describes it, and what
+    /// launchd says about it. `None` if it is not installed.
+    fn agent(&mut self, named: &Agent) -> Result<Option<(Agent, Status)>>;
+    /// Returns when its process has ended.
+    fn stop_agent(&mut self, agent: &Agent) -> Result<()>;
+    fn start_agent(&mut self, agent: &Agent) -> Result<()>;
     fn now(&mut self) -> SystemTime;
     fn wait(&mut self, time: Duration);
     /// Something on the disk is about to change or has just changed. A test can end the run here, as Ctrl-C
@@ -132,6 +143,8 @@ impl Place {
         };
         let programs = Programs {
             sudo: "/usr/bin/sudo".into(),
+            sw_vers: "/usr/bin/sw_vers".into(),
+            fdesetup: "/usr/bin/fdesetup".into(),
             pmset: "/usr/bin/pmset".into(),
             launchctl: "/bin/launchctl".into(),
             plutil: "/usr/bin/plutil".into(),
@@ -229,6 +242,34 @@ impl Place {
     /// Whether something takes a TCP connection there.
     pub fn answers(&mut self, addr: SocketAddr, limit: Duration) -> bool {
         self.outside.answers(addr, limit)
+    }
+
+    pub fn addresses(&mut self) -> Result<Vec<Present>> {
+        self.outside.addresses()
+    }
+
+    /// The launchd agent of Jack Pilot, if its daemon works with this state folder.
+    pub(super) fn agent(&mut self) -> Result<Option<(Agent, Status)>> {
+        let named = Agent::named(
+            LABEL,
+            self.folders.agents.clone(),
+            self.programs.launchctl.clone(),
+            self.programs.plutil.clone(),
+        );
+        let same = |one: &Path, other: &Path| {
+            let real = std::fs::canonicalize(one).ok();
+            real.is_some() && real == std::fs::canonicalize(other).ok()
+        };
+        let found = self.outside.agent(&named)?;
+        Ok(found.filter(|(agent, _)| same(&agent.state, &self.folders.state)))
+    }
+
+    pub(super) fn stop_agent(&mut self, agent: &Agent) -> Result<()> {
+        self.outside.stop_agent(agent)
+    }
+
+    pub(super) fn start_agent(&mut self, agent: &Agent) -> Result<()> {
+        self.outside.start_agent(agent)
     }
 
     pub fn now(&mut self) -> SystemTime {
@@ -373,6 +414,28 @@ impl Outside for ThisMac {
 
     fn answers(&mut self, addr: SocketAddr, limit: Duration) -> bool {
         TcpStream::connect_timeout(&addr, limit).is_ok()
+    }
+
+    fn addresses(&mut self) -> Result<Vec<Present>> {
+        this_machine()().context("cannot list the addresses of this Mac")
+    }
+
+    fn agent(&mut self, named: &Agent) -> Result<Option<(Agent, Status)>> {
+        let status = named.status()?;
+        if status == Status::NotInstalled {
+            return Ok(None);
+        }
+        let (launchctl, plutil) = (named.launchctl.clone(), named.plutil.clone());
+        let agent = Agent::installed(&named.label, named.folder.clone(), launchctl, plutil)?;
+        Ok(Some((agent, status)))
+    }
+
+    fn stop_agent(&mut self, agent: &Agent) -> Result<()> {
+        agent.stop()
+    }
+
+    fn start_agent(&mut self, agent: &Agent) -> Result<()> {
+        agent.start()
     }
 
     fn now(&mut self) -> SystemTime {

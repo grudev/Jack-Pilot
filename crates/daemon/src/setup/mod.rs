@@ -14,22 +14,29 @@
 //!
 //! A new step gets a file of its own here and one line in [`steps`].
 
+mod config;
 mod place;
 mod record;
 mod ssh;
+mod system;
+mod wireguard;
 
 use anyhow::{ensure, Context, Result};
 
 pub use place::{Folders, Outside, Place, Programs};
 pub use record::{Change, Thing, Value};
 use record::{Entry, Progress, Record};
+pub use system::System;
+pub use wireguard::WireGuard;
 
 use crate::admin::printable;
 
 /// What the wizard does, in this order.
 pub(crate) fn steps() -> Vec<Box<dyn Step>> {
     vec![
-        Box::new(ssh::Ssh), //
+        Box::new(System::default()),
+        Box::new(WireGuard),
+        Box::new(ssh::Ssh),
     ]
 }
 
@@ -38,6 +45,8 @@ pub enum Found {
     AlreadyRight(String),
     NotNeeded(String),
     ToDo,
+    /// The setup can't go on, and that is no fault of it. The text says what the person has to do first.
+    Stop(String),
 }
 
 /// What a step wants to do after its own questions.
@@ -46,6 +55,8 @@ pub enum Plan {
     Changes(Vec<(Thing, Value)>),
     /// Nothing, and why, as one sentence for the person.
     Skip(String),
+    /// As [`Found::Stop`].
+    Stop(String),
 }
 
 /// How a change is taken back.
@@ -121,7 +132,15 @@ pub fn run(place: &mut Place, steps: &mut [Box<dyn Step>]) -> Result<()> {
         let title = step.title();
         frame.tell(&format!("\n{title}"))?;
         match frame.step(step.as_mut()) {
-            Ok(end) => ends.push((title, end)),
+            Ok(end) => {
+                let stop = matches!(end, End::Stopped);
+                ends.push((title, end));
+                if stop {
+                    frame.sum_up(&ends, &options)?;
+                    return frame
+                        .tell(&format!("To go on, run `jack-pilot setup{options}` again."));
+                }
+            }
             Err(e) => {
                 frame.sum_up(&ends, &options)?;
                 return Err(e).with_context(|| {
@@ -201,6 +220,8 @@ enum End {
     Changed(Vec<String>),
     /// And why.
     Skipped(String),
+    /// The setup ends here, and the person knows why.
+    Stopped,
 }
 
 struct Frame<'a> {
@@ -210,7 +231,7 @@ struct Frame<'a> {
 
 impl Frame<'_> {
     fn tell(&mut self, text: &str) -> Result<()> {
-        self.place.say(&wrapped(text))
+        tell(self.place, text)
     }
 
     /// On a line of its own that is never broken, so that it can be copied.
@@ -231,6 +252,7 @@ impl Frame<'_> {
                 return Ok(End::NotNeeded(line));
             }
             Found::ToDo => {}
+            Found::Stop(why) => return self.stopped(&why),
         }
         let only_away = "It is only needed to reach this Mac when you are away.";
         let for_away = step.only_for_remote_access();
@@ -244,6 +266,7 @@ impl Frame<'_> {
         let wanted = match step.plan(self.place)? {
             Plan::Changes(wanted) => wanted,
             Plan::Skip(why) => return self.skipped(&why),
+            Plan::Stop(why) => return self.stopped(&why),
         };
 
         let mut todo = Vec::new();
@@ -303,6 +326,11 @@ impl Frame<'_> {
     fn skipped(&mut self, why: &str) -> Result<End> {
         self.tell(&format!("Skipped: {why}"))?;
         Ok(End::Skipped(why.into()))
+    }
+
+    fn stopped(&mut self, why: &str) -> Result<End> {
+        self.tell(why)?;
+        Ok(End::Stopped)
     }
 
     /// Finds out about a change that was in doubt when an earlier run ended.
@@ -522,6 +550,7 @@ impl Frame<'_> {
                 End::NotNeeded(why) => format!("{title}: not needed. {why}"),
                 End::Changed(things) => format!("{title}: changed {}", things.join(", ")),
                 End::Skipped(why) => format!("{title}: skipped. {why}"),
+                End::Stopped => format!("{title}: the setup stopped here"),
             };
             self.tell(&line)?;
         }
@@ -540,6 +569,11 @@ fn given(entry: &Entry) -> String {
         Progress::Made => format!("The setup set it to {after} before."),
         Progress::Planned => format!("The setup was about to set it to {after}."),
     }
+}
+
+/// For the texts of the steps too.
+fn tell(place: &mut Place, text: &str) -> Result<()> {
+    place.say(&wrapped(text))
 }
 
 /// Breaks lines between words, for a terminal with 80 columns. The lines after a break get the space that is

@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
+use jack_pilot::setup::{Folders, Programs};
 use jack_pilot::state::{State, NO_BACKUP_MARK};
 use jack_pilot_proto::tls::server_config;
 use jack_pilot_proto::{Identity, PairingCode};
@@ -891,4 +892,34 @@ async fn pass(mut tcp: TcpStream, behind: Behind, way: watch::Receiver<Way>) {
     // Explicitly: a process that another test starts can have a copy of it for a moment, and then
     // dropping it would not end the connection.
     let _ = tcp.shutdown().await;
+}
+
+/// For a pretend [`jack_pilot::setup::Place`]: folders in `root`, and programs that don't exist.
+pub fn pretend_names(root: &Path) -> (Folders, Programs) {
+    let folder = |name: &str| root.join(name);
+    let folders = Folders {
+        state: folder("state"),
+        home: folder("home"),
+        agents: folder("agents"),
+        daemons: folder("daemons"),
+        sshd_config_d: folder("sshd_config.d"),
+        ssh_own: folder("ssh_own"),
+    };
+    let program = |name: &str| Path::new("/pretend").join(name);
+    let programs = Programs {
+        sudo: program("sudo"),
+        sw_vers: program("sw_vers"),
+        fdesetup: program("fdesetup"),
+        pmset: program("pmset"),
+        launchctl: program("launchctl"),
+        plutil: program("plutil"),
+        sshd: program("sshd"),
+        ssh_keygen: program("ssh-keygen"),
+        install: program("install"),
+        ping: program("ping"),
+        open: program("open"),
+        socketfilterfw: program("socketfilterfw"),
+        jack: None,
+    };
+    (folders, programs)
 }

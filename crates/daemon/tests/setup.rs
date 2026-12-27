@@ -16,10 +16,10 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{ensure, Context, Result};
-use common::{Window, DAEMON};
-use jack_pilot::setup::{
-    self, Change, Folders, Found, Outside, Place, Plan, Programs, Step, Thing, Undo, Value,
-};
+use common::{pretend_names, Window, DAEMON};
+use jack_pilot::net::Present;
+use jack_pilot::service::launchd::{Agent, Status};
+use jack_pilot::setup::{self, Change, Found, Outside, Place, Plan, Step, Thing, Undo, Value};
 use serde_json::{json, Value as Json};
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -121,6 +121,22 @@ impl Outside for Pretend {
 
     fn answers(&mut self, _: SocketAddr, _: Duration) -> bool {
         unreachable!("no step here asks the network")
+    }
+
+    fn addresses(&mut self) -> Result<Vec<Present>> {
+        unreachable!("no step here asks for addresses")
+    }
+
+    fn agent(&mut self, _: &Agent) -> Result<Option<(Agent, Status)>> {
+        unreachable!("no step here asks for the daemon")
+    }
+
+    fn stop_agent(&mut self, _: &Agent) -> Result<()> {
+        unreachable!("no step here stops the daemon")
+    }
+
+    fn start_agent(&mut self, _: &Agent) -> Result<()> {
+        unreachable!("no step here starts the daemon")
     }
 
     fn now(&mut self) -> SystemTime {
@@ -324,28 +340,7 @@ impl Mac {
     }
 
     fn place(&self) -> Place {
-        let folders = Folders {
-            state: self.path("state"),
-            home: self.path("home"),
-            agents: self.path("agents"),
-            daemons: self.path("daemons"),
-            sshd_config_d: self.path("sshd_config.d"),
-            ssh_own: self.path("ssh_own"),
-        };
-        let program = |name: &str| Path::new("/pretend").join(name);
-        let programs = Programs {
-            sudo: program("sudo"),
-            pmset: program("pmset"),
-            launchctl: program("launchctl"),
-            plutil: program("plutil"),
-            sshd: program("sshd"),
-            ssh_keygen: program("ssh-keygen"),
-            install: program("install"),
-            ping: program("ping"),
-            open: program("open"),
-            socketfilterfw: program("socketfilterfw"),
-            jack: None,
-        };
+        let (folders, programs) = pretend_names(self.dir.path());
         let outside = Pretend(self.world.clone(), self.dir.path().into());
         Place::new(folders, programs, Box::new(outside))
     }
@@ -1109,7 +1104,7 @@ fn setup_refuses_a_pipe() {
         r#"set -o pipefail; "$0" setup --state "$1" | cat"#,
         r#"set -o pipefail; "$0" setup | cat"#,
         r#""$0" setup --state "$1" </etc/hosts"#,
-        r#"set -o pipefail; echo y | "$0" setup --state "$1""#,
+        r#"set -o pipefail; echo n | "$0" setup --state "$1""#,
         r#"set -o pipefail; "$0" setup --undo --state "$1" | cat"#,
     ] {
         let (status, said) = real(script, home.path());
