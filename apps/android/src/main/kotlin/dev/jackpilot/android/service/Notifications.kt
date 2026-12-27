@@ -37,6 +37,20 @@ internal class Notifications(private val context: Context) {
     fun showConnection(state: LinkState) =
         manager.notify(CONNECTION_ID, connection(state))
 
+    /** Stays after the service has ended, so that the silence is not taken for an end. */
+    fun showGivenUp() {
+        val text = context.getString(R.string.notification_given_up)
+        val note = builder(CONNECTION, R.string.notification_stopped)
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .build()
+        manager.notify(GIVEN_UP_ID, note)
+    }
+
+    /** There is a connection again, or a new try. */
+    fun hideGivenUp() = manager.cancel(GIVEN_UP_ID)
+
     /** False if the user has turned these notifications off. */
     fun showEvent(): Boolean {
         val allowed = manager.areNotificationsEnabled() &&
@@ -67,6 +81,7 @@ internal class Notifications(private val context: Context) {
     companion object {
         const val CONNECTION_ID = 1
         private const val EVENT_ID = 2
+        private const val GIVEN_UP_ID = 3
         private const val CONNECTION = "connection"
         private const val EVENTS = "events"
 

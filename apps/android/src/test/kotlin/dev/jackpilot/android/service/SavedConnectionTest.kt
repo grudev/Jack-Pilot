@@ -1,5 +1,6 @@
 package dev.jackpilot.android.service
 
+import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.PairingCode
 import dev.jackpilot.core.session.AddressBook
@@ -38,7 +39,6 @@ class SavedConnectionTest {
             "daemon" to listOf(null, "x", 7),
             "addresses" to listOf(null, "", "mac.local", "192.0.2.10", 7),
             "port" to listOf(null, 0, -1, 70_000, "47600", 47600L),
-            "ping_seconds" to listOf(null, 0L, -5L, Long.MAX_VALUE, "45"),
         )
         for ((key, values) in wrong) for (value in values) {
             SavedConnection.save(preferences, saved)
@@ -48,11 +48,21 @@ class SavedConnectionTest {
     }
 
     @Test
+    fun `an interval that makes no sense is the usual one`() {
+        val usual = saved.copy(pingInterval = DaemonClient.DEFAULT_PING_INTERVAL)
+        for (value in listOf(null, 0L, -5L, Long.MAX_VALUE, "120")) {
+            SavedConnection.save(preferences, saved)
+            preferences.values["test_ping_seconds"] = value
+            assertEquals(usual, SavedConnection.load(preferences), "$value")
+        }
+    }
+
+    @Test
     fun `the secret of the code is not stored`() {
         val connection = assertNotNull(SavedConnection.of(code("192.168.7.10")))
         SavedConnection.save(preferences, connection)
         assertFalse(preferences.values.values.any { "AgICAg" in "$it" })
-        assertEquals(setOf("daemon", "addresses", "port", "ping_seconds"), preferences.values.keys)
+        assertEquals(setOf("daemon", "addresses", "port"), preferences.values.keys)
     }
 
     @Test

@@ -1,6 +1,7 @@
 //! The checks of `doctor`, one file for each subject. A check only reads, never asks for a password, and
-//! writes no secret, key, path of the user or value from a setting. What somebody else wrote goes through
-//! `printable`.
+//! writes no secret, no key and no path of the home folder. From `config.json` it writes the addresses to
+//! listen on and the names of the project folders. Of the model settings it writes which are missing, and
+//! never a value. What somebody else wrote goes through `printable`.
 
 mod daemon;
 mod devices;
@@ -21,14 +22,14 @@ use serde::Serialize;
 
 pub(crate) use daemon::{daemon, listening};
 pub(crate) use devices::devices;
-pub(crate) use filevault::filevault;
+pub(crate) use filevault::{filevault, filevault_command, filevault_is_on};
 pub(crate) use jack::{jack, model_settings};
 pub(crate) use key::key;
-pub(crate) use macos::macos;
+pub(crate) use macos::{macos, macos_by, version_command};
 pub(crate) use projects::projects;
 pub(crate) use remote_login::remote_login;
 pub(crate) use sleep::sleep;
-pub(crate) use vpn::vpn;
+pub(crate) use vpn::{configured, is_private, tunnels, vpn};
 
 use crate::jack::launch;
 

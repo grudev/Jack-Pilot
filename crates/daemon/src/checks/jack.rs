@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::{said, About, Check};
+use super::{key, said, About, Check};
 use crate::doctor::Setup;
 use crate::jack::{launch, version};
+use crate::model;
 
 pub(crate) fn jack(setup: &Setup) -> Check {
     let about = About("jack", "Jack");
@@ -35,22 +36,42 @@ fn without_home(line: &str, home: Option<&Path>) -> String {
     }
 }
 
-/// Only names, never a value or a part of one.
-pub(crate) fn model_settings(env: &[(OsString, OsString)]) -> Check {
+/// Only names, never a value or a part of one. `model.json` is loaded as the daemon does it, and what is in it
+/// is dropped here.
+pub(crate) fn model_settings(env: &[(OsString, OsString)], state: &Path) -> Check {
     let about = About("model_settings", "Model settings");
-    let missing = launch::missing_model_settings(env);
-    if missing.is_empty() {
-        return about.ok(
+    let missing = launch::missing_model_settings(env).join(" and ");
+    // The errors have the path of the state folder.
+    if model::is_there(state).is_err() {
+        return match key::is_private(state) {
+            Ok(true) => about.attention(
+                "model.json is not a file of yours that only you can use, so the daemon uses nothing of it.",
+                "Make model.json a file of your own, not a link and with no second name, with `chmod 600` \
+                 and no access list, and start the daemon again.",
+            ),
+            Ok(false) => key::open_folder(about),
+            // Then nobody knows whether there is such a file.
+            Err(_) => about.unknown("Look at the state folder with `ls -ld`."),
+        };
+    }
+    match model::load(state).map(|kept| kept.is_some()) {
+        Ok(true) => about.ok(
+            "There is a file with model settings that the daemon can use, also one that starts at login.",
+        ),
+        Ok(false) if missing.is_empty() => about.ok(
             "JACK_BASE_URL and JACK_MODEL are set here, but a daemon that starts at login does not get \
              them from your shell.",
-        );
-    }
-    let missing = missing.join(" and ");
-    about.attention(
-        format!(
-            "Missing here: {missing}; a daemon that starts at login does not get them from your shell \
-             either."
         ),
-        format!("Set {missing} where you start the daemon."),
-    )
+        Ok(false) => about.attention(
+            format!(
+                "Missing here: {missing}; a daemon that starts at login does not get them from your shell \
+                 either."
+            ),
+            format!("Set {missing} in the terminal where you start the daemon."),
+        ),
+        Err(_) => about.attention(
+            "model.json is damaged, so the daemon uses nothing of it.",
+            "Correct model.json or remove it, and start the daemon again.",
+        ),
+    }
 }

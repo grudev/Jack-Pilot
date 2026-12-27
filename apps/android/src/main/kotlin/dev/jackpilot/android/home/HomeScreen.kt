@@ -1,5 +1,6 @@
 package dev.jackpilot.android.home
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -80,6 +81,7 @@ internal fun HomeScreen(
     onChat: (SessionInfo) -> Unit,
     onDevices: () -> Unit,
     onAudit: () -> Unit,
+    @StringRes refused: Int? = null,
 ) {
     LaunchedEffect(model, connection) { model.connection(connection) }
     val owner = LocalLifecycleOwner.current
@@ -116,6 +118,9 @@ internal fun HomeScreen(
             model.notice?.let { NoticeText(it, model::closeNotice) }
             Projects(model)
             Sessions(model, onChat)
+            refused?.let {
+                Text(stringResource(it), color = JackColors.SecondaryText, style = JackType.Small)
+            }
         }
     }
     StartSheet(model, connection)
@@ -320,8 +325,8 @@ private fun StopSheet(model: HomeModel, connection: LinkState) {
 
 /** The last [value] that was there, for a sheet that is still moving away. */
 @Composable
-private fun last(value: String?): String? {
-    val kept = remember { arrayOf(value) }
+internal fun <T : Any> last(value: T?): T? {
+    val kept = remember { mutableListOf(value) }
     if (value != null) kept[0] = value
     return kept[0]
 }

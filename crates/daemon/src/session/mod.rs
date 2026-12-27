@@ -53,8 +53,7 @@ pub(crate) fn find_projects(
 /// Whether no session can ever run in the folder with this real path, because it is the home folder or above
 /// it.
 pub(crate) fn holds_home(real: &Path, home: &Path) -> io::Result<bool> {
-    let identity = folder::Identity::from(&std::fs::metadata(real)?);
-    folder::holds_home(real, identity, home)
+    project::holds_home(real, home)
 }
 
 /// Whether Jack trusts the folder with this real path, as it is checked before a session starts.
@@ -74,8 +73,12 @@ pub enum ErrorKind {
     /// Another folder took its place while the session was starting. Jack did not run.
     FolderReplaced,
     CannotStart,
+    /// `model.json` can't be used, and the daemon's environment has not all that Jack needs. Jack did not run.
+    ModelSettings,
     /// Jack's first message is not what the daemon expects. It got no prompt and was stopped.
     JackNotSupported,
+    /// Jack did not say its first message in time. It got no prompt and was stopped.
+    JackSilent,
     /// The last Jack of this session may still be at work, and two must never share one.
     OldJackRuns,
     /// Not usable as the name of a session, for this reason.
@@ -109,9 +112,11 @@ impl ErrorKind {
             }
             Self::NoSuchSession => error_code::NO_SUCH_SESSION,
             Self::NotRunning => error_code::NOT_RUNNING,
-            // There is no code of its own for it. After `busy` a client tries again by itself, and each time
-            // a Jack would start that cannot be used.
-            Self::JackNotSupported => error_code::NOT_RUNNING,
+            // There is no code of their own for these. After `busy` a client tries again by itself, and each
+            // time a Jack would start that cannot be used.
+            Self::JackNotSupported | Self::JackSilent => error_code::NOT_RUNNING,
+            // Not over before the daemon is started again.
+            Self::ModelSettings => error_code::NOT_RUNNING,
             Self::EmptyPrompt | Self::BadPromptId | Self::BadName(_) => error_code::BAD_FRAME,
             // There is no code of their own for these. All of them can be over at the next try.
             Self::FolderReplaced
@@ -167,9 +172,16 @@ impl fmt::Display for Error {
             ErrorKind::FolderNotTrusted => "Jack does not trust this folder",
             ErrorKind::FolderReplaced => "the folder was replaced during the start",
             ErrorKind::CannotStart => "Jack could not be started",
+            ErrorKind::ModelSettings => {
+                "the model settings on the Mac can't be used; `jack-pilot doctor` there says more"
+            }
             ErrorKind::JackNotSupported => {
                 let version = &self.jack_version;
                 return write!(f, "This version of Jack isn't supported yet: {version}");
+            }
+            ErrorKind::JackSilent => {
+                "Jack did not answer in time and was stopped. An MCP server that does not answer can be the \
+                 reason."
             }
             ErrorKind::OldJackRuns => "the last Jack of this session may still be running",
             ErrorKind::BadName(why) => why,

@@ -26,12 +26,15 @@ import okhttp3.WebSocketListener
  * while the phone is awake. Its clock stands still during sleep.
  * @param onError hears what is behind each [TransportProblem], on any thread. The messages can
  * contain addresses.
+ * @param onPing hears each ping of the Mac and each reply to ours, with the path of the connection, on
+ * the thread that reads it. The phone is awake then.
  * @param refusal only the tests change it, because Java's TLS server can't send the real one
  */
 class DaemonClient(
     private val identity: PhoneIdentity,
     private val pingInterval: Duration = DEFAULT_PING_INTERVAL,
     private val refusal: String = ACCESS_DENIED,
+    private val onPing: (path: String) -> Unit = {},
     private val onError: (TransportProblem, Throwable) -> Unit = { _, _ -> },
 ) : Transport {
     override fun open(
@@ -49,7 +52,7 @@ class DaemonClient(
             .encodedPath(path)
             .build()
         val proven = ProvenKey(daemon)
-        val socket = httpClient(daemon, proven)
+        val socket = httpClient(daemon, proven) { onPing(path) }
             .newWebSocket(Request.Builder().url(url).build(), Events(proven, listener))
         return Connection(socket)
     }
@@ -69,7 +72,11 @@ class DaemonClient(
      * A new client and TLS context for each connection. So there is no pooled connection and no TLS
      * session to resume that was checked against another key.
      */
-    internal fun httpClient(daemon: Fingerprint, proven: ProvenKey): OkHttpClient {
+    internal fun httpClient(
+        daemon: Fingerprint,
+        proven: ProvenKey,
+        onPing: () -> Unit = {},
+    ): OkHttpClient {
         val trust = PinnedTrustManager(daemon)
         val tls = SSLContext.getInstance("TLSv1.3")
         tls.init(arrayOf(PhoneKeyManager(identity)), arrayOf(trust), null)
@@ -79,7 +86,7 @@ class DaemonClient(
         return OkHttpClient.Builder()
             .sslSocketFactory(tls.socketFactory, trust)
             .hostnameVerifier(proven)
-            .addInterceptor(MessageLimit)
+            .addInterceptor(MessageLimit(onPing))
             .connectionSpecs(listOf(tls13))
             .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
             .retryOnConnectionFailure(false)
@@ -136,6 +143,7 @@ class DaemonClient(
     }
 
     companion object {
+        /** The one place for it: a stored connection has one of its own only if a test set it. */
         val DEFAULT_PING_INTERVAL: Duration = Duration.ofSeconds(45)
         private const val NORMAL_CLOSE = 1000
     }

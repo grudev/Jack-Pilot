@@ -13,6 +13,7 @@ use std::ptr::null_mut;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jack_pilot::model::{self, Model};
 use jack_pilot::own_log::{self, Limits};
 use jack_pilot::state::NO_BACKUP_MARK;
 
@@ -107,11 +108,9 @@ fn run(dir: &Path) -> Command {
     let mut command = Command::new(PROGRAM);
     command.args(["run", "--state"]).arg(dir);
     command
+        .env_clear()
         .env("HOME", dir)
         .env("PATH", "/usr/bin:/bin")
-        .env_remove("JACK_BASE_URL")
-        .env_remove("JACK_MODEL")
-        .env_remove("JACK_API_KEY")
         .stdin(Stdio::null());
     command
 }
@@ -317,9 +316,10 @@ fn open_terminal() -> (File, OwnedFd) {
     unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
 }
 
-/// What is set, and which names `run` has to say.
+/// What is set, what `model.json` has if there is one, and which names `run` has to say.
 type Case = (
     &'static [(&'static str, &'static str)],
+    Option<[Option<&'static str>; 3]>,
     &'static [&'static str],
 );
 
@@ -328,25 +328,41 @@ fn run_names_the_model_settings_that_are_missing() {
     const URL: &str = "http://192.0.2.10/invented-url";
     const MODEL: &str = "invented-model";
     const KEY: &str = "invented-key";
-    let cases: [Case; 5] = [
-        (&[], &["JACK_BASE_URL", "JACK_MODEL"]),
+    let cases: [Case; 9] = [
+        (&[], None, &["JACK_BASE_URL", "JACK_MODEL"]),
         (
             &[("JACK_BASE_URL", URL), ("JACK_MODEL", "")],
+            None,
             &["JACK_MODEL"],
         ),
         (
             &[("JACK_MODEL", MODEL), ("JACK_API_KEY", KEY)],
+            None,
             &["JACK_BASE_URL"],
         ),
-        (&[("JACK_BASE_URL", URL), ("JACK_MODEL", MODEL)], &[]),
+        (&[("JACK_BASE_URL", URL), ("JACK_MODEL", MODEL)], None, &[]),
         // Only spaces are no value, as for the start of a session.
         (
             &[("JACK_BASE_URL", "  "), ("JACK_MODEL", MODEL)],
+            None,
             &["JACK_BASE_URL"],
         ),
+        // What the file has is not missing.
+        (&[], Some([Some(URL), Some(MODEL), Some(KEY)]), &[]),
+        (&[], Some([Some(URL), Some(" "), None]), &["JACK_MODEL"]),
+        (
+            &[("JACK_BASE_URL", "")],
+            Some([None, Some(MODEL), None]),
+            &["JACK_BASE_URL"],
+        ),
+        (&[("JACK_MODEL", MODEL)], Some([Some(URL), None, None]), &[]),
     ];
-    for (set, missing) in cases {
+    for (set, kept, missing) in cases {
         let dir = state_folder();
+        if let Some(kept) = kept {
+            let [url, model, key] = kept.map(|value| value.map(String::from));
+            model::save(dir.path(), &Model::new(url, model, key).unwrap()).unwrap();
+        }
         let (out, errors) = (dir.path().join("out"), dir.path().join("errors"));
         let mut command = run(dir.path());
         command.envs(set.iter().copied());
@@ -359,6 +375,9 @@ fn run_names_the_model_settings_that_are_missing() {
         let (out, errors) = (read(&out), read(&errors));
         let said: Vec<_> = errors.lines().filter(|l| l.contains("JACK_")).collect();
         assert_eq!(said.len(), usize::from(!missing.is_empty()), "{errors}");
+        // What helps today: nothing else sets them.
+        let helps = |line: &&str| line.contains("in the terminal") && !line.contains("setup");
+        assert!(said.iter().all(helps), "{errors}");
         for name in ["JACK_BASE_URL", "JACK_MODEL", "JACK_API_KEY"] {
             let named = said.iter().any(|line| line.contains(name));
             assert_eq!(named, missing.contains(&name), "{set:?}: {errors}");

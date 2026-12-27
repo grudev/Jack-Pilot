@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -826,18 +826,39 @@ fn changed_first_messages() -> Vec<(Value, String)> {
             json!({ "session_id": uuid::Uuid::new_v4().to_string() }),
             own.clone(),
         ),
-        // Another message is in the first place, or none at all.
+        // Another message is in the first place, or a line that is none.
         (
             json!(r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#),
             own.clone(),
         ),
-        (json!("Welcome to Jack!"), own.clone()),
-        (json!(false), own),
+        (json!("Welcome to Jack!"), own),
     ]
 }
 
 pub(super) fn unsupported(version: &str) -> String {
     format!("This version of Jack isn't supported yet: {version}")
+}
+
+/// What a person reads about a Jack that says nothing.
+pub(super) const SILENT: &str =
+    "Jack did not answer in time and was stopped. An MCP server that does not \
+                                 answer can be the reason.";
+
+/// For a Jack that says nothing. Long enough for a slow machine to start it, because it has to run.
+const SILENT_TIMES: Times = Times {
+    first: Duration::from_secs(10),
+    ..TIMES
+};
+
+/// The one Jack here ran, it is gone, and nothing else is left.
+fn nothing_is_left(setup: &Setup) {
+    let jacks = jacks(setup);
+    assert_eq!(jacks.len(), 1);
+    assert!(!runs(jacks[0]));
+    assert!(setup.manager.list().is_empty());
+    let sessions = std::fs::read_dir(setup.root.join("state/sessions")).unwrap();
+    assert_eq!(sessions.count(), 0);
+    assert!(!setup.root.join("received").exists());
 }
 
 /// The numbers of all Jacks that ever ran a session here.
@@ -850,27 +871,147 @@ pub(super) fn jacks(setup: &Setup) -> Vec<u32> {
 #[tokio::test]
 async fn contract_a_changed_first_message_is_refused_with_the_version() {
     for (init, version) in changed_first_messages() {
-        let times = Times {
-            // Long enough for a slow machine to start it, because the silent one has to run too.
-            first: Duration::from_secs(if init == json!(false) { 10 } else { 30 }),
-            ..TIMES
-        };
-        let setup = Setup::new(begins_with(&init), times);
+        let setup = Setup::new(begins_with(&init), TIMES);
         let refused = setup.start_in(&setup.shop).await.map(|_| ()).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::JackNotSupported, "{init}");
         assert_eq!(refused.to_string(), unsupported(&version), "{init}");
-        // It ran, it is gone, and nothing else is left.
-        let jacks = jacks(&setup);
-        assert_eq!(jacks.len(), 1, "{init}");
-        assert!(!runs(jacks[0]), "{init}");
-        assert!(setup.manager.list().is_empty());
-        let sessions = std::fs::read_dir(setup.root.join("state/sessions")).unwrap();
-        assert_eq!(sessions.count(), 0, "{init}");
-        assert!(!setup.root.join("received").exists());
+        nothing_is_left(&setup);
     }
     // `jack --version` can say nothing too.
     let nameless = Error::jack_not_supported("\n", String::new());
     assert_eq!(nameless.to_string(), unsupported("unknown"));
+}
+
+#[tokio::test]
+async fn a_silent_jack_gets_its_own_text() {
+    let setup = Setup::new(begins_with(&json!(false)), SILENT_TIMES);
+    let refused = setup.start_in(&setup.shop).await.map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::JackSilent);
+    assert_eq!(refused.to_string(), SILENT);
+    // After `busy` a client would try again by itself.
+    assert_eq!(refused.kind.code(), "not_running");
+    nothing_is_left(&setup);
+
+    // One that says something wrong is not silent.
+    let setup = Setup::new(begins_with(&json!("Welcome to Jack!")), TIMES);
+    let refused = setup.start_in(&setup.shop).await.map(|_| ()).unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::JackNotSupported);
+    assert_eq!(refused.to_string(), unsupported("jack 1.2.3"));
+    assert_eq!(refused.kind.code(), "not_running");
+}
+
+/// A script for a stand-in that starts something like an MCP server, and then begins with `init`.
+fn with_server(init: &Value) -> Value {
+    json!({ "first": [], "resumed": [], "init": init, "server": 120 })
+}
+
+/// The number of the server that the only stand-in here started.
+fn server(root: &Path) -> u32 {
+    let pids = std::fs::read_to_string(root.join("servers")).unwrap();
+    pids.trim().parse().expect("not one server")
+}
+
+#[tokio::test]
+async fn an_mcp_server_of_a_refused_jack_is_ended() {
+    // Like the server, in a group of its own, but no child of a Jack.
+    let mut other = Command::new("/bin/sleep");
+    let mut other = other.arg("120").process_group(0).spawn().unwrap();
+    // One that says nothing, and one that says something wrong at once.
+    for (init, times) in [
+        (json!(false), SILENT_TIMES),
+        (json!("Welcome to Jack!"), TIMES),
+    ] {
+        // It ignores SIGTERM, so this is how long it lives on.
+        let term = Duration::from_millis(500);
+        let setup = Setup::new(with_server(&init), Times { term, ..times });
+        let refused = setup.start_in(&setup.shop).await.map(|_| ());
+        // Only one that still runs, because the number of one that is gone can be another one's.
+        let left = Some(server(&setup.root)).filter(|pid| runs(*pid)).map(Ends);
+        assert!(refused.is_err(), "{init}");
+        assert!(left.is_none(), "{init}");
+        nothing_is_left(&setup);
+    }
+    let runs_on = other.try_wait().unwrap().is_none();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(runs_on, "a process that no Jack started was ended");
+}
+
+/// Once Jack is gone, nothing says whose child a process was. So it has to be seen before.
+#[tokio::test]
+async fn an_mcp_server_is_ended_also_if_the_refused_jack_has_ended_itself() {
+    let times = Times {
+        // For the line that comes after Jack's end.
+        settle: Duration::from_secs(20),
+        ..TIMES
+    };
+    let setup = Setup::new(json!([]), times);
+    // Its server gets a group of its own. The wrong first message comes from another command, once Jack has
+    // ended and its number is free, so a look at that moment finds nothing more.
+    let jack = setup.root.join("jack");
+    std::fs::rename(&jack, setup.root.join("jack.py")).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *stream-json*) set -m; /bin/sleep 120 >/dev/null 2>&1 &\n\
+         echo $! > '{0}/servers'\n\
+         (while kill -0 $$ 2>/dev/null; do sleep 0.02; done; echo Welcome) &\n\
+         sleep 2; exit;; esac\nexec /usr/bin/python3 '{0}/jack.py' \"$@\"\n",
+        setup.root.display()
+    );
+    std::fs::write(&jack, script).unwrap();
+    let private = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(&jack, private).unwrap();
+    let refused = setup.start_in(&setup.shop).await.map(|_| ()).unwrap_err();
+    let left = Some(server(&setup.root)).filter(|pid| runs(*pid)).map(Ends);
+    assert_eq!(refused.kind, ErrorKind::JackNotSupported);
+    assert!(left.is_none());
+}
+
+/// Only a refused start ends what its Jack started.
+#[tokio::test]
+async fn an_mcp_server_of_a_session_is_left_alone() {
+    let setup = Setup::new(with_server(&json!({})), TIMES);
+    let session = setup.start().await;
+    let server = Ends(server(&setup.root));
+    setup.prompt(&session, "go").await.unwrap();
+    turn_is_over(&session).await;
+    let end = setup.stop(&session).await.unwrap();
+    assert!(runs(server.0));
+    let left: Vec<_> = end.leftovers.iter().map(|p| p.pid).collect();
+    assert_eq!(left, [server.0]);
+}
+
+#[tokio::test]
+#[ignore = "only the daemon in the test after this one"]
+async fn session_refused_start_for_the_next_test() {
+    let Some(dir) = std::env::var_os(CHILD_DIR) else {
+        return;
+    };
+    let script = with_server(&json!(false));
+    let setup = Setup::in_folder(dir.as_ref(), script, SILENT_TIMES);
+    assert!(setup.start_in(&setup.shop).await.is_err());
+}
+
+/// In a process of its own, because that is how a test can read the log.
+#[test]
+fn the_log_names_what_a_refused_start_has_ended() {
+    let dir = private_tempdir();
+    let name = "session::tests::session_refused_start_for_the_next_test";
+    let out = again(name, dir.path()).output().unwrap();
+    assert!(out.status.success());
+    let log = String::from_utf8(out.stderr).unwrap();
+    let server = server(dir.path());
+    let line = |part: &str| log.lines().find(|l| l.contains(part));
+    let ended = line("after the refused start of session ").expect(&log);
+    assert!(
+        ended.ends_with(&format!(": ended sleep ({server})")),
+        "{log}"
+    );
+    // How long it waited, and nothing about versions.
+    assert!(
+        line(" was stopped: it said nothing for 10s").is_some(),
+        "{log}"
+    );
+    assert!(!log.contains("Tested are"), "{log}");
 }
 
 #[tokio::test]
@@ -912,8 +1053,9 @@ async fn contract_a_late_first_message_is_accepted() {
 fn contract_the_wait_for_the_first_message_fits_into_that_of_a_client() {
     let times = Times::default();
     assert!(times.first >= Duration::from_secs(75));
-    // At the end of the wait Jack may have to be killed, and one check before the start may be slow too.
-    let end = 2 * times.term + times.settle;
+    // At the end of the wait Jack may have to be killed, and then what it had started, with a moment
+    // after SIGKILL. And one check before the start may be slow too.
+    let end = 2 * times.term + times.term + children::KILLED + times.settle;
     let check = Duration::from_secs(20);
     assert!(check + times.first + end < Duration::from_secs(120));
 }
@@ -938,7 +1080,7 @@ async fn contract_a_jack_that_ignores_everything_is_ended_too() {
     let private = std::fs::Permissions::from_mode(0o700);
     std::fs::set_permissions(&jack, private).unwrap();
     let refused = setup.start_in(&setup.shop).await.map(|_| ()).unwrap_err();
-    assert_eq!(refused.to_string(), unsupported("jack 1.2.3"));
+    assert_eq!(refused.to_string(), SILENT);
     assert_eq!(
         refused.detail(),
         "it said nothing for 10s, and a likely cause is an MCP server that does not answer, because Jack \

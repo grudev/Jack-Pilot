@@ -267,6 +267,21 @@ fn launch_refuses_unsafe_requests() {
     assert!(setup.refusal(&guard).contains("own files"));
 }
 
+/// There lie the daemon's key, the devices that it trusts and the model settings.
+#[test]
+fn launch_refuses_the_state_folder() {
+    let setup = Setup::new();
+    let state = setup.root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    symlink(&state, setup.root.join("link")).unwrap();
+    for folder in [state, setup.root.join("link")] {
+        let session = Session::New(Uuid::new_v4());
+        let refused = setup.launch_named("login-fix", &folder, GUARD.as_ref(), session, &[]);
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("Jack Pilot's own files"), "{refused}");
+    }
+}
+
 #[test]
 fn guard_launcher_refuses_when_the_program_is_missing() {
     let setup = Setup::new();

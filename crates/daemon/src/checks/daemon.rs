@@ -13,8 +13,13 @@ const START: &str = "Start it with `jack-pilot run` (with the same --state, if y
 
 pub(crate) fn daemon(setup: &Setup, answers: bool) -> Check {
     let about = About("daemon", "Daemon");
-    let agent = Agent::named(&setup.label, setup.agents.clone());
-    let status = agent.status_with(&setup.launchctl, setup.limit);
+    let agent = Agent::named(
+        &setup.label,
+        setup.agents.clone(),
+        setup.launchctl.clone(),
+        setup.plutil.clone(),
+    );
+    let status = agent.status_with(setup.limit);
     // launchd has one daemon for this label, which may be of another state folder than the one looked at.
     let ours = match status {
         Ok(Status::NotInstalled) | Err(_) => None,
@@ -29,10 +34,10 @@ pub(crate) fn daemon(setup: &Setup, answers: bool) -> Check {
             ),
             None => about.ok("The daemon answers; whether launchd runs it could not be checked."),
         },
-        (true, Ok(_)) => about.ok("The daemon answers; it was started by hand, which is fine."),
-        (true, Err(_)) => {
+        (true, Ok(Status::Unknown) | Err(_)) => {
             about.ok("The daemon answers; whether launchd runs it could not be checked.")
         }
+        (true, Ok(_)) => about.ok("The daemon answers; it was started by hand, which is fine."),
         (false, Ok(status)) if status != Status::NotInstalled && ours != Some(true) => {
             let text = match ours {
                 Some(_) => {
@@ -52,6 +57,10 @@ pub(crate) fn daemon(setup: &Setup, answers: bool) -> Check {
         ),
         (false, Ok(Status::NotRunning { .. })) => about.attention(
             "launchd knows the daemon, but it does not run.",
+            "Look at daemon.log in the state folder.",
+        ),
+        (false, Ok(Status::Unknown)) => about.attention(
+            "No daemon answers, and whether launchd runs it could not be checked.",
             "Look at daemon.log in the state folder.",
         ),
         (false, Ok(Status::NotLoaded)) => about.attention(
@@ -144,7 +153,8 @@ mod tests {
         setup.limit = Duration::from_secs(30);
         let plist = root.join(format!("{}.plist", setup.label));
         let installed = |state: &Path| {
-            let mut agent = Agent::named(&setup.label, root.clone());
+            let (launchctl, plutil) = (setup.launchctl.clone(), setup.plutil.clone());
+            let mut agent = Agent::named(&setup.label, root.clone(), launchctl, plutil);
             agent.program = "/usr/local/bin/jack-pilot".into();
             agent.state = state.into();
             std::fs::write(root.join("jack"), "").unwrap();
@@ -162,6 +172,22 @@ mod tests {
             assert_eq!(found.text, "The daemon answers, and launchd runs it.");
             let found = daemon(&setup, false);
             assert!(found.text.starts_with("launchd runs a daemon"), "{found:?}");
+
+            // It runs, but the number cannot be read: neither "it runs" nor "it does not" would be known.
+            script(
+                &setup.launchctl,
+                "printf '\\tstate = running\\n\\tpid = ?\\n'",
+            );
+            for answers in [true, false] {
+                let found = daemon(&setup, answers);
+                assert!(
+                    found
+                        .text
+                        .contains("whether launchd runs it could not be checked"),
+                    "{found:?}"
+                );
+            }
+            script(&setup.launchctl, running);
         }
 
         // Another folder, and a link in the place of this one, which no daemon takes.

@@ -40,6 +40,8 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
         private set
     var exported by mutableStateOf<String?>(null)
         private set
+    var isHeld by mutableStateOf((app as DebugApp).isHeld)
+        private set
     private var codeProblem by mutableStateOf<String?>(null)
 
     val state get() = Connection.state
@@ -72,7 +74,7 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
             PackageManager.PERMISSION_GRANTED
         mayRunFreely = app.getSystemService(PowerManager::class.java)
             .isIgnoringBatteryOptimizations(app.packageName)
-        // After a reboot, for example, nothing else starts the service again.
+        // Also says it if the Mac has removed this phone.
         if (state == Connection.Off) Connection.resume(app)
     }
 
@@ -89,12 +91,22 @@ class ConnectModel(private val app: Application) : AndroidViewModel(app) {
             codeProblem = "The code has no private address in it, or no port."
             return
         }
+        hold(true)
         Connection.open(app, connection.copy(pingInterval = pingInterval))
+    }
+
+    /** Stays connected without a session, also when the app is closed. */
+    fun hold(value: Boolean) {
+        isHeld = value
+        (app as DebugApp).isHeld = value
     }
 
     fun tryAgain() = Connection.resume(app)
 
-    fun disconnect() = Connection.close(app)
+    fun disconnect() {
+        hold(false)
+        Connection.close(app)
+    }
 
     /** Takes effect at once, with a new connection if there is one. */
     fun changePingInterval(interval: Duration) {

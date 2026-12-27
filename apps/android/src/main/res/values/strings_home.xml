@@ -50,4 +50,13 @@
     <string name="home_off_network">This phone has no network.</string>
     <string name="home_off_wrong_key">Something else answers at your Mac’s address. It gets nothing from this phone.</string>
     <string name="home_off_version">Your Mac uses another version of Jack Pilot. Update it on both sides.</string>
+
+    <string name="ask_notifications_title">Allow notifications?</string>
+    <string name="ask_notifications_why">Android asks next, so that you hear when Jack is done or needs you.</string>
+    <string name="ask_battery_title">Stay connected while the phone sleeps?</string>
+    <string name="ask_battery_why">Android otherwise cuts the connection while the phone sleeps.</string>
+    <string name="ask_not_now">Not now</string>
+    <string name="home_no_notifications">Without notifications, you don’t hear when Jack is done or needs you. Android’s settings for this app have them.</string>
+    <string name="home_no_battery">While the phone sleeps, Android may cut the connection. Android’s settings for this app have this under “Battery”.</string>
+    <string name="home_no_both">You don’t hear when Jack is done or needs you, and Android may cut the connection while the phone sleeps. Android’s settings for this app have both: “Notifications” and “Battery”.</string>
 </resources>

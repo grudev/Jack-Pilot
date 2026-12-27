@@ -20,15 +20,21 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Socket};
 use crate::control;
 use crate::doctor;
-use crate::jack::{guard, launch};
+use crate::jack::guard;
+use crate::model::{self, ForJack, Model};
 use crate::net::{Entrance, Options};
 use crate::own_log;
 use crate::pair;
 use crate::session::{Manager, Settings, Times};
+use crate::setup::{self, Place};
 use crate::state::State;
 
 /// More parents than any real process has.
 const MAX_ANCESTORS: usize = 1000;
+
+/// Why only a person may run a command, as the beginning of a sentence.
+const CHANGES_TRUST: &str = "this command changes which devices are trusted";
+const CHANGES_THE_MAC: &str = "this command changes settings of this Mac";
 
 #[derive(Parser)]
 #[command(
@@ -74,6 +80,17 @@ enum Command {
         #[command(flatten)]
         state: StateDir,
     },
+    /// Set up this Mac step by step: each one is explained, and nothing changes without a yes.
+    ///
+    /// It can be stopped at any time with Ctrl-C and run again: it goes on where it stopped. It only runs in
+    /// a terminal, and not from Jack.
+    Setup {
+        /// Take back what the setup has changed, the newest first
+        #[arg(long)]
+        undo: bool,
+        #[command(flatten)]
+        state: StateDir,
+    },
     /// Report every step of the setup, what needs attention and what to do next. It changes nothing.
     Doctor {
         /// For programs
@@ -110,6 +127,7 @@ pub fn main() -> ExitCode {
         Command::Devices { state } => state.dir().and_then(|dir| devices(&dir)),
         Command::Revoke { device, state } => revoke(state, device),
         Command::Pair { state } => pair(state),
+        Command::Setup { undo, state } => setup(state, undo),
         Command::Doctor { json, state } => state.dir().and_then(|dir| doctor(dir, json)),
         Command::Guard { git } => return guard::run(&git),
     };
@@ -128,7 +146,7 @@ fn run(dir: &Path) -> Result<()> {
     // again and again, and each one adds to the log.
     own_log::watch(dir, own_log::Limits::default(), own_log::EVERY);
     let state = open_to_run(dir)?;
-    say_missing_model_settings();
+    let model = model_for_jack(model::load(dir));
     let settings = Settings {
         jack: find_jack().unwrap_or_else(|| {
             // Not the end: the devices can still be managed, and old sessions read.
@@ -152,7 +170,7 @@ fn run(dir: &Path) -> Result<()> {
 
         // First, because without it no device could be cut off.
         let socket = Socket::bind(&state)?;
-        let manager = Manager::open(settings, &state)?;
+        let manager = Manager::open_with(settings, model, &state)?;
         // Before a phone can take one of the names.
         manager.recover();
         manager.clean_logs(state.config());
@@ -188,18 +206,47 @@ fn doctor(dir: PathBuf, json: bool) -> Result<()> {
     writeln!(io::stdout(), "{}", text.trim_end()).context("cannot write the report")
 }
 
-/// A daemon that launchd started has none of them. Only the names are written, never a value.
-fn say_missing_model_settings() {
+/// What Jack gets from `model.json` beside the environment of this daemon. A file that can't be used is not the
+/// end: the devices can still be managed, and old sessions read. Only names are written, never a value.
+fn model_for_jack(kept: Result<Option<Model>>) -> ForJack {
+    let say = |line: &str| drop(writeln!(io::stderr(), "{line}"));
     let env: Vec<_> = std::env::vars_os().collect();
-    let missing = launch::missing_model_settings(&env);
-    if !missing.is_empty() {
-        let _ = writeln!(
-            io::stderr(),
-            "error: missing or empty in the environment of this daemon: {}. Jack can't reach a model \
-             without them",
-            missing.join(" and ")
-        );
+    let model = match kept {
+        Ok(kept) => kept.unwrap_or_default().beside(&env),
+        Err(e) => {
+            let model = ForJack::without_file(&env);
+            say(&if model.needs_file {
+                format!(
+                    "error: the model settings can't be used, so no session can start or be resumed until \
+                     the file is corrected and the daemon started again: {e:#}"
+                )
+            } else {
+                format!(
+                    "warning: the model settings can't be used, and sessions get only what is in the \
+                     environment of this daemon: {e:#}"
+                )
+            });
+            return model;
+        }
+    };
+    if model.kept_key_left_out {
+        say("warning: the key in model.json is not used, because JACK_BASE_URL in the environment of this \
+             daemon is not the one in that file");
     }
+    if model.own_key_left_out {
+        say("warning: JACK_API_KEY in the environment of this daemon is not used, because the address of the \
+             model comes from model.json");
+    }
+    let missing = model.missing(&env);
+    if !missing.is_empty() {
+        say(&format!(
+            "error: missing or empty in the environment of this daemon: {}. Jack can't reach a model without \
+             them. Set them in the terminal where you start the daemon. One that launchd starts at login does \
+             not get them",
+            missing.join(" and ")
+        ));
+    }
+    model
 }
 
 /// The first `jack` in `PATH`. A relative entry does not count: it would mean another folder for each
@@ -250,7 +297,7 @@ fn devices(dir: &Path) -> Result<()> {
 }
 
 fn revoke(state: StateDir, wanted: String) -> Result<()> {
-    check_person()?;
+    check_person(CHANGES_TRUST)?;
     let shown = printable(&wanted);
     let request = Request::Revoke { device: wanted };
     match admin::ask(&state.dir()?, &request)? {
@@ -288,13 +335,9 @@ fn revoke(state: StateDir, wanted: String) -> Result<()> {
 /// Ctrl-C and closing the window just end this process. The daemon notices it, refuses and closes the
 /// port.
 fn pair(state: StateDir) -> Result<()> {
-    check_person()?;
-    // Whoever started this may have both ignored, as `nohup` does and a shell for its background jobs.
-    // Then the port would stay open to the end of its time.
-    for end in [libc::SIGINT, libc::SIGHUP] {
-        // SAFETY: it only takes numbers, and the default action runs no code of ours.
-        unsafe { libc::signal(end, libc::SIG_DFL) };
-    }
+    check_person(CHANGES_TRUST)?;
+    // Or the port would stay open to the end of its time.
+    end_with_the_terminal();
     let named = state.dir.is_some();
     let dir = state.dir()?;
     let Some(mut pairing) = Pairing::open(&dir)? else {
@@ -356,6 +399,29 @@ fn pair(state: StateDir) -> Result<()> {
     }
 }
 
+/// The only place that makes a real [`Place`].
+fn setup(state: StateDir, undo: bool) -> Result<()> {
+    // Before anything is read or written.
+    check_person(CHANGES_THE_MAC)?;
+    end_with_the_terminal();
+    let mut place = Place::real(&state.dir()?)?;
+    let mut steps = setup::steps();
+    if undo {
+        setup::undo(&mut place, &mut steps)
+    } else {
+        setup::run(&mut place, &mut steps)
+    }
+}
+
+/// Ctrl-C and closing the window end this process. Whoever started it may have both ignored, as `nohup` does
+/// and a shell for its background jobs.
+fn end_with_the_terminal() {
+    for end in [libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: it only takes numbers, and the default action runs no code of ours.
+        unsafe { libc::signal(end, libc::SIG_DFL) };
+    }
+}
+
 /// The code goes to this terminal and nowhere else. The picture comes last, so that it is on the screen
 /// as a whole.
 fn show_code(code: &str, mac: &Fingerprint) -> Result<()> {
@@ -410,18 +476,23 @@ fn ask_person(name: &str, key: &Fingerprint) -> Result<()> {
         "{name} wants to pair. Its key {key}. Allow this phone? "
     )?;
     out.flush()?;
-    // What was typed before anybody could read this is not an answer to it.
-    // SAFETY: it only takes numbers.
-    let dropped = unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
-    ensure!(dropped == 0, "cannot ask in this terminal");
+    drop_what_was_typed()?;
     write!(out, "[y/N] ")?;
     out.flush()?;
     Ok(())
 }
 
+/// What was typed before anybody could read a question is not an answer to it.
+pub(crate) fn drop_what_was_typed() -> Result<()> {
+    // SAFETY: it only takes numbers.
+    let dropped = unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+    ensure!(dropped == 0, "cannot ask in this terminal");
+    Ok(())
+}
+
 /// Only this one letter. `Y` and `yes` are a no, like everything else: whoever meant it can start again,
 /// and whoever did not has lost nothing.
-fn is_yes(line: &str) -> bool {
+pub(crate) fn is_yes(line: &str) -> bool {
     line.strip_suffix('\n') == Some("y")
 }
 
@@ -478,31 +549,29 @@ fn date(ms: u64) -> String {
     )
 }
 
-/// For every command that changes which devices are trusted: only a person may run it.
+/// For every command that changes which devices are trusted or how this Mac is set up: only a person may run
+/// it. `why` is the beginning of the sentence that refuses.
 ///
 /// This is a safety net against a Jack that runs such a command by itself, and not a full defence.
 /// Jack's tools run as the same user. So they can also open a terminal of their own and leave their
 /// parents behind, talk to the socket directly or change the files.
-fn check_person() -> Result<()> {
+fn check_person(why: &str) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "this command changes which devices are trusted, so it only runs in a terminal, without a pipe \
-         or a file for its input or output"
+        "{why}, so it only runs in a terminal, without a pipe or a file for its input or output"
     );
     // SAFETY: getppid takes no arguments, touches no memory and cannot fail.
-    refuse_below_jack(unsafe { libc::getppid() })
+    refuse_below_jack(unsafe { libc::getppid() }, why)
 }
 
 /// Also refuses if it cannot tell.
-fn refuse_below_jack(parent: i32) -> Result<()> {
-    let jack = is_below_jack(parent).context(
-        "this command changes which devices are trusted, and it cannot tell what started it. Try again \
-         in a new terminal window",
-    )?;
+fn refuse_below_jack(parent: i32, why: &str) -> Result<()> {
+    let jack = is_below_jack(parent).with_context(|| {
+        format!("{why}, and it cannot tell what started it. Try again in a new terminal window")
+    })?;
     ensure!(
         !jack,
-        "this command changes which devices are trusted, so it does not run from Jack. Use a terminal \
-         window of your own"
+        "{why}, so it does not run from Jack. Use a terminal window of your own"
     );
     Ok(())
 }
@@ -597,10 +666,10 @@ mod tests {
     #[test]
     fn admin_trust_commands_refuse_if_the_parents_are_not_known() {
         // Far above the highest number that macOS gives to a process.
-        let error = refuse_below_jack(i32::MAX).unwrap_err();
+        let error = refuse_below_jack(i32::MAX, CHANGES_TRUST).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("cannot tell what started it"), "{error}");
         // The first process of the system has no parent to ask about.
-        refuse_below_jack(1).unwrap();
+        refuse_below_jack(1, CHANGES_TRUST).unwrap();
     }
 }

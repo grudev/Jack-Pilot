@@ -42,7 +42,7 @@ internal class Link(private val mac: Mac, private val path: String, private val 
 
     private val delay = RetryDelay()
 
-    /** The end of the wait, or of the patience with the current round. */
+    /** The end of the wait, of the patience with the current round, or of the doubt after it. */
     private val alarm = Alarm(mac.scheduler)
     private var state: LinkState = LinkState.Offline(OfflineReason.Off)
 
@@ -95,19 +95,18 @@ internal class Link(private val mac: Mac, private val path: String, private val 
     fun send(text: String): Boolean = taken?.connection?.send(text) == true
 
     /**
-     * The Mac has answered the hello. Only this makes the waits short again: a Mac that accepts and
-     * then drops would otherwise be tried every second.
+     * The Mac has answered the hello. That alone does not make the waits short again, or a Mac that is
+     * ready and then drops would be tried every second. The connection has to hold for a while, or
+     * [worked] says that it was good for something.
      */
     fun ready() {
-        alarm.cancel()
         isReady = true
-        if (!doubtful) delay.reset()
+        alarm.set(STEADY) { if (!doubtful) delay.reset() }
         show(LinkState.Live)
     }
 
     /** Something new and right came. */
     fun worked() {
-        if (!doubtful) return
         doubtful = false
         delay.reset()
     }
@@ -213,5 +212,8 @@ internal class Link(private val mac: Mac, private val path: String, private val 
     private companion object {
         /** For everything up to `ready`, or a server that says nothing would hold us forever. */
         val PATIENCE: Duration = Duration.ofSeconds(30)
+
+        /** How long a connection has to hold before the next wait is the shortest one again. */
+        val STEADY: Duration = Duration.ofSeconds(30)
     }
 }

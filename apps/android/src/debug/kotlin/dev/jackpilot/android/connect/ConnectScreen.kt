@@ -85,6 +85,11 @@ fun ConnectScreen(model: ConnectModel) {
                     JackButton("Try again", model::tryAgain, Modifier.fillMaxWidth())
                 }
                 JackButton(
+                    if (model.isHeld) "Hold only for a session" else "Hold without a session",
+                    { model.hold(!model.isHeld) },
+                    Modifier.fillMaxWidth(),
+                )
+                JackButton(
                     "Disconnect",
                     model::disconnect,
                     Modifier.fillMaxWidth(),

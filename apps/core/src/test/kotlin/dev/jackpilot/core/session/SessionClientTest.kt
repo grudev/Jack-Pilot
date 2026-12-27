@@ -388,7 +388,7 @@ class SessionClientTest {
         setup.network.settle()
         assertEquals(listOf<Pair<String, PromptAnswer>>(id to PromptAnswer.NeedsResume), setup.screen.answers)
         assertEquals(listOf(Prompt(id, "one")), setup.screen.waiting)
-        assertNull(setup.scheduler.nextIn)
+        assertTrue(setup.nothingWaits())
         setup.daemon.write("", type = "pilot_session_started")
         setup.network.settle()
         assertEquals(listOf(Prompt(id, "one")), setup.daemon.delivered)
@@ -449,7 +449,7 @@ class SessionClientTest {
         setup.start()
         assertEquals(LinkState.Offline(OfflineReason.NoSuchSession), setup.screen.states.last())
         assertEquals(LinkState.Live, setup.app.states.last())
-        assertNull(setup.scheduler.nextIn)
+        assertTrue(setup.nothingWaits())
         assertNull(setup.mac.follow("no/session", SavedSession(), setup.screen))
     }
 
@@ -471,7 +471,7 @@ class SessionClientTest {
         setup.daemon.log.forEach { transport.onMessage(it.encode()) }
         setup.network.settle()
         assertEquals(listOf<Long>(1, 2), seen)
-        assertNull(setup.scheduler.nextIn)
+        assertTrue(setup.nothingWaits())
         assertEquals(listOf("/control"), setup.network.live.map { it.path })
     }
 }

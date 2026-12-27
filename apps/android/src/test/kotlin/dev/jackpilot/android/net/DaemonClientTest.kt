@@ -57,6 +57,28 @@ class DaemonClientTest {
     }
 
     @Test
+    fun `pings and the replies to ours are heard, and messages are not taken for one`() {
+        val pings = LinkedBlockingQueue<String>()
+        val port = serveFrames {
+            frame(TEXT, 2).writeUtf8("he")
+            frame(PING or FINAL, 2).writeUtf8("hi")
+            frame(MORE or FINAL, 3).writeUtf8("llo")
+            frame(TEXT or FINAL, 3).writeUtf8("bye")
+        }
+        DaemonClient(phone, onPing = pings::add)
+            .open(loopback, port, "/session/login-fix", macKey, heard)
+        assertEquals("open $macKey", heard.next())
+        assertEquals("message hello", heard.next())
+        assertEquals("message bye", heard.next())
+        assertEquals(listOf("/session/login-fix"), pings.toList())
+
+        pings.clear()
+        DaemonClient(phone, Duration.ofMillis(50), onPing = pings::add)
+            .open(loopback, serve().port, "/control", macKey, heard)
+        repeat(3) { assertEquals("/control", pings.poll(10, TimeUnit.SECONDS)) }
+    }
+
+    @Test
     fun `nothing is sent to a server with another key`() {
         val daemon = serve()
         open(daemon.port, HeldCertificate.Builder().build().certificate.keyFingerprint())

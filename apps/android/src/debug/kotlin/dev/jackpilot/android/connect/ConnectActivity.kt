@@ -7,6 +7,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import dev.jackpilot.android.service.Connection
 import dev.jackpilot.android.ui.theme.JackPilotTheme
 
 /**
@@ -27,6 +28,16 @@ class ConnectActivity : ComponentActivity() {
                 ConnectScreen(model)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Connection.screenOpened(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        Connection.screenClosed()
     }
 
     // Also after one of Android's own dialogs, which is where the answers change.

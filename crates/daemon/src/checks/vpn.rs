@@ -20,22 +20,15 @@ pub(crate) fn vpn(listen: Option<&Listen>, state: &Path, present: Option<&[Prese
     let Some(present) = present else {
         return ABOUT.unknown("See the addresses of this Mac with `ifconfig`.");
     };
-    // The loopback address is no VPN.
-    let configured: BTreeSet<IpAddr> = listen
-        .addresses
-        .iter()
-        .map(IpAddr::to_canonical)
-        .filter(|addr| !addr.is_loopback())
-        .collect();
+    let configured = configured(listen);
     let holds = |addr: &IpAddr| {
         let has = present.iter().filter(|p| p.addr.to_canonical() == *addr);
         has.map(|p| p.interface.as_str()).collect::<Vec<_>>()
     };
 
     if configured.is_empty() {
-        let tunnels: BTreeSet<_> = present
+        let tunnels: BTreeSet<_> = tunnels(present)
             .iter()
-            .filter(|p| is_tunnel(&p.interface) && is_private(&p.addr))
             .map(|p| printable(&p.interface))
             .collect();
         if tunnels.is_empty() {
@@ -85,12 +78,30 @@ pub(crate) fn vpn(listen: Option<&Listen>, state: &Path, present: Option<&[Prese
     }
 }
 
+/// The fixed addresses from the config. The loopback address is no VPN.
+pub(crate) fn configured(listen: &Listen) -> BTreeSet<IpAddr> {
+    let addrs = listen.addresses.iter().map(IpAddr::to_canonical);
+    addrs.filter(|addr| !addr.is_loopback()).collect()
+}
+
+/// Each tunnel that could be WireGuard, with each of its addresses.
+pub(crate) fn tunnels(present: &[Present]) -> Vec<Present> {
+    let tunnels = present
+        .iter()
+        .filter(|p| is_tunnel(&p.interface) && is_private(&p.addr));
+    let tunnels = tunnels.map(|p| Present {
+        interface: p.interface.clone(),
+        addr: p.addr.to_canonical(),
+    });
+    tunnels.collect()
+}
+
 fn is_tunnel(interface: &str) -> bool {
     interface.starts_with("utun")
 }
 
 /// An address that a VPN gives out. Every tunnel of macOS has a link-local one, which says nothing.
-fn is_private(addr: &IpAddr) -> bool {
+pub(crate) fn is_private(addr: &IpAddr) -> bool {
     let link_local = match addr.to_canonical() {
         IpAddr::V4(a) => a.is_link_local(),
         IpAddr::V6(a) => a.is_unicast_link_local(),

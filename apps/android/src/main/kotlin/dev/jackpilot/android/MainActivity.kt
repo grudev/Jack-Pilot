@@ -12,12 +12,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.jackpilot.android.home.HomeModel
+import dev.jackpilot.android.home.QuestionSheet
+import dev.jackpilot.android.home.Questions
 import dev.jackpilot.android.nav.Navigator
 import dev.jackpilot.android.nav.Screens
 import dev.jackpilot.android.pairing.AndroidHost
 import dev.jackpilot.android.pairing.PairingModel
 import dev.jackpilot.android.pairing.PairingScreens
 import dev.jackpilot.android.service.Connection
+import dev.jackpilot.android.service.needsNewTry
 import dev.jackpilot.android.ui.theme.JackPilotTheme
 
 class MainActivity : ComponentActivity() {
@@ -26,6 +29,9 @@ class MainActivity : ComponentActivity() {
     }
     private val home by viewModels<HomeModel> {
         viewModelFactory { initializer { HomeModel(Connection::request) } }
+    }
+    private val questions by viewModels<Questions> {
+        viewModelFactory { initializer { Questions.of(application) } }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,7 +46,8 @@ class MainActivity : ComponentActivity() {
                 val navigator = rememberSaveable(saver = Navigator.Saver) { Navigator() }
                 val state = pairing.stateWith(Connection.state)
                 if (state == null) {
-                    Screens(navigator, home, Connection.state)
+                    Screens(navigator, home, Connection.state, questions.refused)
+                    QuestionSheet(questions, Connection.hasNewSession)
                 } else {
                     // What was open belongs to a Mac that this phone may not have any more.
                     LaunchedEffect(Unit) {
@@ -53,10 +60,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        Connection.screenOpened(this)
+    }
+
     override fun onResume() {
         super.onResume()
-        // After a reboot, for example, nothing else starts the service again.
-        if (Connection.state == Connection.Off) Connection.resume(this)
+        // Also says it if the Mac has removed this phone.
+        if (needsNewTry(Connection.state)) Connection.resume(this)
         pairing.refresh()
+        // Android's settings may have changed.
+        questions.look()
+        Connection.screenResumed()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        Connection.screenClosed()
     }
 }

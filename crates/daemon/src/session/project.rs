@@ -8,7 +8,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::folder::Identity;
+use super::folder::{self, Identity};
 use super::log::note;
 use crate::admin::printable;
 
@@ -19,20 +19,46 @@ pub(super) struct Project {
     pub path: PathBuf,
 }
 
-/// The home folder and those above it stay in, because a folder below them may be allowed through them.
-/// They never hold a session, so no client ever gets their names.
+/// The home folder and those above it are no projects, because no session can run in them. So they allow no
+/// folder below them either: each one has to be listed itself.
 pub(super) fn resolve(listed: &[PathBuf], home: Option<&Path>) -> Vec<Project> {
-    let (projects, missing) = find(listed, home);
+    let (mut projects, missing) = find(listed, home);
     for (folder, e) in missing {
-        note(&format!(
-            "{} is no project until the daemon starts again: {e}",
-            printable(&folder.to_string_lossy())
-        ));
+        no_project(&folder, &e.to_string());
+    }
+    // Without a home folder no session starts at all.
+    if let Some(home) = home {
+        projects.retain(|project| match holds_home(&project.path, home) {
+            Ok(false) => true,
+            Ok(true) => {
+                let why =
+                    "it is the home folder or above it, so list the folders inside it instead";
+                no_project(&project.path, why);
+                false
+            }
+            Err(e) => {
+                no_project(&project.path, &format!("the home folder is unclear: {e}"));
+                false
+            }
+        });
     }
     projects
 }
 
-/// [`resolve`] that says nothing: the folders that are not there are the caller's to report.
+fn no_project(folder: &Path, why: &str) {
+    note(&format!(
+        "{} is no project until the daemon starts again: {why}",
+        printable(&folder.to_string_lossy())
+    ));
+}
+
+/// Whether no session can ever run in the folder with this real path.
+pub(super) fn holds_home(real: &Path, home: &Path) -> io::Result<bool> {
+    folder::holds_home(real, identity(real)?, home)
+}
+
+/// All that are there, also those that hold the home folder, and those that are not. Says nothing: that is
+/// up to the caller.
 pub(super) fn find(
     listed: &[PathBuf],
     home: Option<&Path>,
@@ -51,7 +77,12 @@ pub(super) fn find(
     let parts: Vec<_> = found.iter().map(|(_, path)| parts(path, home)).collect();
     let paths = found.into_iter().map(|(_, path)| path);
     let named = names(&parts).into_iter().zip(paths);
-    let projects = named.map(|(name, path)| Project { name, path }).collect();
+    let projects = named.map(|(name, path)| Project {
+        // The last part of `/` is empty.
+        name: if name.is_empty() { "/".into() } else { name },
+        path,
+    });
+    let projects = projects.collect();
     (projects, missing)
 }
 
@@ -144,5 +175,39 @@ mod tests {
         // Alone, each needs only its own name.
         let alone = resolve(&listed[..1], Some(&home));
         assert_eq!(alone[0].name, "shop-api");
+    }
+
+    #[test]
+    fn a_folder_above_the_home_folder_is_no_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("alex");
+        let (shop, docs) = (home.join("shop-api"), root.join("docs"));
+        for folder in [&shop, &docs] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let too_high = [
+            "/".into(),
+            "/System/Volumes/Data".into(),
+            root.clone(),
+            home.clone(),
+        ];
+        let mut listed = too_high.to_vec();
+        listed.extend([shop.clone(), docs.clone()]);
+        let paths = |listed: &[PathBuf], home: &Path| -> Vec<PathBuf> {
+            let projects = resolve(listed, Some(home)).into_iter();
+            projects.map(|p| p.path).collect()
+        };
+        assert_eq!(paths(&listed, &home), [shop, docs.clone()]);
+        assert!(paths(&too_high, &home).is_empty());
+        // When unsure, none is.
+        assert!(paths(&[docs], &root.join("missing")).is_empty());
+
+        // `doctor` lists them too, and each has a name to call it by.
+        let (found, missing) = find(&too_high, Some(&home));
+        assert!(missing.is_empty());
+        let last = root.file_name().unwrap().to_str().unwrap();
+        let names: Vec<_> = found.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["/", "Data", last, "~"]);
     }
 }

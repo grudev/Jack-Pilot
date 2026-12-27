@@ -158,7 +158,7 @@ A newer app or daemon can send a type that the other side does not know. This mu
 | `busy` | The session or the daemon cannot do this now. Try again later. |
 | `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. |
 
-`start_session` and `resume_session` get `not_running` when Jack is of a kind that the daemon does not support: what it wrote first is not what the daemon expects, or it wrote nothing for too long. The daemon has stopped it, there is no new session, and a resumed one is as before. `message` says that this version of Jack isn't supported; don't try again by itself. A Jack that ends by itself without writing anything is not this error: the reply is `started` or `resumed`, and `pilot_session_stopped` with `requested` false follows in the session.
+`start_session` and `resume_session` get `not_running` for one of three reasons, and `message` says which. What Jack wrote first is not what the daemon expects, so this version of Jack isn't supported. Or Jack did not write its first message in time. In both cases the daemon has stopped it. Or the daemon can't use its file with the model settings, and its environment has not all that Jack needs. Then Jack was not started, and this stays so until the daemon is started again. Each time there is no new session, and a resumed one is as before; don't try again by itself. A Jack that ends by itself without writing anything is not this error: the reply is `started` or `resumed`, and `pilot_session_stopped` with `requested` false follows in the session.
 
 More codes can come later. Treat an unknown code as a plain failure and show `message`.
 

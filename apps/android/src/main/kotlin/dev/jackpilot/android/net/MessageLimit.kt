@@ -21,11 +21,11 @@ internal class MessageTooLargeException : IOException("the message is over the l
  *
  * The length is in front of the data, so nothing of a frame that is too much is passed on. That
  * leaves a message within the limit: up to 16 MiB, and its text next to it while it is decoded.
+ *
+ * @param onPing hears each ping from the server and each reply to one of ours, on the thread that
+ * reads. OkHttp keeps them to itself.
  */
-internal object MessageLimit : Interceptor {
-    /** OkHttp offers compression by itself. A small message could then become one of any size. */
-    private const val EXTENSIONS = "Sec-WebSocket-Extensions"
-
+internal class MessageLimit(private val onPing: () -> Unit = {}) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val response = chain.proceed(chain.request().newBuilder().removeHeader(EXTENSIONS).build())
         // Without one it is no WebSocket, and OkHttp ends it.
@@ -34,18 +34,23 @@ internal object MessageLimit : Interceptor {
             socket.cancel()
             throw ProtocolException("the server uses an extension that nobody asked for")
         }
-        return response.newBuilder().socket(LimitedSocket(socket)).build()
+        return response.newBuilder().socket(LimitedSocket(socket, onPing)).build()
+    }
+
+    private companion object {
+        /** OkHttp offers compression by itself. A small message could then become one of any size. */
+        const val EXTENSIONS = "Sec-WebSocket-Extensions"
     }
 }
 
-private class LimitedSocket(private val real: Socket) : Socket {
-    override val source: Source = LimitedSource(real.source)
+private class LimitedSocket(private val real: Socket, onPing: () -> Unit) : Socket {
+    override val source: Source = LimitedSource(real.source, onPing)
     override val sink get() = real.sink
     override fun cancel() = real.cancel()
 }
 
 /** Passes WebSocket frames (RFC 6455, 5.2) on as they are, and reads only their lengths. */
-private class LimitedSource(source: Source) : Source {
+private class LimitedSource(source: Source, private val onPing: () -> Unit) : Source {
     private val source = source.buffer()
 
     /** What is left of the current frame, with its header. */
@@ -81,9 +86,15 @@ private class LimitedSource(source: Source) : Source {
             val isFinal = first and 0x80 != 0
             messageSize = if (isFinal) 0 else sizeBefore + length
         }
+        if (first and 0x0f in PING..PONG) onPing()
         return headerSize + length
     }
 
     override fun timeout(): Timeout = source.timeout()
     override fun close() = source.close()
+
+    private companion object {
+        const val PING = 0x9
+        const val PONG = 0xA
+    }
 }
