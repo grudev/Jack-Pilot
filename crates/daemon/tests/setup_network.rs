@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Result};
 use common::pretend_names;
 use jack_pilot::net::Present;
-use jack_pilot::service::launchd::{Agent, Status, LABEL};
+use jack_pilot::service::launchd::{Agent, Status};
 use jack_pilot::setup::{
     self, Change, Found, Outside, Place, Plan, Step, System, Thing, Value, WireGuard,
 };
@@ -44,6 +44,8 @@ struct Stopped;
 type Hook = Box<dyn FnMut()>;
 
 struct World {
+    /// By which the place names the agent.
+    label: String,
     macos: Option<&'static str>,
     filevault: Option<&'static str>,
     addresses: Vec<(&'static str, &'static str)>,
@@ -139,10 +141,11 @@ impl Outside for Pretend {
     }
 
     fn agent(&mut self, named: &Agent) -> Result<Option<(Agent, Status)>> {
-        assert_eq!(named.label, LABEL);
+        let mut world = self.0.borrow_mut();
+        world.events.push(format!("agent {}", named.label));
+        assert_eq!(named.label, world.label);
         assert_eq!(named.launchctl, Path::new("/pretend/launchctl"));
         assert!(named.folder.ends_with("agents"));
-        let world = self.0.borrow();
         Ok(world.agent.as_ref().map(|(state, status)| {
             let mut agent = named.clone();
             agent.state.clone_from(state);
@@ -153,6 +156,7 @@ impl Outside for Pretend {
     fn stop_agent(&mut self, agent: &Agent) -> Result<()> {
         self.0.borrow_mut().events.push("stop".into());
         let mut world = self.0.borrow_mut();
+        assert_eq!(agent.label, world.label);
         assert_eq!(agent.state, world.agent.as_ref().unwrap().0);
         if let Some((error, ends)) = world.stop_fails {
             if ends {
@@ -172,6 +176,7 @@ impl Outside for Pretend {
     fn start_agent(&mut self, agent: &Agent) -> Result<()> {
         let mut world = self.0.borrow_mut();
         world.events.push("start".into());
+        assert_eq!(agent.label, world.label);
         if world.start_fails {
             bail!("launchd says no");
         }
@@ -253,6 +258,7 @@ impl Mac {
         mark.args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"]);
         assert!(mark.arg(&state).status().unwrap().success());
         let world = World {
+            label: pretend_names(dir.path()).0.label,
             macos: Some("26.1\n"),
             filevault: Some("FileVault is On.\n"),
             addresses: addresses.to_vec(),
@@ -312,7 +318,8 @@ impl Mac {
             world.events.clear();
             world.moments = 0;
         }
-        let (folders, mut programs) = pretend_names(self.dir.path());
+        let (mut folders, mut programs) = pretend_names(self.dir.path());
+        folders.label.clone_from(&self.world.borrow().label);
         if jack {
             programs.jack = Some(self.path("jack"));
         }
@@ -762,6 +769,21 @@ fn setup_config_can_change_while_the_daemon_runs() {
         assert!(error.contains(part), "{error}");
     }
     std::fs::set_permissions(mac.path("state"), PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn setup_uses_the_label_of_its_place() {
+    let own = "dev.jackpilot.test-of-its-own";
+    let mac = Mac::with(&[HOME, TUNNEL]);
+    mac.has_agent();
+    mac.world.borrow_mut().label = own.into();
+    assert_eq!(mac.run(&SAVES), Ended::Well);
+    let asked = format!("agent {own}");
+    // By the step before its question, and by the change of config.json after it.
+    mac.in_order(&[&asked, DO_IT, &asked]);
+    let events = mac.events();
+    let mut agents = events.iter().filter(|e| e.starts_with("agent "));
+    assert!(agents.all(|agent| *agent == asked), "{events:#?}");
 }
 
 #[test]

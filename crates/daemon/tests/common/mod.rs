@@ -30,6 +30,10 @@ use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
 
+pub mod folders;
+pub mod service;
+pub mod ssh;
+
 pub const DAEMON: &str = env!("CARGO_BIN_EXE_jack-pilot");
 const FAKE_JACK: &str = include_str!("../fake_jack/jack.py");
 /// Runs the one above, and lets a test decide when a turn goes on.
@@ -923,7 +927,9 @@ pub fn pretend_names(root: &Path) -> (Folders, Programs) {
     let folders = Folders {
         state: folder("state"),
         home: folder("home"),
+        jack_config: folder("jack_config"),
         agents: folder("agents"),
+        label: "dev.jackpilot.test-pretend".into(),
         daemons: folder("daemons"),
         sshd_config_d: folder("sshd_config.d"),
         ssh_own: folder("ssh_own"),

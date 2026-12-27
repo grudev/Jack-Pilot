@@ -24,14 +24,18 @@ use crate::state;
 /// Of what one program prints.
 const MOST_SAID: u64 = 1 << 20;
 
-/// Each one with its full path.
+/// Each one with its full path, and the label that belongs to one of them.
 #[derive(Clone, Debug)]
 pub struct Folders {
     /// Of the daemon. The wizard keeps its record there.
     pub state: PathBuf,
     pub home: PathBuf,
+    /// Where Jack keeps its settings, for the Jack that the daemon starts.
+    pub jack_config: PathBuf,
     /// For the launchd agents of this user.
     pub agents: PathBuf,
+    /// By which launchd knows the agent of Jack Pilot. A test with the real launchd needs one of its own.
+    pub label: String,
     /// For the launchd daemons of the system.
     pub daemons: PathBuf,
     /// Whose files sshd reads, every one of them.
@@ -131,12 +135,17 @@ impl Place {
             panic!("a test must not reach the real place");
         }
         let home = std::env::home_dir().filter(|home| home.is_absolute());
+        let home = home.context("cannot find the home folder")?;
         let path = std::env::var_os("PATH");
         let folders = Folders {
             // As the daemon takes it: with a slash at the end, the system would follow a symlink.
             state: std::path::absolute(state)?.components().collect(),
-            home: home.context("cannot find the home folder")?,
+            // Not from `JACK_CONFIG_DIR`, even if it is set here: a daemon that launchd starts doesn't have that
+            // variable, and it is the daemon's list of trusted folders that counts.
+            jack_config: home.join(".jack"),
+            home,
             agents: Agent::real_folder()?,
+            label: LABEL.into(),
             daemons: "/Library/LaunchDaemons".into(),
             sshd_config_d: "/etc/ssh/sshd_config.d".into(),
             ssh_own: "/Library/Application Support/dev.jackpilot".into(),
@@ -251,7 +260,7 @@ impl Place {
     /// The launchd agent of Jack Pilot, if its daemon works with this state folder.
     pub(super) fn agent(&mut self) -> Result<Option<(Agent, Status)>> {
         let named = Agent::named(
-            LABEL,
+            &self.folders.label,
             self.folders.agents.clone(),
             self.programs.launchctl.clone(),
             self.programs.plutil.clone(),

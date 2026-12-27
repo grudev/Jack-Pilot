@@ -26,6 +26,7 @@ use anyhow::{ensure, Context, Result};
 pub use place::{Folders, Outside, Place, Programs};
 pub use record::{Change, Thing, Value};
 use record::{Entry, Progress, Record};
+pub use ssh::{confirm as confirm_ssh, Ssh};
 pub use system::System;
 pub use wireguard::WireGuard;
 
@@ -36,7 +37,7 @@ pub(crate) fn steps() -> Vec<Box<dyn Step>> {
     vec![
         Box::new(System::default()),
         Box::new(WireGuard),
-        Box::new(ssh::Ssh),
+        Box::new(Ssh),
     ]
 }
 

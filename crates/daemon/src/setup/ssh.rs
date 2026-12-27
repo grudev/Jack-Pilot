@@ -4,7 +4,12 @@ use anyhow::{bail, Result};
 
 use super::{Change, Found, Place, Plan, Step, Thing, Value};
 
-pub(super) struct Ssh;
+pub struct Ssh;
+
+/// The confirmation that the SSH step will need. Not built yet.
+pub fn confirm(_: &mut Place) -> Result<()> {
+    bail!("this version does not set up SSH yet")
+}
 
 impl Step for Ssh {
     fn id(&self) -> &'static str {
