@@ -95,7 +95,7 @@ pub fn report(setup: &mut Setup) -> Report {
     let checks = vec![
         checks::macos(setup),
         checks::jack(setup),
-        checks::model_settings(&setup.env),
+        checks::model_settings(&setup.env, &setup.state),
         key,
         checks::projects(config, &setup.state, setup.home.as_deref()),
         checks::daemon(setup, daemon.is_some()),

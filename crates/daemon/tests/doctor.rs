@@ -20,6 +20,7 @@ use std::time::Duration;
 use common::{eventually, Setup, DAEMON, PATIENCE};
 use jack_pilot::devices::Device;
 use jack_pilot::doctor::{self, Outcome};
+use jack_pilot::model::{self, Model};
 use jack_pilot::state::{State, NO_BACKUP_MARK};
 use jack_pilot_proto::Fingerprint;
 use serde_json::{json, Value};
@@ -261,6 +262,91 @@ fn doctor_works_with_nothing_set_up() {
     assert!(!mac.home().join("Library").exists());
 }
 
+#[test]
+fn doctor_says_whether_the_file_with_model_settings_can_be_used() {
+    let mac = Fresh::new();
+    let dir = mac.projects(&mac.home(), Vec::new());
+    let file = dir.join("model.json");
+    let look = |env: &[(&str, &str)]| {
+        let found = checks(mac.doctor().envs(env.iter().copied()));
+        (
+            state(&found, "model_settings"),
+            text(&found, "model_settings"),
+        )
+    };
+    let (state, said) = look(&[]);
+    assert_eq!(state, "attention");
+    assert!(
+        said.starts_with("Missing here: JACK_BASE_URL and JACK_MODEL"),
+        "{said}"
+    );
+    let (state, said) = look(&MODEL);
+    assert_eq!(state, "ok");
+    assert!(said.contains("does not get them"), "{said}");
+
+    let kept = Model::new(
+        Some("http://127.0.0.1:9".into()),
+        Some("test-model".into()),
+        None,
+    );
+    model::save(&dir, &kept.unwrap()).unwrap();
+    let with_file = look(&[]);
+    assert_eq!(with_file.0, "ok");
+    assert!(with_file.1.contains("also one that starts at login"));
+    assert_eq!(look(&MODEL), with_file);
+    for damaged in [
+        "not JSON",
+        r#"{"version": 2}"#,
+        r#"{"version": 1, "other": "x"}"#,
+    ] {
+        std::fs::write(&file, damaged).unwrap();
+        for env in [&[][..], &MODEL] {
+            let (state, said) = look(env);
+            assert_eq!(state, "attention");
+            assert!(said.starts_with("model.json is damaged"), "{said}");
+        }
+    }
+
+    let refused = |what: &str| {
+        let (state, said) = look(&MODEL);
+        assert_eq!(state, "attention", "{what}");
+        assert!(
+            said.starts_with("model.json is not a file of yours"),
+            "{what}: {said}"
+        );
+        assert!(!said.contains(mac.root.to_str().unwrap()), "{what}: {said}");
+    };
+    mode(&file, 0o640);
+    refused("open to others");
+    mode(&file, 0o600);
+    let second = mac.root.join("second");
+    std::fs::hard_link(&file, &second).unwrap();
+    refused("a hard link");
+    std::fs::remove_file(&file).unwrap();
+    symlink(&second, &file).unwrap();
+    refused("a symlink");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    mode(&file, 0o700);
+    refused("a folder");
+
+    // Then it is the folder that has to be mended.
+    mode(&dir, 0o755);
+    let found = checks(&mut mac.doctor());
+    assert_eq!(text(&found, "model_settings"), text(&found, "key"));
+
+    // Nothing can be said about a file in a folder that can't be reached, whether there is one or not.
+    let above = mac.root.join("above");
+    std::fs::create_dir_all(above.join("state")).unwrap();
+    mode(&above, 0o000);
+    let found = checks(mac.doctor().arg("--state").arg(above.join("state")));
+    mode(&above, 0o700);
+    assert_eq!(text(&found, "model_settings"), "This could not be checked.");
+    for part in ["state", "text", "next"] {
+        assert_eq!(found["model_settings"][part], found["key"][part], "{part}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn doctor_works_with_the_daemon_stopped() {
     let mut setup = Setup::new(json!([])).await;
@@ -408,6 +494,7 @@ fn doctor_shows_no_secret_in_either_format() {
         ("identity.key", "Ty9hBv-private-key"),
         ("identity.crt", "Lp5cXn-crt-body"),
         ("pairing.txt", "jackpilot:pair?Rd1gKw-pairing-code"),
+        ("model.json", "Uw7eDc-kept-llm-values"),
     ] {
         std::fs::write(dir.join(name), secret).unwrap();
         mode(&dir.join(name), 0o600);
@@ -455,6 +542,7 @@ fn doctor_shows_no_secret_in_either_format() {
         "Ty9hBv-private-key",
         "Lp5cXn-crt-body",
         "Rd1gKw-pairing-code",
+        "Uw7eDc-kept-llm-values",
         "Fe0aUi-model-server",
         "Jo2tMz-api-key",
         "Ck6yPs-model-name",

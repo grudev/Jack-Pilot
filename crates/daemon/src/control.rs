@@ -155,6 +155,7 @@ async fn answer(message: &str, manager: &Manager, device: Device, here: &Here) -
 /// The details are only for the log on this Mac, and only if something there needs a look.
 fn refusal(e: &Error) -> ControlResult {
     if let ErrorKind::CannotStart
+    | ErrorKind::ModelSettings
     | ErrorKind::OldJackRuns
     | ErrorKind::FolderReplaced
     | ErrorKind::NotRecorded

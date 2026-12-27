@@ -73,6 +73,8 @@ pub enum ErrorKind {
     /// Another folder took its place while the session was starting. Jack did not run.
     FolderReplaced,
     CannotStart,
+    /// `model.json` can't be used, and the daemon's environment has not all that Jack needs. Jack did not run.
+    ModelSettings,
     /// Jack's first message is not what the daemon expects. It got no prompt and was stopped.
     JackNotSupported,
     /// Jack did not say its first message in time. It got no prompt and was stopped.
@@ -113,6 +115,8 @@ impl ErrorKind {
             // There is no code of their own for these. After `busy` a client tries again by itself, and each
             // time a Jack would start that cannot be used.
             Self::JackNotSupported | Self::JackSilent => error_code::NOT_RUNNING,
+            // Not over before the daemon is started again.
+            Self::ModelSettings => error_code::NOT_RUNNING,
             Self::EmptyPrompt | Self::BadPromptId | Self::BadName(_) => error_code::BAD_FRAME,
             // There is no code of their own for these. All of them can be over at the next try.
             Self::FolderReplaced
@@ -168,6 +172,9 @@ impl fmt::Display for Error {
             ErrorKind::FolderNotTrusted => "Jack does not trust this folder",
             ErrorKind::FolderReplaced => "the folder was replaced during the start",
             ErrorKind::CannotStart => "Jack could not be started",
+            ErrorKind::ModelSettings => {
+                "the model settings on the Mac can't be used; `jack-pilot doctor` there says more"
+            }
             ErrorKind::JackNotSupported => {
                 let version = &self.jack_version;
                 return write!(f, "This version of Jack isn't supported yet: {version}");

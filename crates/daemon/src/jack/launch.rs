@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::guard;
+use crate::model::ForJack;
 
 /// The tools that can run shell commands. Jack takes exact names here, no patterns.
 const ASK: &str = "Bash,Monitor,WatchOutput";
@@ -110,8 +111,18 @@ pub fn prepare(
     request: &Request<'_>,
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Result<Launch> {
+    prepare_with(request, inherited, &ForJack::default())
+}
+
+/// [`prepare`] with what is different for Jack in `inherited`. The launch does not have it: whoever starts it
+/// applies it to its command.
+pub(crate) fn prepare_with(
+    request: &Request<'_>,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    model: &ForJack,
+) -> Result<Launch> {
     let mut env: Vec<(OsString, OsString)> = inherited.into_iter().collect();
-    let missing = missing_model_settings(&env);
+    let missing = model.missing(&env);
     ensure!(
         missing.is_empty(),
         "Jack has no model configured: {} not set for the daemon",
@@ -166,23 +177,27 @@ pub fn prepare(
     env.retain(|(name, _)| !removed(name));
     env.extend(env_set.iter().map(|(k, v)| (k.into(), v.into())));
 
-    let run_here = |program: &OsStr, args: &[&OsStr], input: &[u8], stderr: Stdio| {
+    let here = |program: &OsStr, args: &[&OsStr]| {
         let mut command = Command::new(program);
         command
             .args(args)
             .current_dir(&folder)
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k, v)));
-        run(command, input, CHECK_TIME_LIMIT, stderr)
+        command
     };
     let jack = |args: &[&OsStr]| {
-        let output = run_here(request.jack.as_os_str(), args, b"", Stdio::null())?;
+        let mut command = here(request.jack.as_os_str(), args);
+        // Only here: the guard and the git that it asks have no use for them.
+        model.apply(&mut command);
+        let output = run(command, b"", CHECK_TIME_LIMIT, Stdio::null())?;
         anyhow::Ok((output.status, output.stdout))
     };
 
     check_guard(&folder, |input| {
         let args = ["-c".as_ref(), hook.as_ref()];
-        run_here("/bin/sh".as_ref(), &args, input, Stdio::piped())
+        let command = here("/bin/sh".as_ref(), &args);
+        run(command, input, CHECK_TIME_LIMIT, Stdio::piped())
     })?;
     let (status, version) = jack(&["--version".as_ref()])?;
     ensure!(status.success(), "jack --version failed ({status})");

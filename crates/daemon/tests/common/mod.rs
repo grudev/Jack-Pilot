@@ -52,7 +52,23 @@ static STARTING: Mutex<()> = Mutex::new(());
 
 fn start(command: &mut Command) -> Child {
     let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    keep_other_files_away(command);
     command.spawn().unwrap()
+}
+
+/// macOS cannot open a pipe and mark it close-on-exec in one step. In between, a daemon that starts here would
+/// get the pipe of a command that another test runs, and who reads that pipe would wait for the daemon's end.
+/// The lock doesn't help: not every command is started with it.
+fn keep_other_files_away(command: &mut Command) {
+    // SAFETY: the closure makes only system calls that are allowed between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            for fd in 3..libc::getdtablesize() {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
 }
 
 fn wait_for(child: &mut Child, time: Duration) -> ExitStatus {
@@ -228,6 +244,7 @@ impl Window {
                 ours.then_some(()).ok_or_else(std::io::Error::last_os_error)
             });
         }
+        keep_other_files_away(&mut command);
         let child = command.spawn().unwrap();
         // With it go the copies of the terminal that it holds.
         drop(command);
@@ -279,6 +296,8 @@ impl Drop for Daemon {
 pub struct Setup {
     pub root: PathBuf,
     pub door: Door,
+    /// The model settings in the environment of the next daemon.
+    pub model: Vec<(&'static str, &'static str)>,
     running: Option<Daemon>,
     _dir: tempfile::TempDir,
 }
@@ -341,6 +360,10 @@ impl Setup {
         let mut setup = Self {
             root,
             door: Door::open().await,
+            model: vec![
+                ("JACK_BASE_URL", "http://192.0.2.10"),
+                ("JACK_MODEL", "example"),
+            ],
             running: None,
             _dir: dir,
         };
@@ -389,18 +412,18 @@ impl Setup {
         (text(&said) == format!("listening on 127.0.0.1:{port}\n")).then_some(daemon)
     }
 
-    /// With the `jack` of this setup in `PATH`, and a home folder of its own.
+    /// With the `jack` of this setup in `PATH`, and a home folder of its own. Nothing else of the environment
+    /// in which the tests run, which can have the owner's model settings.
     pub fn daemon_command(&self, command: &str, args: &[&str]) -> Command {
         let mut started = Command::new(DAEMON);
         started.arg(command).args(args);
         started.arg("--state").arg(self.root.join("state"));
         let path = [self.root.join("bin"), "/usr/bin".into(), "/bin".into()];
         started
+            .env_clear()
             .env("PATH", std::env::join_paths(path).unwrap())
             .env("HOME", self.root.join("alex"))
-            .env_remove("JACK_CONFIG_DIR")
-            .env("JACK_BASE_URL", "http://192.0.2.10")
-            .env("JACK_MODEL", "example");
+            .envs(self.model.iter().copied());
         started
     }
 

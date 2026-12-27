@@ -38,6 +38,7 @@ use crate::awake::Awake;
 use crate::devices::{now, Device, Devices};
 use crate::jack::launch::{self, Launch};
 use crate::jack::version::{NEWEST_TESTED, OLDEST_TESTED};
+use crate::model::ForJack;
 use crate::state;
 
 /// Below the state folder, with one folder for each session.
@@ -169,6 +170,8 @@ pub struct Manager(Arc<Shared>);
 
 struct Shared {
     settings: Settings,
+    /// What is different for each Jack in the daemon's environment. Not in the settings, which can be printed.
+    model: ForJack,
     projects: Vec<Project>,
     state_dir: PathBuf,
     audit: Audit,
@@ -243,6 +246,15 @@ impl Manager {
     /// Finds the sessions in the state folder. Their messages are read only when somebody asks for them.
     /// The projects are those in the config now, and stay the same: see `project.rs`.
     pub fn open(settings: Settings, state: &state::State) -> anyhow::Result<Self> {
+        Self::open_with(settings, ForJack::default(), state)
+    }
+
+    /// [`Manager::open`] with what is different for each Jack in the environment of this process.
+    pub fn open_with(
+        settings: Settings,
+        model: ForJack,
+        state: &state::State,
+    ) -> anyhow::Result<Self> {
         let folder = state.dir().join(FOLDER);
         // Never through a symlink, also not to set the mode.
         if std::fs::symlink_metadata(&folder).is_err() {
@@ -275,6 +287,7 @@ impl Manager {
         };
         Ok(Self(Arc::new(Shared {
             settings,
+            model,
             projects: project::resolve(&state.config().projects, home.as_deref()),
             state_dir: state.dir().into(),
             audit: state.audit(),
@@ -400,6 +413,7 @@ impl Manager {
             folder,
             reservation,
         } = new;
+        self.check_model()?;
         let folder = self.check(&folder)?;
         let launch = self.prepare(&folder, &name, launch::Session::New(id))?;
         let about = About {
@@ -425,6 +439,15 @@ impl Manager {
         Ok(self.add(session, reservation))
     }
 
+    /// Whether a Jack could reach its model, as far as `model.json` decides it.
+    fn check_model(&self) -> Result<(), Error> {
+        if self.0.model.needs_file {
+            let detail = "model.json can't be used, see the start of this log";
+            return Err(Error::new(ErrorKind::ModelSettings, detail));
+        }
+        Ok(())
+    }
+
     /// Checks Jack and the guard, which takes a while.
     fn prepare(
         &self,
@@ -441,7 +464,7 @@ impl Manager {
             name,
             session,
         };
-        launch::prepare(&request, std::env::vars_os()).map_err(cannot_start)
+        launch::prepare_with(&request, std::env::vars_os(), &self.0.model).map_err(cannot_start)
     }
 
     /// Starts Jack and waits for its first message.
@@ -457,7 +480,8 @@ impl Manager {
         let started = Entry::pilot(&PilotMessage::SessionStarted { resumed });
         let times = self.0.settings.times;
         // The launch has only the path, and checking Jack took a while.
-        let command = launch.command();
+        let mut command = launch.command();
+        self.0.model.apply(&mut command);
         let spawned = Process::spawn(command, folder.identity, times, log, &started, dir, id);
         spawned.map_err(|failed| match failed {
             Failed::Start(e) if e.raw_os_error() == Some(REPLACED) => {
@@ -576,6 +600,8 @@ impl Manager {
             reservation,
             _alone,
         } = resuming;
+        // Before anything is recorded or ended.
+        self.check_model()?;
         let folder = self.check(session.folder())?;
         if folder.path != session.folder() {
             let detail = format!("{} leads elsewhere now", session.folder().display());

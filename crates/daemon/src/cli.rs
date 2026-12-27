@@ -20,7 +20,8 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Socket};
 use crate::control;
 use crate::doctor;
-use crate::jack::{guard, launch};
+use crate::jack::guard;
+use crate::model::{self, ForJack, Model};
 use crate::net::{Entrance, Options};
 use crate::own_log;
 use crate::pair;
@@ -145,7 +146,7 @@ fn run(dir: &Path) -> Result<()> {
     // again and again, and each one adds to the log.
     own_log::watch(dir, own_log::Limits::default(), own_log::EVERY);
     let state = open_to_run(dir)?;
-    say_missing_model_settings();
+    let model = model_for_jack(model::load(dir));
     let settings = Settings {
         jack: find_jack().unwrap_or_else(|| {
             // Not the end: the devices can still be managed, and old sessions read.
@@ -169,7 +170,7 @@ fn run(dir: &Path) -> Result<()> {
 
         // First, because without it no device could be cut off.
         let socket = Socket::bind(&state)?;
-        let manager = Manager::open(settings, &state)?;
+        let manager = Manager::open_with(settings, model, &state)?;
         // Before a phone can take one of the names.
         manager.recover();
         manager.clean_logs(state.config());
@@ -205,18 +206,47 @@ fn doctor(dir: PathBuf, json: bool) -> Result<()> {
     writeln!(io::stdout(), "{}", text.trim_end()).context("cannot write the report")
 }
 
-/// A daemon that launchd started has none of them. Only the names are written, never a value.
-fn say_missing_model_settings() {
+/// What Jack gets from `model.json` beside the environment of this daemon. A file that can't be used is not the
+/// end: the devices can still be managed, and old sessions read. Only names are written, never a value.
+fn model_for_jack(kept: Result<Option<Model>>) -> ForJack {
+    let say = |line: &str| drop(writeln!(io::stderr(), "{line}"));
     let env: Vec<_> = std::env::vars_os().collect();
-    let missing = launch::missing_model_settings(&env);
-    if !missing.is_empty() {
-        let _ = writeln!(
-            io::stderr(),
-            "error: missing or empty in the environment of this daemon: {}. Jack can't reach a model \
-             without them",
-            missing.join(" and ")
-        );
+    let model = match kept {
+        Ok(kept) => kept.unwrap_or_default().beside(&env),
+        Err(e) => {
+            let model = ForJack::without_file(&env);
+            say(&if model.needs_file {
+                format!(
+                    "error: the model settings can't be used, so no session can start or be resumed until \
+                     the file is corrected and the daemon started again: {e:#}"
+                )
+            } else {
+                format!(
+                    "warning: the model settings can't be used, and sessions get only what is in the \
+                     environment of this daemon: {e:#}"
+                )
+            });
+            return model;
+        }
+    };
+    if model.kept_key_left_out {
+        say("warning: the key in model.json is not used, because JACK_BASE_URL in the environment of this \
+             daemon is not the one in that file");
     }
+    if model.own_key_left_out {
+        say("warning: JACK_API_KEY in the environment of this daemon is not used, because the address of the \
+             model comes from model.json");
+    }
+    let missing = model.missing(&env);
+    if !missing.is_empty() {
+        say(&format!(
+            "error: missing or empty in the environment of this daemon: {}. Jack can't reach a model without \
+             them. Set them in the terminal where you start the daemon. One that launchd starts at login does \
+             not get them",
+            missing.join(" and ")
+        ));
+    }
+    model
 }
 
 /// The first `jack` in `PATH`. A relative entry does not count: it would mean another folder for each

@@ -9,6 +9,7 @@ mod control;
 pub mod devices;
 pub mod doctor;
 pub mod jack;
+pub mod model;
 pub mod net;
 pub mod own_log;
 mod pair;

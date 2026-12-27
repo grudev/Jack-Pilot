@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::Audit;
 use crate::devices::{self, Devices};
+use crate::model;
 use crate::own_log;
 
 /// The state folder, inside the home folder.
@@ -32,7 +33,7 @@ const CONFIG: &str = "config.json";
 /// When the logs of old sessions were last looked through.
 pub(crate) const CLEANING: &str = "cleaning.json";
 const IDENTITY: [&str; 2] = ["identity.key", "identity.crt"];
-const TMUTIL: &str = "/usr/bin/tmutil";
+pub(crate) const TMUTIL: &str = "/usr/bin/tmutil";
 
 /// The extended attribute that `tmutil addexclusion` leaves on a folder.
 pub const NO_BACKUP_MARK: &CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
@@ -352,21 +353,10 @@ impl Folder {
             .with_context(|| format!("cannot sync {}", self.path.display()))
     }
 
-    /// Whether the folder has the mark, with any value.
-    fn is_kept_out_of_backups(&self) -> bool {
-        let fd = self.handle.as_raw_fd();
-        // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
-        // Without a buffer it only returns the size.
-        let size =
-            unsafe { libc::fgetxattr(fd, NO_BACKUP_MARK.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
-        // After any error `tmutil` is asked, which does no harm if it was not needed.
-        size >= 0
-    }
-
     /// `tmutil` can take many seconds, so it is only asked if the mark is missing, and nothing waits
     /// for it. Backups are only a matter of hygiene, so the daemon also runs if this fails.
     fn keep_out_of_backups(&self, tmutil: &Path) -> Option<JoinHandle<()>> {
-        if self.is_kept_out_of_backups() {
+        if is_kept_out_of_backups(&self.handle) {
             return None;
         }
         let (tmutil, dir) = (tmutil.to_path_buf(), self.path.clone());
@@ -381,19 +371,26 @@ impl Folder {
             .ok()
     }
 
-    /// Remove what a killed daemon left half-written. The lock is held, so nobody is writing now.
+    /// Remove what a killed daemon left half-written. The lock is held, so no daemon is writing now.
     fn remove_leftovers(&self) -> Result<()> {
-        let read = || format!("cannot list {}", self.path.display());
-        for entry in std::fs::read_dir(&self.path).with_context(read)? {
-            let entry = entry.with_context(read)?;
-            let ours = entry.file_name().to_str().is_some_and(is_leftover);
-            if ours && entry.file_type()?.is_file() {
-                std::fs::remove_file(entry.path())
-                    .with_context(|| format!("cannot remove {}", entry.path().display()))?;
-            }
-        }
-        Ok(())
+        remove_leftovers(&self.path, |name| {
+            is_leftover(name) || model::is_leftover(name)
+        })
     }
+}
+
+/// Removes the files whose names are `ours`.
+pub(crate) fn remove_leftovers(dir: &Path, ours: impl Fn(&str) -> bool) -> Result<()> {
+    let read = || format!("cannot list {}", dir.display());
+    for entry in std::fs::read_dir(dir).with_context(read)? {
+        let entry = entry.with_context(read)?;
+        let ours = entry.file_name().to_str().is_some_and(&ours);
+        if ours && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("cannot remove {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The contents of one of the JSON files.
@@ -458,7 +455,7 @@ pub(crate) fn peek_config(dir: &Path) -> Result<Config> {
     Ok(config)
 }
 
-fn only_one_file(file: File, path: &Path) -> Result<File> {
+pub(crate) fn only_one_file(file: File, path: &Path) -> Result<File> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "{} is not a regular file", path.display());
     // Under a second name it could be read or changed where nobody looks for it.
@@ -514,7 +511,11 @@ pub(crate) fn open_lock(path: &Path, create: bool) -> Result<Option<File>> {
 }
 
 /// Open a file or folder of ours, without following a symlink. `None` if it does not exist.
-fn open_checked(path: &Path, options: &mut OpenOptions, flags: i32) -> Result<Option<File>> {
+pub(crate) fn open_checked(
+    path: &Path,
+    options: &mut OpenOptions,
+    flags: i32,
+) -> Result<Option<File>> {
     // Non-blocking, because opening a named pipe would wait for its other end.
     options.custom_flags(flags | libc::O_NOFOLLOW | libc::O_NONBLOCK);
     checked(options.open(path), path)
@@ -546,6 +547,33 @@ fn check_owner(file: &File, path: &Path, user: u32) -> Result<()> {
         owner == user,
         "{} belongs to another user (id {owner})",
         path.display()
+    );
+    Ok(())
+}
+
+/// Whether the folder has the mark, with any value.
+fn is_kept_out_of_backups(folder: &File) -> bool {
+    let fd = folder.as_raw_fd();
+    // SAFETY: the folder is open and the name ends with a zero byte, both until the call returns.
+    // Without a buffer it only returns the size.
+    let size =
+        unsafe { libc::fgetxattr(fd, NO_BACKUP_MARK.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+    // After any error `tmutil` is asked, which does no harm if it was not needed.
+    size >= 0
+}
+
+/// For who is about to write a secret into an open folder: waits for `tmutil` if the mark is missing, and
+/// fails if it is still missing then.
+pub(crate) fn keep_out_of_backups_now(dir: &Path, folder: &File, tmutil: &Path) -> Result<()> {
+    if is_kept_out_of_backups(folder) {
+        return Ok(());
+    }
+    exclude_from_backups(tmutil, dir)?;
+    ensure!(
+        is_kept_out_of_backups(folder),
+        "{} may end up in Time Machine backups: {} left no mark on it",
+        dir.display(),
+        tmutil.display()
     );
     Ok(())
 }
