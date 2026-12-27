@@ -4,10 +4,11 @@
 //! folder with a home of its own, so that nothing is read from or written to the user's `~/.jack`.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -33,6 +34,8 @@ struct Setup {
     _dir: tempfile::TempDir,
     root: PathBuf,
     folder: PathBuf,
+    /// Jack Pilot's own folder.
+    state: PathBuf,
     jack: PathBuf,
 }
 
@@ -45,6 +48,7 @@ impl Setup {
         let jack = script(&root.join("jack"), FAKE_JACK);
         Self {
             _dir: dir,
+            state: root.join("state"),
             root,
             folder,
             jack,
@@ -71,7 +75,7 @@ impl Setup {
         let request = Request {
             jack: &self.jack,
             guard,
-            state_dir: &self.root.join("state"),
+            state_dir: &self.state,
             folder,
             name,
             session,
@@ -282,6 +286,69 @@ fn launch_refuses_the_state_folder() {
     }
 }
 
+/// The same folder has another real path there, so the names do not tell that they belong together.
+#[test]
+fn launch_refuses_a_folder_below_the_state_folder() {
+    let setup = Setup::new();
+    let sessions = setup.state.join("sessions");
+    std::fs::create_dir_all(sessions.join("old")).unwrap();
+    symlink(&sessions, setup.root.join("link")).unwrap();
+    let twin =
+        |path: &Path| Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+    assert_ne!(twin(&sessions).canonicalize().unwrap(), sessions);
+    for folder in [
+        sessions.clone(),
+        sessions.join("old"),
+        setup.root.join("link"),
+        twin(&sessions),
+        twin(&setup.state),
+        // The other way round: the state folder is below it.
+        twin(&setup.root),
+    ] {
+        let session = Session::New(Uuid::new_v4());
+        let refused = setup.launch_named("login-fix", &folder, GUARD.as_ref(), session, &[]);
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("Jack Pilot's own files"), "{refused}");
+    }
+}
+
+#[test]
+fn launch_proves_that_the_state_folder_is_closed() {
+    let setup = Setup::new();
+    for tool in ["Read", "Write"] {
+        // The real guard, except for this one tool in the state folder.
+        let text = format!(
+            "#!/bin/sh\ncall=$(cat)\ncase $call in\n*/state/*'\"{tool}\"'*) \
+             echo 'jack-pilot-guard: allowed' ;;\n\
+             *) printf %s \"$call\" | exec '{GUARD}' \"$@\" ;;\nesac\n"
+        );
+        let error = setup.refusal(&script(&setup.root.join("guard"), &text));
+        let expected = format!("a wrong answer for a {tool} in Jack Pilot's own folder");
+        assert!(error.contains(&expected), "{error}");
+    }
+    // One that refuses each read would stop the usual work.
+    let text = format!(
+        "#!/bin/sh\ncall=$(cat)\ncase $call in\n*'\"Read\"'*) exit 2 ;;\n\
+         *) printf %s \"$call\" | exec '{GUARD}' \"$@\" ;;\nesac\n"
+    );
+    let error = setup.refusal(&script(&setup.root.join("guard"), &text));
+    assert!(error.contains("a Read in the project"), "{error}");
+}
+
+#[test]
+fn launch_refuses_a_state_folder_it_cannot_name() {
+    let mut setup = Setup::new();
+    for (state, why) in [
+        (PathBuf::from("state"), "not absolute"),
+        (setup.root.join(OsStr::from_bytes(b"st\xffate")), "UTF-8"),
+    ] {
+        setup.state = state;
+        let error = setup.refusal(GUARD.as_ref());
+        assert!(error.contains(why), "{error}");
+    }
+    assert!(!Path::new("state").exists());
+}
+
 #[test]
 fn guard_launcher_refuses_when_the_program_is_missing() {
     let setup = Setup::new();
@@ -323,15 +390,28 @@ fn guard_launcher_refuses_when_jack_does_not_load_it() {
 
 /// The hook's command, as Jack runs it.
 fn hook(setup: &Setup) -> Command {
-    let hooks = std::fs::read(setup.root.join("state/jack-plugin/hooks/hooks.json")).unwrap();
+    changed_hook(setup, |command| command)
+}
+
+fn changed_hook(setup: &Setup, change: impl Fn(String) -> String) -> Command {
+    let hooks = std::fs::read(setup.state.join("jack-plugin/hooks/hooks.json")).unwrap();
     let hooks: Value = serde_json::from_slice(&hooks).unwrap();
     let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
         .to_string();
+    let command = change(command);
     let mut hook = Command::new("/bin/sh");
     hook.args(["-c", &command]).current_dir(&setup.folder);
     hook
+}
+
+/// The guard that asks `git`, without the hook's command around it.
+fn guard_with(setup: &Setup, git: impl AsRef<OsStr>) -> Command {
+    let mut guard = Command::new(GUARD);
+    guard.args(["guard", "--git"]).arg(git);
+    guard.arg("--state").arg(&setup.state);
+    guard
 }
 
 fn output(mut command: Command, call: &[u8]) -> Output {
@@ -1362,8 +1442,7 @@ fn guard_finds_the_users_hooks_path_without_a_repository() {
     let verdict = |path: &str| {
         let hook = || {
             write(&asked, "");
-            let mut guard = Command::new(GUARD);
-            guard.args(["guard", "--git"]).arg(&git);
+            let mut guard = guard_with(&setup, &git);
             at_home(&mut guard, home);
             guard
         };
@@ -1516,8 +1595,7 @@ fn guard_refuses_when_an_outer_repository_is_damaged() {
 fn guard_needs_git_outside_a_repository_too() {
     let setup = guarded();
     // The user's settings can name a template folder, and only git knows them.
-    let mut guard = Command::new(GUARD);
-    guard.args(["guard", "--git", "/nowhere/git"]);
+    let guard = guard_with(&setup, "/nowhere/git");
     let reason = verdict_of(guard, &write_of(&setup, setup.folder.join("src/a.txt")));
     let reason = reason.unwrap_or_default();
     assert!(reason.contains("git gives no answer"), "{reason}");
@@ -1539,8 +1617,7 @@ fn guard_refuses_when_git_cannot_answer() {
         "#!/bin/sh\n[ \"$1\" = known ] && exit\nsleep 60\n",
     );
     for git in [setup.root.join("missing"), hangs] {
-        let mut guard = Command::new(GUARD);
-        guard.args(["guard", "--git"]).arg(&git);
+        let guard = guard_with(&setup, &git);
         let start = Instant::now();
         let reason = verdict_of(guard, &write_of(&setup, folder.join("a.txt")));
         let reason = reason.unwrap_or_default();
@@ -1641,8 +1718,7 @@ fn guard_ends_a_git_that_still_runs() {
     );
     // The call comes so late that the guard's time is over before the limit for one question is.
     let ask_late = || {
-        let mut command = Command::new(GUARD);
-        command.args(["guard", "--git"]).arg(&git);
+        let mut command = guard_with(&setup, &git);
         let mut guard = start_guard(&mut command);
         std::thread::sleep(Duration::from_millis(7500));
         let call = write_of(&setup, setup.folder.join("a.txt"));
@@ -1923,6 +1999,350 @@ fn guard_asks_outer_repositories() {
     std::fs::remove_file(setup.root.join(".git/HEAD")).unwrap();
     let reason = write_verdict(&setup, setup.folder.join("a.txt")).unwrap_or_default();
     assert!(reason.contains("git gives no answer"), "{reason}");
+}
+
+/// Part of the reason when a path leads into the state folder.
+const OWN: &str = "belongs to Jack Pilot itself";
+/// Part of the reason when a search could get there.
+const NARROWER: &str = "Search in a narrower folder";
+
+/// A guarded project beside a state folder with invented files.
+fn with_state(state: &str) -> Setup {
+    let mut setup = Setup::new();
+    setup.state = setup.root.join(state);
+    setup
+        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &[])
+        .unwrap();
+    write(&setup.state.join("identity.key"), "invented");
+    write(&setup.state.join("sessions/one.log"), "invented");
+    write(&setup.folder.join("src/a.txt"), "a");
+    setup
+}
+
+fn read_of(setup: &Setup, path: impl AsRef<Path>) -> Vec<u8> {
+    call(setup, "Read", json!({ "file_path": path.as_ref() }))
+}
+
+fn search_of(setup: &Setup, input: Value) -> Vec<u8> {
+    call(setup, "Glob", input)
+}
+
+/// The same call from a sub-agent. The hook is told the session's folder also when it has its own.
+fn by_sub_agent(call: &[u8]) -> Vec<u8> {
+    let mut call: Value = serde_json::from_slice(call).unwrap();
+    call["agent_id"] = "a1".into();
+    call.to_string().into_bytes()
+}
+
+#[test]
+fn guard_refuses_every_file_tool_on_the_state_folder() {
+    let setup = with_state("state");
+    let state = &setup.state;
+    for path in [
+        state.clone(),
+        state.join("identity.key"),
+        state.join("nothing.txt"),
+        state.join("sessions/one.log"),
+        state.join("sessions/none/deeper.txt"),
+        // An error of another kind here would tell that this file exists.
+        state.join("identity.key/below"),
+        state.join("nothing.txt/below"),
+    ] {
+        for (tool, key) in [
+            ("Read", "file_path"),
+            ("Write", "file_path"),
+            ("Edit", "file_path"),
+            ("MultiEdit", "file_path"),
+            ("NotebookEdit", "notebook_path"),
+            ("Glob", "path"),
+            ("Glob", "pattern"),
+            ("remember_fact", "source"),
+        ] {
+            let mut input = json!({ key: path });
+            if key == "path" {
+                input["pattern"] = "*".into();
+            }
+            let reason = verdict(&setup, &call(&setup, tool, input)).expect(tool);
+            // Word for word: it says nothing about what is there.
+            let expected = format!(
+                "{} {OWN}, so the file tools cannot use it.\nRefused by Jack Pilot.\n",
+                path.display()
+            );
+            assert_eq!(reason, expected, "{tool}");
+        }
+    }
+}
+
+#[test]
+fn guard_finds_the_state_folder_in_any_spelling() {
+    let setup = with_state("Stat\u{e9}");
+    let (root, state) = (&setup.root, &setup.state);
+    symlink(state, root.join("link")).unwrap();
+    symlink(root, setup.folder.join("up")).unwrap();
+    symlink(root.join("link/sessions"), setup.folder.join("logs")).unwrap();
+    symlink(state.join("new.txt"), setup.folder.join("new.txt")).unwrap();
+    symlink("../link/identity.key/x", setup.folder.join("odd")).unwrap();
+    let root = root.to_str().unwrap();
+    let temporary = setup._dir.path().to_str().unwrap();
+    let spellings = [
+        format!("{root}/link/identity.key"),
+        format!("{root}/STAT\u{c9}/identity.key"),
+        format!("{root}/State\u{301}/identity.key"),
+        format!("/System/Volumes/Data{root}/Stat\u{e9}/identity.key"),
+        format!("/system/volumes/data{root}/STATE\u{301}/none.txt"),
+        format!("{temporary}/Stat\u{e9}/identity.key"),
+        format!("{root}/shop-api/../Stat\u{e9}/identity.key"),
+        format!("{root}/none/../Stat\u{e9}/identity.key"),
+        format!("{root}//.//Stat\u{e9}///identity.key"),
+        format!("{root}/shop-api/up/Stat\u{e9}/none/x"),
+        format!("{root}/shop-api/logs/one.log"),
+        format!("{root}/shop-api/new.txt"),
+        format!("{root}/shop-api/odd"),
+        "~/Stat\u{e9}/identity.key".into(),
+        "~//link/identity.key".into(),
+        "../Stat\u{e9}/identity.key".into(),
+        "up/link/none.txt".into(),
+        "logs/one.log".into(),
+        "new.txt".into(),
+    ];
+    let answer = |call: &[u8]| verdict_of(hook_at(&setup, &setup.root), call);
+    for path in &spellings {
+        for call in [read_of(&setup, path), write_of(&setup, path)] {
+            let reason = answer(&call).expect(path);
+            assert!(reason.contains(OWN), "{path}: {reason}");
+        }
+    }
+    // By number a file has no real path, so this is as far as the guard gets.
+    let numbers = |path: &Path| {
+        let meta = std::fs::metadata(path).unwrap();
+        format!("/.vol/{}/{}", meta.dev(), meta.ino())
+    };
+    for path in [
+        numbers(state) + "/identity.key",
+        numbers(&state.join("identity.key")),
+        numbers(&state.join("sessions")) + "/new.log",
+        "/.nofollow".to_string() + &numbers(&state.join("identity.key")),
+        "/.resolve/1".to_string() + &numbers(&state.join("identity.key")),
+        format!("/.nofollow{root}/Stat\u{e9}/identity.key"),
+    ] {
+        for call in [read_of(&setup, &path), write_of(&setup, &path)] {
+            assert!(answer(&call).is_some(), "{path}");
+        }
+    }
+}
+
+#[test]
+fn guard_refuses_a_search_from_above_the_state_folder() {
+    let setup = with_state("state");
+    let root = setup.root.to_str().unwrap();
+    symlink(root, setup.folder.join("up")).unwrap();
+    let answer = |input: Value| verdict_of(hook_at(&setup, &setup.root), &search_of(&setup, input));
+    for path in [
+        root,
+        "/",
+        "..",
+        "~",
+        "~/",
+        "up",
+        "/System/Volumes/Data",
+        &format!("/System/Volumes/Data{root}"),
+        &format!("{root}/shop-api/.."),
+    ] {
+        let reason = answer(json!({ "path": path, "pattern": "*.txt" })).expect(path);
+        assert!(reason.contains(NARROWER), "{path}: {reason}");
+    }
+    for pattern in [
+        "/**/*.key",
+        "../*",
+        "~/*/identity.key",
+        "up/*/identity.key",
+        "*/../../state/*",
+        "{../state,src}/*",
+        "{/private,src}/*",
+        "{src,~/state}/*",
+        "\\/private/*",
+        "..\\/state/*",
+        "\\.\\./state/*",
+        &format!("{root}/st*/*"),
+        &format!("{root}/[s]tate/*"),
+        &format!("{root}/\\state/*"),
+        &format!("{root}/{{state,x}}/*"),
+    ] {
+        for input in [
+            json!({ "pattern": pattern }),
+            json!({ "pattern": pattern, "path": setup.folder }),
+        ] {
+            let reason = answer(input).expect(pattern);
+            assert!(reason.contains(NARROWER), "{pattern}: {reason}");
+        }
+    }
+    // A pattern counts from the folder of the search.
+    let reason = answer(json!({ "path": "src", "pattern": "../../state/*" })).unwrap();
+    assert!(reason.contains(OWN), "{reason}");
+    assert_eq!(
+        answer(json!({ "path": "src", "pattern": "../*" })),
+        None,
+        "this is the project"
+    );
+}
+
+#[test]
+fn guard_protects_the_state_folder_that_the_daemon_uses() {
+    let setup = with_state("Alex's own \"pilot\" files");
+    let key = setup.state.join("identity.key");
+    for call in [read_of(&setup, &key), write_of(&setup, &key)] {
+        assert!(verdict(&setup, &call).unwrap().contains(OWN));
+    }
+    // The usual name means nothing when the daemon uses another folder.
+    let usual = setup.root.join(".jack-pilot/notes.txt");
+    write(&usual, "x");
+    let answer = verdict_of(hook_at(&setup, &setup.root), &read_of(&setup, usual));
+    assert_eq!(answer, None);
+}
+
+#[test]
+fn guard_refuses_file_tools_without_a_state_folder() {
+    let setup = with_state("state");
+    let named = format!(" --state '{}'", setup.state.display());
+    let gone = format!(" --state '{}'", setup.root.join("gone").display());
+    let file = format!(" --state '{}'", setup.jack.display());
+    let inside = setup.folder.join("src/a.txt");
+    for (instead, why) in [
+        // The command of a session that an older version started.
+        ("", "has to be resumed"),
+        (" --state state", "not absolute"),
+        (&gone, "cannot be found"),
+        (&file, "cannot be found"),
+    ] {
+        let ask = |tool: &str, input: Value| {
+            let hook = changed_hook(&setup, |command| {
+                assert!(command.contains(&named), "{command}");
+                command.replace(&named, instead)
+            });
+            verdict_of(hook, &call(&setup, tool, input))
+        };
+        for (tool, input) in [
+            ("Read", json!({ "file_path": inside })),
+            ("Write", json!({ "file_path": inside, "content": "" })),
+            ("Edit", json!({ "file_path": inside })),
+            ("MultiEdit", json!({ "file_path": inside })),
+            ("NotebookEdit", json!({ "notebook_path": inside })),
+            ("Glob", json!({ "pattern": "*" })),
+            ("remember_fact", json!({ "fact": "x", "source": inside })),
+        ] {
+            let reason = ask(tool, input).expect(tool);
+            assert!(reason.contains(why), "{tool}: {reason}");
+            assert!(!reason.contains(setup.root.to_str().unwrap()), "{reason}");
+        }
+        // These open no path from their input, or Jack asks before they run.
+        for (tool, input) in [
+            ("Bash", json!({ "command": "true" })),
+            ("TodoWrite", json!({ "todos": [] })),
+            ("remember_fact", json!({ "fact": "x" })),
+        ] {
+            assert_eq!(ask(tool, input), None, "{tool}");
+        }
+    }
+}
+
+#[test]
+fn guard_lets_reads_and_searches_in_the_project_go_on() {
+    let mut setup = with_state("state");
+    // Its name begins like the one of the state folder.
+    setup.folder = setup.root.join("state-api");
+    let folder = &setup.folder;
+    write(&folder.join("src/a.txt"), "a");
+    repository(folder);
+    // A read does not wait for git.
+    let ask = |call: &[u8]| {
+        let hook = changed_hook(&setup, |command| {
+            command.replace("--git '/usr/bin/git'", "--git '/nowhere/git'")
+        });
+        verdict_of(hook, call)
+    };
+    assert!(ask(&write_of(&setup, folder.join("a.txt"))).is_some());
+    let absolute = folder.join("src/a.txt");
+    for path in [
+        absolute.to_str().unwrap(),
+        "src/a.txt",
+        "./src/../src/a.txt",
+        "src",
+        "missing/deeper.txt",
+        "~notes.txt",
+        "/usr/include/none.h",
+    ] {
+        let read = read_of(&setup, path);
+        assert_eq!(ask(&read), None, "{path}");
+        let fact = call(&setup, "remember_fact", json!({ "source": path }));
+        assert_eq!(ask(&fact), None, "{path}");
+    }
+    for input in [
+        json!({ "pattern": "**/*.rs" }),
+        json!({ "pattern": "*", "path": null }),
+        json!({ "pattern": "*", "path": "" }),
+        json!({ "pattern": "*.{ts,tsx}", "path": "src" }),
+        json!({ "pattern": "{src,tests}/**/[a-z]*.rs", "path": "." }),
+        json!({ "pattern": "src/a.txt", "path": folder }),
+        json!({ "pattern": "*", "path": folder.join("src") }),
+        json!({ "pattern": folder.join("src/*.txt") }),
+        json!({ "pattern": "*", "path": "missing" }),
+    ] {
+        let search = search_of(&setup, input.clone());
+        assert_eq!(ask(&search), None, "{input}");
+        assert_eq!(ask(&by_sub_agent(&search)), None, "{input}");
+    }
+    for path in [absolute.to_str().unwrap(), "src/a.txt", "missing.txt"] {
+        let read = by_sub_agent(&read_of(&setup, path));
+        assert_eq!(ask(&read), None, "{path}");
+    }
+}
+
+/// A sub-agent can have a checkout in Jack's own folder. A link that comes with the repository leads to
+/// another place from there than from the session's folder.
+#[test]
+fn guard_checks_relative_paths_in_the_checkout_of_a_sub_agent() {
+    let mut setup = with_state("state");
+    let top = setup.folder.clone();
+    repository(&top);
+    symlink("../../../../../state", top.join("notes")).unwrap();
+    std::fs::create_dir(top.join("web")).unwrap();
+    symlink("../../../../../../state", top.join("web/notes")).unwrap();
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.args(["-c", "user.name=Alex", "-c", "user.email=alex@example.com"]);
+        git.args(args).current_dir(&top);
+        at_home(&mut git, &setup.root);
+        assert!(git.output().unwrap().status.success(), "{args:?}");
+    };
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "Start"]);
+    let own = setup.root.join("home/.jack/worktrees/shop-api/subagent-0");
+    git(&["worktree", "add", "--quiet", own.to_str().unwrap()]);
+    assert!(own.join("notes/identity.key").exists());
+    assert!(!top.join("notes/identity.key").exists());
+
+    let answer = |call: &[u8]| verdict(&setup, &by_sub_agent(call));
+    for call in [
+        read_of(&setup, "notes/identity.key"),
+        search_of(&setup, json!({ "pattern": "notes/*" })),
+        search_of(&setup, json!({ "pattern": "*", "path": "notes" })),
+    ] {
+        let reason = answer(&call).unwrap();
+        assert!(reason.contains(OWN), "{reason}");
+    }
+    let reason = answer(&read_of(&setup, "../../../../../state/identity.key")).unwrap();
+    assert!(reason.contains("Use an absolute path"), "{reason}");
+    assert_eq!(answer(&read_of(&setup, "src/a.txt")), None);
+
+    // A session in a part of the repository, and one in the other checkout.
+    setup.folder = top.join("web");
+    let read = by_sub_agent(&read_of(&setup, "notes/identity.key"));
+    assert!(verdict(&setup, &read).unwrap().contains(OWN));
+    std::fs::remove_file(own.join("notes")).unwrap();
+    setup.folder = own;
+    symlink("../state", top.join("beside")).unwrap();
+    let read = by_sub_agent(&read_of(&setup, "beside/identity.key"));
+    assert!(verdict(&setup, &read).unwrap().contains(OWN));
 }
 
 // From here on: the real Jack.
@@ -2524,6 +2944,54 @@ fn real_jack_does_not_read_outside_the_folder() {
             answer.contains("outside the session's workspace"),
             "{answer}"
         );
+    }
+}
+
+/// Without the guard Jack reads there, because the folder is added to its own limit. So it is the guard that
+/// refuses, and nothing else would.
+#[test]
+#[ignore = "starts the real Jack"]
+fn real_jack_cannot_read_the_state_folder() {
+    for guarded in [false, true] {
+        let place = trusted();
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().canonicalize().unwrap();
+        let mut launch = real_launch(&place.folder, &state);
+        std::fs::write(state.join("identity.key"), "sentinel").unwrap();
+        std::fs::write(place.folder.join("a.txt"), "ordinary").unwrap();
+        if !guarded {
+            let plugin = launch.args.iter().position(|arg| arg == "--plugin-dir");
+            let plugin = plugin.unwrap();
+            launch.args.drain(plugin..plugin + 2);
+        }
+        launch
+            .args
+            .extend(["--add-dir".into(), state.clone().into()]);
+        let model = scripted_model(vec![
+            (
+                "Read".into(),
+                json!({ "file_path": state.join("identity.key") }),
+            ),
+            ("Glob".into(), json!({ "path": state, "pattern": "*.key" })),
+            (
+                "Read".into(),
+                json!({ "file_path": place.folder.join("a.txt") }),
+            ),
+            ("Glob".into(), json!({ "pattern": "*.txt" })),
+        ]);
+        let seen = turn(launch.command(), Some(&model), 60);
+        assert_eq!(seen.calls, ["Read", "Glob", "Read", "Glob"]);
+        let [read, search, usual_read, usual_search] = &seen.results[..] else {
+            panic!("{} results", seen.results.len());
+        };
+        assert_eq!(read.1.contains("sentinel"), !guarded, "{}", read.1);
+        assert_eq!(refusals(&seen).0, if guarded { 2 } else { 0 });
+        for (failed, text) in [read, search] {
+            assert_eq!(*failed, guarded, "{text}");
+            assert_eq!(text.contains(OWN), guarded, "{text}");
+        }
+        assert!(usual_read.1.contains("ordinary"), "{}", usual_read.1);
+        assert!(usual_search.1.contains("a.txt"), "{}", usual_search.1);
     }
 }
 

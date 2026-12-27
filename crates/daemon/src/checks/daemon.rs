@@ -57,7 +57,7 @@ pub(crate) fn daemon(setup: &Setup, answers: bool) -> Check {
         ),
         (false, Ok(Status::NotRunning { .. })) => about.attention(
             "launchd knows the daemon, but it does not run.",
-            "Look at daemon.log in the state folder.",
+            "Run `jack-pilot setup`, which starts it. If it ends again, look at daemon.log in the state folder.",
         ),
         (false, Ok(Status::Unknown)) => about.attention(
             "No daemon answers, and whether launchd runs it could not be checked.",
@@ -65,9 +65,13 @@ pub(crate) fn daemon(setup: &Setup, answers: bool) -> Check {
         ),
         (false, Ok(Status::NotLoaded)) => about.attention(
             "The daemon is installed for launchd but not loaded.",
-            "Log in again, or start it with `jack-pilot run`.",
+            "Run `jack-pilot setup`, which starts it, or log in again.",
         ),
-        (false, Ok(Status::NotInstalled)) => about.attention("No daemon runs.", START),
+        (false, Ok(Status::NotInstalled)) => about.attention(
+            "No daemon runs.",
+            "Run `jack-pilot setup`, which installs it so that it starts at login. Or start it by hand with \
+             `jack-pilot run` (with the same --state, if you use one).",
+        ),
         (false, Err(_)) => about.attention(
             "No daemon answers, and whether launchd has one could not be checked.",
             START,
@@ -185,6 +189,17 @@ mod tests {
                         .text
                         .contains("whether launchd runs it could not be checked"),
                     "{found:?}"
+                );
+            }
+            // It knows the agent and runs nothing, or it doesn't know it.
+            for launchd in ["printf '\\tstate = not running\\n'", "exit 113"] {
+                script(&setup.launchctl, launchd);
+                let found = daemon(&setup, false);
+                assert_eq!(found.state, Outcome::Attention);
+                let next = found.next.unwrap();
+                assert!(
+                    next.starts_with("Run `jack-pilot setup`, which starts it"),
+                    "{next}"
                 );
             }
             script(&setup.launchctl, running);

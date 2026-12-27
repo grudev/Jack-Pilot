@@ -91,7 +91,7 @@ pub struct Agent {
     /// Where `jack` is looked for, in the form of `PATH`. The agent's own `PATH` is made from what is found.
     pub path: OsString,
     pub session: Session,
-    /// More environment variables, only for tests.
+    /// More environment variables.
     pub extra_env: Vec<(String, String)>,
     /// The two programs of the system. Only [`Self::real`] knows where they are, so that a test that means a
     /// pretend one cannot reach the real one.
@@ -145,7 +145,8 @@ impl Agent {
         }
     }
 
-    /// The agent as its plist describes it, without `path` and `extra_env`.
+    /// The agent as its plist describes it, without `path` and `extra_env`. `program` and `state` are empty if
+    /// the plist doesn't name both where this version does, as one that somebody made by hand.
     pub fn installed(
         label: &str,
         folder: PathBuf,
@@ -159,33 +160,51 @@ impl Agent {
             "{label} is not installed: there is no {}",
             plist.display()
         );
-        let value = |key: &str| -> Result<PathBuf> {
-            let text = agent
-                .extract(&plist, key)?
-                .with_context(|| format!("{} has no {key}", plist.display()))?;
-            Ok(text.into())
-        };
-        let (program, state) = (value("ProgramArguments.0")?, value("ProgramArguments.3")?);
-        agent.session = agent.session_of(&plist)?;
-        (agent.program, agent.state) = (program, state);
+        let (program, state) = (
+            agent.extract(&plist, "ProgramArguments.0")?,
+            agent.extract(&plist, "ProgramArguments.3")?,
+        );
+        if let (Some(program), Some(state)) = (program, state) {
+            agent.session = agent.session_of(&plist)?;
+            (agent.program, agent.state) = (program.into(), state.into());
+        }
         Ok(agent)
+    }
+
+    /// The agent with the label of this one as [`Self::installed`] finds it. An error if the plist doesn't name
+    /// its program and its state folder.
+    fn installed_and_named(&self) -> Result<Self> {
+        let (launchctl, plutil) = (self.launchctl.clone(), self.plutil.clone());
+        let installed = Self::installed(&self.label, self.folder.clone(), launchctl, plutil)?;
+        ensure!(
+            !installed.program.as_os_str().is_empty(),
+            "{} does not name a program and a state folder",
+            self.plist_path()?.display()
+        );
+        Ok(installed)
     }
 
     /// The text of the plist. An error without `jack`, or if a value cannot be written there.
     pub fn plist(&self) -> Result<String> {
+        self.plist_with(&self.own_path()?)
+    }
+
+    /// The `PATH` that the agent gets.
+    pub(crate) fn own_path(&self) -> Result<OsString> {
+        agent_path(&self.path)
+    }
+
+    /// [`Self::plist`] with exactly this `PATH` for the agent.
+    pub(crate) fn plist_with(&self, path: &OsStr) -> Result<String> {
         ensure!(
             self.program.is_absolute() && self.state.is_absolute(),
             "the paths of the program and of the state folder have to be full ones"
         );
-        let path = agent_path(&self.path)?;
         let program = xml(self.program.as_os_str())?;
         let state = xml(self.state.as_os_str())?;
         let log = xml(self.state.join(LOG).as_os_str())?;
         let label = xml(OsStr::new(&self.label))?;
-        let mut env = format!(
-            "\t\t<key>PATH</key>\n\t\t<string>{}</string>\n",
-            xml(&path)?
-        );
+        let mut env = format!("\t\t<key>PATH</key>\n\t\t<string>{}</string>\n", xml(path)?);
         for (name, value) in &self.extra_env {
             let (name, value) = (xml(OsStr::new(name))?, xml(OsStr::new(value))?);
             env += &format!("\t\t<key>{name}</key>\n\t\t<string>{value}</string>\n");
@@ -245,7 +264,10 @@ impl Agent {
         match all_of([stopped, restored, started]) {
             Ok(()) => Err(why.context(match before {
                 None => "the agent was not installed",
-                Some(Process::Runs(_)) => "the agent was not installed, the old one runs again",
+                // Whether its daemon answers is another question.
+                Some(Process::Runs(_)) => {
+                    "the agent was not installed, and launchd has started the old one again"
+                }
                 Some(_) => "the agent was not installed, the old one is loaded again",
             })),
             Err(e) => bail!(
@@ -404,12 +426,7 @@ impl Agent {
 
     /// [`Self::replace_program`] with another time for the new program to answer.
     pub fn replace_program_within(&self, new: &Path, limit: Duration) -> Result<()> {
-        let installed = Self::installed(
-            &self.label,
-            self.folder.clone(),
-            self.launchctl.clone(),
-            self.plutil.clone(),
-        )?;
+        let installed = self.installed_and_named()?;
         ensure!(
             installed.program == self.program && installed.state == self.state,
             "the installed agent runs {} with the state folder {}",
@@ -488,7 +505,7 @@ impl Agent {
         let answers = self.start().and_then(|()| self.check(REPLACE_TIME));
         // Without the first two it can be the new one that answers.
         let Err(e) = all_of([stopped, restored, answers]) else {
-            return Err(why.context("the new program was not taken, the old one runs again"));
+            return Err(why.context("the new program was not taken, and the old one answers again"));
         };
         let first = if changed && old.symlink_metadata().is_ok() {
             format!(
@@ -524,7 +541,7 @@ impl Agent {
     }
 
     /// The plist as it was before. `None` if there was none.
-    fn restore_plist(&self, old: Option<&[u8]>) -> Result<()> {
+    pub(crate) fn restore_plist(&self, old: Option<&[u8]>) -> Result<()> {
         let path = self.plist_path()?;
         if read_if_there(&path)?.as_deref() == old {
             return Ok(());
@@ -539,8 +556,7 @@ impl Agent {
     /// [`Self::what_is_left`] for the agent that the plist describes now. After a failed [`Self::install`]
     /// that can be the old one, with another program and another state folder.
     fn what_is_left_installed(&self) -> String {
-        let (launchctl, plutil) = (self.launchctl.clone(), self.plutil.clone());
-        let installed = Self::installed(&self.label, self.folder.clone(), launchctl, plutil);
+        let installed = self.installed_and_named();
         let status = self.status();
         match installed {
             Ok(installed) => {
@@ -580,8 +596,9 @@ impl Agent {
         }
         match self.status() {
             Ok(Status::Running { .. }) => format!(
-                "launchd runs a process for it, but no daemon answers in {}. {first}Look at {LOG} there",
-                self.state.display()
+                "launchd runs a process for it, but no daemon answers in {}. {first}Look at {}",
+                self.state.display(),
+                self.state.join(LOG).display()
             ),
             Ok(Status::Unknown) | Err(_) => format!(
                 "No daemon answers, and whether launchd runs one could not be checked. {start}"
@@ -590,7 +607,17 @@ impl Agent {
         }
     }
 
-    fn plist_path(&self) -> Result<PathBuf> {
+    /// The text of the plist that is there now.
+    pub(crate) fn plist_now(&self) -> Result<Option<Vec<u8>>> {
+        read_if_there(&self.plist_path()?)
+    }
+
+    /// The `PATH` in the plist that is there now.
+    pub(crate) fn path_now(&self) -> Result<Option<String>> {
+        self.extract(&self.plist_path()?, "EnvironmentVariables.PATH")
+    }
+
+    pub(crate) fn plist_path(&self) -> Result<PathBuf> {
         let label = self.label.as_bytes();
         ensure!(
             label.first().is_some_and(u8::is_ascii_alphanumeric)
@@ -859,7 +886,7 @@ fn is_same_file(given: &Path, name: &Path) -> bool {
             .any(|meta| identity(meta) == there)
 }
 
-fn copy_program(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn copy_program(from: &Path, to: &Path) -> Result<()> {
     let failed = || format!("cannot copy {} to {}", from.display(), to.display());
     remove_if_there(to)?;
     std::fs::copy(from, to).with_context(failed)?;
@@ -869,7 +896,7 @@ fn copy_program(from: &Path, to: &Path) -> Result<()> {
         .with_context(failed)
 }
 
-fn sync_folder(of: &Path) -> Result<()> {
+pub(crate) fn sync_folder(of: &Path) -> Result<()> {
     let folder = of.parent().context("a file without a folder")?;
     File::open(folder)
         .and_then(|folder| folder.sync_all())
@@ -886,7 +913,7 @@ fn remove_if_there(path: &Path) -> Result<()> {
 }
 
 /// The process that listens on the socket of this state folder.
-fn process_behind(state: &Path) -> Option<u32> {
+pub(crate) fn process_behind(state: &Path) -> Option<u32> {
     let stream = UnixStream::connect(state.join("admin.sock")).ok()?;
     let mut pid: libc::pid_t = 0;
     let mut size = std::mem::size_of_val(&pid) as libc::socklen_t;

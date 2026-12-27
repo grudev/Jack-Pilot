@@ -3,7 +3,7 @@
 //! A step takes each folder, each program, the network, the clock and the terminal from here, and names no
 //! real path itself. So a test that makes a [`Place`] of its own can't reach this Mac by a mistake.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CStr, OsStr, OsString};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt;
@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::identity::write_private;
 
 use crate::admin::printable;
-use crate::cli::{drop_what_was_typed, find_jack_in, is_yes};
+use crate::cli::{self, drop_what_was_typed, find_jack_in, is_yes};
 use crate::jack::launch;
 use crate::net::{this_machine, Present};
 use crate::service::launchd::{Agent, Status, LABEL};
@@ -24,16 +24,22 @@ use crate::state;
 /// Of what one program prints.
 const MOST_SAID: u64 = 1 << 20;
 
-/// Each one with its full path.
+/// Each one with its full path, and the label that belongs to one of them.
 #[derive(Clone, Debug)]
 pub struct Folders {
     /// Of the daemon. The wizard keeps its record there.
     pub state: PathBuf,
     pub home: PathBuf,
+    /// Where Jack keeps its settings, for the Jack that the daemon starts.
+    pub jack_config: PathBuf,
     /// For the launchd agents of this user.
     pub agents: PathBuf,
+    /// By which launchd knows the agent of Jack Pilot. A test with the real launchd needs one of its own.
+    pub label: String,
     /// For the launchd daemons of the system.
     pub daemons: PathBuf,
+    /// The main settings file of sshd.
+    pub sshd_config: PathBuf,
     /// Whose files sshd reads, every one of them.
     pub sshd_config_d: PathBuf,
     /// For what the SSH step has to keep where only an administrator can change it.
@@ -50,8 +56,16 @@ pub struct Programs {
     pub launchctl: PathBuf,
     pub plutil: PathBuf,
     pub sshd: PathBuf,
+    /// In which newer versions of sshd run a session.
+    pub sshd_session: PathBuf,
     pub ssh_keygen: PathBuf,
     pub install: PathBuf,
+    pub mv: PathBuf,
+    pub rm: PathBuf,
+    pub sysctl: PathBuf,
+    /// They tell the accounts of this Mac, and who is in a group.
+    pub dscl: PathBuf,
+    pub dsmemberutil: PathBuf,
     pub ping: PathBuf,
     pub open: PathBuf,
     /// The firewall of macOS.
@@ -85,6 +99,35 @@ pub trait Outside {
     /// Something on the disk is about to change or has just changed. A test can end the run here, as Ctrl-C
     /// could.
     fn point(&mut self, _what: &str) {}
+
+    // Only the SSH step needs the following ones, so a pretend place can leave them out.
+
+    /// The name and the number of the account that runs this program.
+    fn account(&mut self) -> Result<(String, u32)> {
+        bail!("the account is not known here")
+    }
+    /// The IPv4 addresses that this Mac has now, without loopback, and how many bits of each one name its
+    /// network.
+    fn networks(&mut self) -> Result<Vec<(Present, u8)>> {
+        bail!("the networks are not known here")
+    }
+    /// The full path of this program.
+    fn own_program(&mut self) -> Result<PathBuf> {
+        bail!("the path of this program is not known here")
+    }
+    /// The number of the process that started this one.
+    fn parent(&mut self) -> Result<i32> {
+        bail!("the parent process is not known here")
+    }
+    /// The parent of a process, the full path of its program, and when it started by the clock of that moment.
+    /// The system says this, and no variable can change it.
+    fn process(&mut self, _pid: i32) -> Result<(i32, PathBuf, SystemTime)> {
+        bail!("processes are not known here")
+    }
+    /// What sshd says about both ends of the connection, in a variable. Anybody can set it.
+    fn ssh_connection(&mut self) -> Result<Option<OsString>> {
+        bail!("the SSH connection is not known here")
+    }
 }
 
 /// The one way from the wizard to the outside.
@@ -131,13 +174,19 @@ impl Place {
             panic!("a test must not reach the real place");
         }
         let home = std::env::home_dir().filter(|home| home.is_absolute());
+        let home = home.context("cannot find the home folder")?;
         let path = std::env::var_os("PATH");
         let folders = Folders {
             // As the daemon takes it: with a slash at the end, the system would follow a symlink.
             state: std::path::absolute(state)?.components().collect(),
-            home: home.context("cannot find the home folder")?,
+            // Not from `JACK_CONFIG_DIR`, even if it is set here: a daemon that launchd starts doesn't have that
+            // variable, and it is the daemon's list of trusted folders that counts.
+            jack_config: home.join(".jack"),
+            home,
             agents: Agent::real_folder()?,
+            label: LABEL.into(),
             daemons: "/Library/LaunchDaemons".into(),
+            sshd_config: "/etc/ssh/sshd_config".into(),
             sshd_config_d: "/etc/ssh/sshd_config.d".into(),
             ssh_own: "/Library/Application Support/dev.jackpilot".into(),
         };
@@ -149,8 +198,14 @@ impl Place {
             launchctl: "/bin/launchctl".into(),
             plutil: "/usr/bin/plutil".into(),
             sshd: "/usr/sbin/sshd".into(),
+            sshd_session: "/usr/libexec/sshd-session".into(),
             ssh_keygen: "/usr/bin/ssh-keygen".into(),
             install: "/usr/bin/install".into(),
+            mv: "/bin/mv".into(),
+            rm: "/bin/rm".into(),
+            sysctl: "/usr/sbin/sysctl".into(),
+            dscl: "/usr/bin/dscl".into(),
+            dsmemberutil: "/usr/bin/dsmemberutil".into(),
             ping: "/sbin/ping".into(),
             open: "/usr/bin/open".into(),
             socketfilterfw: "/usr/libexec/ApplicationFirewall/socketfilterfw".into(),
@@ -251,7 +306,7 @@ impl Place {
     /// The launchd agent of Jack Pilot, if its daemon works with this state folder.
     pub(super) fn agent(&mut self) -> Result<Option<(Agent, Status)>> {
         let named = Agent::named(
-            LABEL,
+            &self.folders.label,
             self.folders.agents.clone(),
             self.programs.launchctl.clone(),
             self.programs.plutil.clone(),
@@ -304,8 +359,46 @@ impl Place {
         sync_folder_of(path)
     }
 
+    /// Removes a folder of the wizard's own with everything in it. Fine if there is none.
+    pub(super) fn remove_own_folder(&mut self, folder: &Path) -> Result<()> {
+        let name = folder.display();
+        ensure!(
+            folder.starts_with(&self.folders.state) && *folder != self.folders.state,
+            "{name} is not a folder of the setup"
+        );
+        self.point(&format!("before the removal of {name}"));
+        match std::fs::remove_dir_all(folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed.with_context(|| format!("cannot remove {name}")),
+        }
+    }
+
     pub(super) fn point(&mut self, what: &str) {
         self.outside.point(what);
+    }
+
+    pub(super) fn account(&mut self) -> Result<(String, u32)> {
+        self.outside.account()
+    }
+
+    pub(super) fn networks(&mut self) -> Result<Vec<(Present, u8)>> {
+        self.outside.networks()
+    }
+
+    pub(super) fn own_program(&mut self) -> Result<PathBuf> {
+        self.outside.own_program()
+    }
+
+    pub(super) fn parent(&mut self) -> Result<i32> {
+        self.outside.parent()
+    }
+
+    pub(super) fn process(&mut self, pid: i32) -> Result<(i32, PathBuf, SystemTime)> {
+        self.outside.process(pid)
+    }
+
+    pub(super) fn ssh_connection(&mut self) -> Result<Option<OsString>> {
+        self.outside.ssh_connection()
     }
 }
 
@@ -445,6 +538,53 @@ impl Outside for ThisMac {
     fn wait(&mut self, time: Duration) {
         std::thread::sleep(time);
     }
+
+    fn account(&mut self) -> Result<(String, u32)> {
+        // SAFETY: it takes no arguments and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        // SAFETY: no other thread of the wizard asks for accounts, so the answer stays valid until it is
+        // copied. A null pointer is checked for.
+        let name = unsafe {
+            let found = libc::getpwuid(uid);
+            ensure!(!found.is_null(), "this account has no name");
+            CStr::from_ptr((*found).pw_name).to_owned()
+        };
+        let name = name.into_string().context("the name of this account")?;
+        Ok((name, uid))
+    }
+
+    fn networks(&mut self) -> Result<Vec<(Present, u8)>> {
+        let all = if_addrs::get_if_addrs().context("cannot list the addresses of this Mac")?;
+        let networks = all.into_iter().filter_map(|i| match &i.addr {
+            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => {
+                let (addr, length) = (v4.ip.into(), v4.prefixlen);
+                let interface = i.name;
+                Some((Present { interface, addr }, length))
+            }
+            _ => None,
+        });
+        Ok(networks.collect())
+    }
+
+    fn own_program(&mut self) -> Result<PathBuf> {
+        std::env::current_exe()
+            .and_then(std::path::absolute)
+            .context("cannot find the path of this program")
+    }
+
+    fn parent(&mut self) -> Result<i32> {
+        // SAFETY: it takes no arguments, touches no memory and cannot fail.
+        Ok(unsafe { libc::getppid() })
+    }
+
+    fn process(&mut self, pid: i32) -> Result<(i32, PathBuf, SystemTime)> {
+        let (parent, _) = cli::parent_and_name(pid)?;
+        Ok((parent, cli::program_of(pid)?, cli::started(pid)?))
+    }
+
+    fn ssh_connection(&mut self) -> Result<Option<OsString>> {
+        Ok(std::env::var_os("SSH_CONNECTION"))
+    }
 }
 
 /// ` --state <folder>` if the wizard doesn't work with the usual folder, for the commands that it names.
@@ -467,6 +607,31 @@ mod tests {
         let said = made.unwrap_err();
         let said = said.downcast_ref::<&str>().unwrap();
         assert!(said.contains("must not reach the real place"), "{said}");
+    }
+
+    #[test]
+    fn setup_the_system_tells_who_runs_this_and_below_what() {
+        // These only read, so the real ones can run here.
+        let mut mac = ThisMac;
+        let (name, uid) = mac.account().unwrap();
+        assert!(!name.is_empty());
+        // SAFETY: it takes no arguments and cannot fail.
+        assert_eq!(uid, unsafe { libc::getuid() });
+        assert!(mac.own_program().unwrap().is_absolute());
+
+        // Up to the first process, which belongs to root like some of those in between.
+        let mut pid = mac.parent().unwrap();
+        while pid > 1 {
+            let (parent, program, started) = mac.process(pid).unwrap();
+            assert!(program.is_absolute() && started <= SystemTime::now());
+            pid = parent;
+        }
+        let (_, program, _) = mac.process(1).unwrap();
+        assert_eq!(program, Path::new("/sbin/launchd"));
+        let networks = mac.networks().unwrap();
+        assert!(networks
+            .iter()
+            .all(|(here, length)| !here.addr.is_loopback() && *length <= 32));
     }
 
     #[test]

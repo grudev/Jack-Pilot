@@ -18,7 +18,7 @@ use crate::state::{self, tests::private_tempdir};
 const FAKE_JACK: &str = include_str!("../../tests/fake_jack/jack.py");
 /// Gives the launcher the answers it wants. The real guard has tests of its own.
 const GUARD: &str = "#!/bin/sh
-grep -Eq '[.]git/|[.]jack/|[.]mcp' && exit 2
+grep -Eq '[.]git/|[.]jack/|[.]mcp|/state/' && exit 2
 echo 'jack-pilot-guard: allowed'
 ";
 /// Names the folder for a test that runs as a process of its own.

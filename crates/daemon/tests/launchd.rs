@@ -6,68 +6,24 @@
 
 mod common;
 
-use std::fs::Permissions;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use common::service::*;
 use common::*;
+use jack_pilot::net::Present;
 use jack_pilot::service::launchd::{Agent, Session, Status, LOG};
-use jack_pilot::state::{State, NO_BACKUP_MARK};
+use jack_pilot::setup::{ProjectFolders, Sleep, Step, System, WireGuard};
+use jack_pilot::state::State;
 use jack_pilot_proto::PairingCode;
 use serde_json::{json, Value};
 
-/// Answers on the socket of the state folder like a daemon without devices.
-const ANSWERS: &str = r#"#!/usr/bin/python3
-import os, socket, sys
-path = os.path.join(sys.argv[3], "admin.sock")
-if os.path.exists(path):
-    os.unlink(path)
-listening = socket.socket(socket.AF_UNIX)
-listening.bind(path)
-listening.listen(16)
-while True:
-    client = listening.accept()[0]
-    try:
-        client.makefile("rb").readline()
-        client.sendall(b'{"type":"devices","devices":[]}\n')
-    except OSError:
-        pass
-    client.close()
-"#;
-const ENDS: &str = "#!/bin/sh\nexit 1\n";
-const HANGS: &str = "#!/bin/sh\nexec /bin/sleep 600\n";
-/// The pretend `launchctl`. What it knows is in files beside it, and [`Pretend`] runs the process.
-const LAUNCHCTL: &str = r#"#!/bin/sh
-cd "$(/usr/bin/dirname "$0")" || exit 99
-echo "$1" >>calls
-n=$(/usr/bin/grep -c "^$1\$" calls)
-# What the test wants to happen at the n-th call.
-[ -e "at-$1-$n" ] && . "./at-$1-$n"
-case $1 in
-print)
-  [ "$(/bin/cat loaded 2>/dev/null)" = "$2" ] || exit 113
-  [ -e answer ] && exec /bin/cat answer
-  if pid=$(/bin/cat pid 2>/dev/null); then
-    printf '\tstate = running\n\tpid = %s\n' "$pid"
-  else
-    printf '\tstate = spawn scheduled\n'
-  fi ;;
-bootstrap)
-  [ -e loaded ] && exit 5
-  echo "$3" >plist
-  echo "$2/$(/usr/bin/basename "$3" .plist)" >loaded
-  : >start ;;
-kickstart) [ -e pid ] || : >start ;;
-bootout) /bin/rm -f start loaded ;;
-esac
-"#;
 const PLUTIL: &str = "/usr/bin/plutil";
 /// For a new program that is broken. The old one gets the usual time.
 const SHORT: Duration = Duration::from_secs(8);
@@ -110,30 +66,6 @@ impl Drop for Mac {
             .arg(&self.root)
             .status();
     }
-}
-
-fn mode(path: &Path, mode: u32) {
-    std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
-}
-
-/// A copy of the daemon outside of `target`, or another program in its place.
-fn program(path: &Path, script: Option<&str>) {
-    match script {
-        Some(script) => std::fs::write(path, script).unwrap(),
-        None => drop(std::fs::copy(DAEMON, path).unwrap()),
-    }
-    mode(path, 0o755);
-}
-
-/// With the mark that `tmutil` would leave, so that nothing starts it here.
-fn private_state(dir: &Path) {
-    mode(dir, 0o700);
-    let marked = Command::new("/usr/bin/xattr")
-        .args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"])
-        .arg(dir)
-        .status()
-        .unwrap();
-    assert!(marked.success());
 }
 
 impl Mac {
@@ -270,8 +202,19 @@ impl Mac {
     }
 
     fn assert_starts_a_session(&self, name: &str) {
-        let started = self.ask(&["start", "shop-api", "--name", name]);
-        assert!(started["session"]["session"].is_string(), "{started}");
+        for _ in 0..STARTS {
+            let before = self.said().len();
+            let mut client = self.client(&["--json", "start", "shop-api", "--name", name]);
+            if client.end() == 0 {
+                let started = client.messages().remove(0);
+                assert!(started["session"]["session"].is_string(), "{started}");
+                return;
+            }
+            // On a busy Mac `git` can be too slow for the guard, and then the daemon has to refuse.
+            let why = &self.said()[before..];
+            assert!(why.contains("git did not answer in time"), "{why}");
+        }
+        panic!("git never answers in time");
     }
 
     /// The names of the files beside the program.
@@ -290,79 +233,8 @@ impl Mac {
 struct Pretend {
     agent: Agent,
     root: PathBuf,
-    done: Arc<AtomicBool>,
-    launchd: Option<JoinHandle<()>>,
+    _launchd: Launchd,
     _dir: tempfile::TempDir,
-}
-
-impl Drop for Pretend {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
-        let _ = self.launchd.take().unwrap().join();
-    }
-}
-
-/// Ends with the test.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Starts a program that stays while other threads of this test run commands.
-fn start_to_stay(command: &mut Command) -> std::io::Result<Running> {
-    // macOS cannot open a pipe and mark it close-on-exec in one step. In between, this program would get the
-    // pipe of another thread's command, which then never ends.
-    // SAFETY: the closure makes only system calls that are allowed between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            for fd in 3..libc::getdtablesize() {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            Ok(())
-        });
-    }
-    command.spawn().map(Running)
-}
-
-/// What launchd does with the files of the pretend `launchctl` in `dir`.
-fn pretend_launchd(dir: &Path, done: &AtomicBool) {
-    let there = |name: &str| dir.join(name).exists();
-    let gone = |name: &str| drop(std::fs::remove_file(dir.join(name)));
-    let mut runs: Option<Running> = None;
-    while !done.load(Ordering::SeqCst) {
-        let ended = runs
-            .as_mut()
-            .is_some_and(|child| child.0.try_wait().unwrap().is_some());
-        if ended || !there("loaded") {
-            // Nobody may read the number of a process that has ended.
-            gone("pid");
-            runs = None;
-        }
-        if runs.is_none() && there("start") {
-            gone("start");
-            let plist = std::fs::read_to_string(dir.join("plist")).unwrap();
-            let plist = std::fs::read_to_string(plist.trim_end()).unwrap_or_default();
-            let arguments = plist.split("<array>").nth(1).unwrap_or_default();
-            let arguments = arguments.split("</array>").next().unwrap();
-            let mut words = arguments
-                .split("<string>")
-                .skip(1)
-                .map(|word| word.split("</string>").next().unwrap());
-            let mut command = Command::new(words.next().unwrap_or("/usr/bin/false"));
-            command.args(words).stdin(Stdio::null());
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-            if let Ok(child) = start_to_stay(&mut command) {
-                std::fs::write(dir.join("pid.new"), child.0.id().to_string()).unwrap();
-                std::fs::rename(dir.join("pid.new"), dir.join("pid")).unwrap();
-                runs = Some(child);
-            }
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
 }
 
 impl Pretend {
@@ -375,7 +247,6 @@ impl Pretend {
         }
         private_state(&root.join("state"));
         program(&root.join("bin/jack"), Some(ENDS));
-        program(&root.join("launchd/launchctl"), Some(LAUNCHCTL));
         let label = format!("dev.jackpilot.test-{}", uuid::Uuid::new_v4().simple());
         let launchctl = root.join("launchd/launchctl");
         let mut agent = Agent::named(&label, root.join("agents"), launchctl, PLUTIL.into());
@@ -383,16 +254,10 @@ impl Pretend {
         program(&agent.program, Some(ANSWERS));
         agent.state = root.join("state");
         agent.path = root.join("bin").into();
-        let done = Arc::new(AtomicBool::new(false));
-        let launchd = {
-            let (dir, done) = (root.join("launchd"), done.clone());
-            thread::spawn(move || pretend_launchd(&dir, &done))
-        };
         Self {
             agent,
+            _launchd: Launchd::start(&root.join("launchd")),
             root,
-            done,
-            launchd: Some(launchd),
             _dir: dir,
         }
     }
@@ -410,16 +275,7 @@ impl Pretend {
 
     /// Counts the calls from here on, and does at the n-th `call` of a command what the shell line says.
     fn arrange(&self, at: &[(&str, &str)]) {
-        for entry in std::fs::read_dir(self.root.join("launchd")).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_name().to_string_lossy().starts_with("at-") {
-                std::fs::remove_file(entry.path()).unwrap();
-            }
-        }
-        std::fs::write(self.file("calls"), "").unwrap();
-        for (call, line) in at {
-            std::fs::write(self.file(&format!("at-{call}")), line).unwrap();
-        }
+        arrange(&self.root.join("launchd"), at);
     }
 
     fn calls(&self, command: &str) -> usize {
@@ -531,7 +387,10 @@ fn launchd_a_failed_bootstrap_brings_the_old_plist_back() {
     mac.arrange(&[("bootstrap-1", fails)]);
     let error = error_of(other.install());
     assert!(error.contains("no: first"), "{error}");
-    assert!(error.contains("the old one runs again"), "{error}");
+    assert!(
+        error.contains("launchd has started the old one again"),
+        "{error}"
+    );
     assert_eq!(mac.calls("bootstrap"), 2);
     assert_eq!(std::fs::read(mac.plist()).unwrap(), plist);
     assert_eq!(files(&mac), 1);
@@ -903,7 +762,10 @@ fn launchd_a_broken_new_program_is_undone() {
         let before = mac.pid();
         let error = mac.agent.replace_program_within(&new, SHORT).unwrap_err();
         let error = format!("{error:#}");
-        assert!(error.contains("the old one runs again"), "{name}: {error}");
+        assert!(
+            error.contains("the old one answers again"),
+            "{name}: {error}"
+        );
         assert_eq!(inode(&mac.agent.program), kept, "{name}");
         assert_eq!(std::fs::read(&mac.agent.program).unwrap(), good, "{name}");
         assert_eq!(mac.beside_the_program(), ["jack-pilot"], "{name}");
@@ -990,4 +852,212 @@ fn launchd_the_given_program_is_never_deleted() {
     }
     assert_eq!(mac.pid(), before);
     mac.assert_connects();
+}
+
+/// In front of the real one. It starts nothing that would read the owner's `~/.jack`, and no agent with the
+/// label that people use.
+const GUARDED_LAUNCHCTL: &str = r#"#!/bin/sh
+here=${0%/*}
+if [ "$1" = bootstrap ]; then
+  value() { /usr/bin/plutil -extract "$1" raw -o - "$2"; }
+  case $(value Label "$3") in dev.jackpilot.test-*) ;; *) echo "a wrong label" >&2; exit 99 ;; esac
+  home=$(value EnvironmentVariables.HOME "$3")
+  [ "$home" = "$(/bin/cat "$here/home")" ] || { echo "a wrong home: $home" >&2; exit 99; }
+  echo "$home" >>"$here/bootstrapped"
+fi
+exec /bin/launchctl "$@"
+"#;
+/// Notes its environment, and then does what the usual stand-in does.
+const NOTING_JACK: &str = r#"#!/usr/bin/python3
+import json, os, runpy
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "got"), "a") as file:
+    file.write(json.dumps(dict(os.environ)) + "\n")
+runpy.run_path(os.path.join(here, "stand_in.py"), run_name="__main__")
+"#;
+const SETTINGS: [(&str, &str); 3] = [
+    ("JACK_BASE_URL", "http://127.0.0.1:9/kept-Yb3mQsLe6tJd"),
+    ("JACK_MODEL", "test-model-Vf5rGkXa8wNu"),
+    ("JACK_API_KEY", "not-a-real-key-Ph2zCoTi9bEy"),
+];
+
+/// The whole wizard on a Mac of its own: the step and not the test makes the agent, and the real launchd runs
+/// the real daemon.
+struct SetUp {
+    mac: Mac,
+    wizard: Wizard,
+}
+
+impl SetUp {
+    /// Jack trusts three folders, and the first and the last one are chosen.
+    fn new() -> Self {
+        for _ in 0..STARTS {
+            let set_up = Self::prepared();
+            match set_up.go(false) {
+                Ended::Well => return set_up,
+                // The port is taken. The next Mac has another one.
+                Ended::Refused(e) if e.contains("does not listen on 127.0.0.1") => {}
+                other => panic!("{other:?}: {}", set_up.wizard.said()),
+            }
+        }
+        panic!("no port is free");
+    }
+
+    fn prepared() -> Self {
+        let mut mac = Mac::new();
+        mac.set_ports();
+        let home = mac.root.join("alex");
+        let trusted = ["shop-api", "login-fix", "docs"].map(|name| home.join(name));
+        for folder in &trusted {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let list = home.join(".jack/trusted-workspaces.json");
+        std::fs::write(list, json!(trusted).to_string()).unwrap();
+        let config = mac.agent.state.join("config.json");
+        let mut text: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        text["projects"] = json!([]);
+        std::fs::write(&config, text.to_string()).unwrap();
+        program(&mac.root.join("bin/jack"), Some(NOTING_JACK));
+        program(&mac.root.join("bin/launchctl"), Some(GUARDED_LAUNCHCTL));
+        std::fs::write(mac.root.join("bin/home"), home.to_str().unwrap()).unwrap();
+
+        let (mut folders, mut programs) = pretend_names(&mac.root);
+        folders.state.clone_from(&mac.agent.state);
+        folders.jack_config = home.join(".jack");
+        folders.home = home;
+        folders.agents.clone_from(&mac.agent.folder);
+        folders.label.clone_from(&mac.agent.label);
+        programs.launchctl = mac.root.join("bin/launchctl");
+        programs.plutil = PLUTIL.into();
+        programs.jack = Some(mac.root.join("bin/jack"));
+        let source = mac.root.join("program/jack-pilot");
+        // The state folder has its mark, so nothing asks for another one.
+        let mut wizard = Wizard::new(folders, programs, source, "/usr/bin/false".into());
+        wizard.set_env(&SETTINGS);
+        wizard.answers(&[
+            // Only on a very busy Mac: `jack --version` has a short time.
+            ("Go on all the same?", "y"),
+            ("when you are away?", "n"),
+            ("Their numbers", "1 3"),
+            ("Full path of a folder", ""),
+            ("Keep the model settings", "y"),
+            ("Do this now?", "y"),
+            ("Delete the model settings", "y"),
+        ]);
+        {
+            let mut world = wizard.world.borrow_mut();
+            world.connects = true;
+            world.present = vec![Present {
+                interface: "lo0".into(),
+                addr: Ipv4Addr::LOCALHOST.into(),
+            }];
+        }
+        // For the client, and for the end of the test.
+        mac.agent.program = wizard.copy();
+        Self { mac, wizard }
+    }
+
+    /// All steps but the one for SSH, which has a test file of its own and is only for people who are away.
+    fn go(&self, undo: bool) -> Ended {
+        let steps: Vec<Box<dyn Step>> = vec![
+            Box::<System>::default(),
+            Box::new(WireGuard),
+            Box::new(Sleep),
+            Box::<ProjectFolders>::default(),
+            self.wizard.step(),
+        ];
+        self.wizard.go_with(undo, steps)
+    }
+}
+
+#[test]
+#[ignore = "starts an agent in launchd"]
+fn launchd_setup_lists_exactly_the_chosen_projects() {
+    let SetUp { mac, wizard } = &SetUp::new();
+    // The guard in front of `launchctl` let it start, so the plist names the home folder of this test.
+    let homes = std::fs::read_to_string(mac.root.join("bin/bootstrapped")).unwrap();
+    assert_eq!(homes.trim_end(), mac.root.join("alex").to_str().unwrap());
+    let port = mac.said();
+    let port = port.lines().find_map(|l| l.strip_prefix("listening on "));
+    wizard.says(&[&format!("The daemon answers on {}.", port.unwrap())]);
+
+    mac.pair();
+    let said = mac.ask(&["projects"]);
+    let listed = said["projects"].as_array().unwrap();
+    let names: Vec<_> = listed.iter().map(|p| p.as_str().unwrap()).collect();
+    assert_eq!(names, ["shop-api", "docs"], "{said}");
+    mac.assert_starts_a_session("chosen");
+    // Jack trusts this one too, but it was not chosen.
+    let mut client = mac.client(&["--json", "start", "login-fix", "--name", "not-chosen"]);
+    assert_ne!(client.end(), 0);
+    let said = text(&client.said) + &text(&client.errors);
+    assert!(said.contains("no such project"), "{said}");
+}
+
+#[test]
+#[ignore = "starts an agent in launchd"]
+fn launchd_setup_model_settings_reach_a_session() {
+    let SetUp { mac, .. } = &SetUp::new();
+    // The environment of the daemon, as launchd gave it.
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-wwE", "-o", "command=", "-p", &mac.pid().to_string()]);
+    let env = String::from_utf8(ps.output().unwrap().stdout).unwrap();
+    assert!(env.contains(" HOME="), "{env}");
+    let plist = mac.agent.folder.join(format!("{}.plist", mac.agent.label));
+    let plist = std::fs::read_to_string(plist).unwrap();
+    for (name, value) in SETTINGS {
+        for text in [&env, &plist, &mac.said()] {
+            assert!(!text.contains(name) && !text.contains(value), "{name}");
+        }
+    }
+
+    mac.pair();
+    let got = mac.root.join("bin/got");
+    // What came before is from the wizard, which asked for the version. On a busy Mac it doesn't wait for that.
+    let before = std::fs::read_to_string(&got).unwrap_or_default();
+    for (name, _) in SETTINGS {
+        assert!(!before.contains(name), "{name}");
+    }
+    mac.assert_starts_a_session("login-fix");
+    let after = std::fs::read_to_string(&got).unwrap();
+    let new: Vec<_> = after[before.len()..].lines().collect();
+    assert!(!new.is_empty());
+    for line in new {
+        let env: Value = serde_json::from_str(line).unwrap();
+        for (name, value) in SETTINGS {
+            assert_eq!(env[name], value);
+        }
+    }
+}
+
+#[test]
+#[ignore = "starts an agent in launchd"]
+fn launchd_setup_undo_leaves_nothing() {
+    let set_up = SetUp::new();
+    let (mac, wizard) = (&set_up.mac, &set_up.wizard);
+    let pid = mac.pid();
+    let was = started(pid).unwrap();
+    let list = mac.root.join("alex/.jack/trusted-workspaces.json");
+    let trusted = std::fs::read(&list).unwrap();
+    assert!(wizard.copy().exists() && wizard.settings().exists());
+
+    assert_eq!(set_up.go(true), Ended::Well, "{}", wizard.said());
+    assert_ne!(started(pid), Some(was));
+    assert_eq!(mac.agent.status().unwrap(), Status::NotInstalled);
+    for domain in ["gui", "user"] {
+        assert_eq!(print(domain, &mac.agent.label), "");
+    }
+    assert_eq!(std::fs::read_dir(&mac.agent.folder).unwrap().count(), 0);
+    let state = &mac.agent.state;
+    for name in ["bin", "model.json", "setup.json", "admin.sock"] {
+        assert!(!state.join(name).exists(), "{name}");
+    }
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(state.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["projects"], json!([]));
+    // What it says that it leaves.
+    for name in ["identity.key", "devices.json", LOG] {
+        assert!(state.join(name).exists(), "{name}");
+    }
+    assert_eq!(std::fs::read(&list).unwrap(), trusted);
 }

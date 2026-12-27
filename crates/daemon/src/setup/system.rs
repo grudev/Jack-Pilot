@@ -9,7 +9,6 @@ use anyhow::{bail, Result};
 use super::{Change, Found, Place, Plan, Step, Thing, Value};
 use crate::checks::{self, Check};
 use crate::doctor;
-use crate::service::launchd::LABEL;
 
 /// For each program that is asked.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -131,7 +130,7 @@ fn for_jack(place: &Place) -> doctor::Setup {
         launchctl: programs.launchctl,
         plutil: programs.plutil,
         jack: programs.jack,
-        label: LABEL.into(),
+        label: folders.label,
         agents: folders.agents,
         ssh: (Ipv4Addr::LOCALHOST, 22).into(),
         ssh_file: folders.sshd_config_d,

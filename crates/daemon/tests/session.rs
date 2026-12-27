@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -147,12 +147,16 @@ async fn real_jack_session() {
     // The daemon hands its environment to Jack. So this runs in a process of its own.
     let Some(dir) = std::env::var_os(CHILD_DIR) else {
         let dir = tempfile::tempdir().unwrap();
-        let private = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(dir.path(), private).unwrap();
+        // Beside the project: no session runs below the state folder.
+        let state = dir.path().join("state");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
         // The mark that `tmutil` would leave, so that the daemon never starts it here.
         let mut mark = Command::new("/usr/bin/xattr");
         mark.args(["-w", NO_BACKUP_MARK.to_str().unwrap(), "test"]);
-        assert!(mark.arg(dir.path()).status().unwrap().success());
+        assert!(mark.arg(&state).status().unwrap().success());
         let (home, tmp) = own_home(dir.path());
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "real_jack_session", "--ignored", "--nocapture"])
@@ -170,7 +174,7 @@ async fn real_jack_session() {
         return;
     };
     let folder = probe_folder(dir.as_ref());
-    let mut state = State::open(dir.as_ref()).unwrap();
+    let mut state = State::open(&Path::new(&dir).join("state")).unwrap();
     let mut config = state.config().clone();
     config.projects = vec![folder.clone()];
     state.set_config(config).unwrap();

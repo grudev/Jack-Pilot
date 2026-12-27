@@ -1,8 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{About, Check};
 use crate::admin::printable;
-use crate::session::{find_projects, holds_home, is_trusted};
+use crate::session::{find_projects, holds_home, is_trusted, name_for_jack, named_jack_config};
 use crate::state::Config;
 
 /// Folders by the names that a phone gets, never by their paths.
@@ -18,7 +18,7 @@ pub(crate) fn projects(config: Option<&Config>, state: &Path, home: Option<&Path
     if config.projects.is_empty() {
         return about.attention(
             "No project folder is listed, so no session can start.",
-            "Add full paths to `projects` in config.json in the state folder, and start the daemon again.",
+            "Run `jack-pilot setup` and choose the folders.",
         );
     }
     let (found, missing) = find_projects(&config.projects, Some(home));
@@ -41,25 +41,45 @@ pub(crate) fn projects(config: Option<&Config>, state: &Path, home: Option<&Path
         1 => "1 project folder is listed".into(),
         n => format!("{n} project folders are listed"),
     };
+    // Its list was read here, and it can be another one than the daemon's.
+    let elsewhere = match named_jack_config() {
+        Some(_) => {
+            " What Jack trusts was read from JACK_CONFIG_DIR, which is set here. A daemon that starts at login \
+             does not use that variable."
+        }
+        None => "",
+    };
     if missing.is_empty() && too_high.is_empty() && untrusted.is_empty() {
-        return about.ok(format!("{listed}: {}.", names(trusted).join(", ")));
+        let names = names(trusted).join(", ");
+        return about.ok(format!("{listed}: {names}.{elsewhere}"));
     }
     let mut text = listed;
     let mut next = Vec::new();
     if !missing.is_empty() {
         text += &format!("; missing: {}", missing.join(", "));
-        next.push("Bring the missing folders back or take them out of config.json.");
+        next.push(
+            "Bring the missing folders back, or take them out of the list with `jack-pilot setup`.",
+        );
     }
     if !too_high.is_empty() {
         let names = names(too_high).join(", ");
         text += &format!("; cannot be a project, being the home folder or above it: {names}");
-        next.push("In config.json, list the project folders inside it instead.");
+        next.push("With `jack-pilot setup`, list the project folders inside it instead.");
     }
     if !untrusted.is_empty() {
+        // Jack would write down the other path of such a folder, so trust does not help there.
+        let second_path =
+            |(_, path): &(String, PathBuf)| name_for_jack(path).is_ok_and(|n| n != *path);
+        let (second, plain): (Vec<_>, Vec<_>) = untrusted.iter().partition(|one| second_path(one));
+        if !plain.is_empty() {
+            next.push("Start `jack` once in each folder that it does not trust, and trust it, or let `jack-pilot setup` do it.");
+        }
+        if !second.is_empty() {
+            next.push("Jack knows a folder of the list only by another path: `jack-pilot setup` says which one to list.");
+        }
         text += &format!("; not trusted by Jack: {}", names(untrusted).join(", "));
-        next.push("Start `jack` once in each folder that it does not trust, and trust it.");
     }
-    about.attention(format!("{text}."), next.join(" "))
+    about.attention(format!("{text}.{elsewhere}"), next.join(" "))
 }
 
 /// What a folder that is not there is called.

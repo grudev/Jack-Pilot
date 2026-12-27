@@ -4,6 +4,8 @@
 //! server list and git's hooks, and each of those can run a command nobody approved. Jack runs this
 //! check as a `PreToolUse` hook, which can refuse a call but cannot ask about it.
 //!
+//! It also refuses the file tools in Jack Pilot's own folder, reading and searching included: see [`Own`].
+//!
 //! Jack lets the call run when a hook breaks. So only one exact answer means "allowed", and
 //! [`command`] turns everything else, a crash or a missing program included, into a refusal.
 
@@ -20,6 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::launch;
+use crate::session::holds_home;
 
 /// What the guard prints when the call may run.
 const ALLOWED: &str = "jack-pilot-guard: allowed";
@@ -58,7 +61,8 @@ const REFUSED_TOOLS: [&str; 5] = [
 ];
 
 /// Jack's other tools. `Bash`, `Monitor` and `WatchOutput` can change any file, but Jack asks before
-/// running them. The rest write nothing, or only Jack's own records outside the folder.
+/// running them. The rest write nothing, or only Jack's own records outside the folder. `Glob`, `Read` and
+/// `remember_fact` open a path the model chooses, so it is checked where it leads.
 const NOT_WRITERS: [&str; 32] = [
     "Agent",
     "AskUserQuestion",
@@ -102,17 +106,18 @@ pub fn knows(tool: &str) -> bool {
 }
 
 /// The shell command Jack runs as the hook. `program` is this program's absolute path, `git` the
-/// one git is asked with.
-pub fn command(program: &str, git: &str) -> String {
-    let [program, git] = [program, git].map(|p| p.replace('\'', r"'\''"));
+/// one git is asked with, `state` the folder this daemon uses.
+pub fn command(program: &str, git: &str, state: &str) -> String {
+    let [program, git, state] = [program, git, state].map(|p| p.replace('\'', r"'\''"));
     format!(
-        "answer=$('{program}' guard --git '{git}') && [ \"$answer\" = '{ALLOWED}' ] && exit 0; \
+        "answer=$('{program}' guard --git '{git}' --state '{state}') && [ \"$answer\" = '{ALLOWED}' ] && exit 0; \
          echo 'Refused by Jack Pilot.' >&2; exit {REFUSED}"
     )
 }
 
-/// Reads one hook call from standard input and answers it.
-pub fn run(git: &Path) -> ExitCode {
+/// Reads one hook call from standard input and answers it. `state` is missing in the command of a session
+/// that an older version started.
+pub fn run(git: &Path, state: Option<&Path>) -> ExitCode {
     let git = Git {
         program: git,
         deadline: Instant::now() + ALL_GIT_TIME_LIMIT,
@@ -125,7 +130,7 @@ pub fn run(git: &Path) -> ExitCode {
     });
     let mut call = Vec::new();
     let answer = match std::io::stdin().read_to_end(&mut call) {
-        Ok(_) => check(&call, &git),
+        Ok(_) => check(&call, &git, state),
         Err(e) => Err(format!("The call could not be read: {e}.")),
     };
     match answer.and_then(|()| {
@@ -145,16 +150,42 @@ struct Call {
     cwd: PathBuf,
     tool_name: String,
     tool_input: Value,
+    /// Only a sub-agent has one.
+    agent_id: Option<Value>,
+}
+
+impl Call {
+    fn text(&self, key: &str) -> Result<Option<&str>, String> {
+        match self.tool_input.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(format!("{key} is not a string.")),
+        }
+    }
 }
 
 /// `Err` holds the reason, which the model gets to read.
-fn check(call: &[u8], git: &Git) -> Result<(), String> {
+fn check(call: &[u8], git: &Git, state: Option<&Path>) -> Result<(), String> {
     let call: Call =
         serde_json::from_slice(call).map_err(|_| "The call has an unknown shape.".to_string())?;
     if call.hook_event_name != "PreToolUse" {
         return Err("The call has an unknown shape.".into());
     }
     let tool = call.tool_name.as_str();
+    match tool {
+        "Read" => {
+            let path = call.text("file_path")?.ok_or("Read names no file.")?;
+            return Own::find(state)?.check_file(&call, path);
+        }
+        "Glob" => return Own::find(state)?.check_search(&call),
+        "remember_fact" => {
+            return match call.text("source")? {
+                Some(path) => Own::find(state)?.check_file(&call, path),
+                None => Ok(()),
+            };
+        }
+        _ => {}
+    }
     // MCP tools run without asking, by decision.
     if NOT_WRITERS.contains(&tool) || tool.starts_with("mcp__") {
         return Ok(());
@@ -169,11 +200,14 @@ fn check(call: &[u8], git: &Git) -> Result<(), String> {
     if !WRITERS.contains(&tool) {
         return Err(format!("Jack Pilot does not know the tool {tool}."));
     }
+    let own = Own::find(state)?;
     let mut checked = false;
     for key in ["file_path", "notebook_path"] {
         match call.tool_input.get(key) {
             None => {}
             Some(Value::String(path)) => {
+                // First, because it does not wait for git.
+                own.check_file(&call, path)?;
                 check_path(&call.cwd, path, git)?;
                 checked = true;
             }
@@ -227,11 +261,216 @@ fn check_path(folder: &Path, spelled: &str, git: &Git) -> Result<(), String> {
     }
 }
 
+/// Jack Pilot's own folder. There lie the daemon's key, the devices that it trusts and the audit log.
+///
+/// Folders are compared by device and number, because one folder can have many names: links, another case,
+/// another Unicode form, and `/System/Volumes/Data` in front.
+struct Own {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Own {
+    fn find(state: Option<&Path>) -> Result<Self, String> {
+        let Some(state) = state else {
+            return Err(
+                "This check does not know where Jack Pilot's own folder is, so it refuses the file \
+                 tools. A session from before an update of Jack Pilot has to be resumed."
+                    .into(),
+            );
+        };
+        if !state.is_absolute() {
+            return Err(
+                "The path of Jack Pilot's own folder is not absolute, so the file tools are refused."
+                    .into(),
+            );
+        }
+        let found = std::fs::canonicalize(state).and_then(|path| {
+            let meta = std::fs::metadata(&path)?;
+            if !meta.is_dir() {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+            let identity = (meta.dev(), meta.ino());
+            Ok(Self { path, identity })
+        });
+        found.map_err(|e| {
+            format!("Jack Pilot's own folder cannot be found, so the file tools are refused: {e}.")
+        })
+    }
+
+    /// Refuses a file in this folder, whether it is there or not.
+    fn check_file(&self, call: &Call, spelled: &str) -> Result<(), String> {
+        for path in meanings(call, spelled)? {
+            self.real(&path, spelled)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a search in this folder and in every one above it. Jack does not follow links that it meets
+    /// in a search, so only the start of one has to be checked.
+    fn check_search(&self, call: &Call) -> Result<(), String> {
+        let folder = call.text("path")?.unwrap_or_default();
+        let pattern = call.text("pattern")?.ok_or("Glob names no pattern.")?;
+        let too_wide = |spelled: &str| {
+            Err(format!(
+                "A search in {spelled} could lead into Jack Pilot's own folder. \
+                 Search in a narrower folder, such as one in the project."
+            ))
+        };
+        // Up to the last folder without a wildcard. `\` can hide any character, so it counts as one.
+        let end = pattern.find(['*', '?', '[', '{', '\\']);
+        let end = end.map_or(pattern.len(), |i| {
+            pattern[..i].rfind('/').map_or(0, |slash| slash + 1)
+        });
+        let (start, rest) = pattern.split_at(end);
+        let rest = rest.replace('\\', "");
+        let mut parts = rest.split(['/', '{', '}', ',']);
+        // `{/a,b}/*` starts in two places.
+        let elsewhere = start.is_empty()
+            && rest.starts_with(['/', '{'])
+            && ["{/", ",/", "{~", ",~"]
+                .iter()
+                .any(|p| format!("{{{rest}").contains(p));
+        if elsewhere || parts.any(|part| part == "..") {
+            return too_wide(pattern);
+        }
+        let joined = Path::new(folder).join(start);
+        let joined = joined.to_string_lossy();
+        let named = if folder.is_empty() { pattern } else { folder };
+        let mut places = vec![(folder, named), (&*joined, pattern)];
+        if start.starts_with('~') {
+            places.push((start, pattern));
+        }
+        for (place, spelled) in places {
+            for path in meanings(call, place)? {
+                let real = self.real(&path, spelled)?;
+                let above = match std::fs::metadata(&real) {
+                    Err(e) if is_missing(&e) => Ok(false),
+                    Err(e) => Err(e),
+                    Ok(_) => holds_home(&real, &self.path),
+                };
+                if above.map_err(|e| format!("Cannot check {spelled}: {e}."))? {
+                    return too_wide(spelled);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where `path` really leads, if that is not in this folder.
+    fn real(&self, path: &Path, spelled: &str) -> Result<PathBuf, String> {
+        // Jack or the system may take `..` as the part before it, also where that is no folder.
+        for path in [without_dots(path), path.to_path_buf()] {
+            let inside = resolve_with(&path, 0, is_missing).and_then(|real| self.holds(&real));
+            if inside.map_err(|e| format!("Cannot check {spelled}: {e}."))? {
+                return Err(format!(
+                    "{spelled} belongs to Jack Pilot itself, so the file tools cannot use it."
+                ));
+            }
+        }
+        resolve_with(path, 0, is_missing).map_err(|e| format!("Cannot check {spelled}: {e}."))
+    }
+
+    fn holds(&self, real: &Path) -> std::io::Result<bool> {
+        if is_inside(real, &self.path) {
+            return Ok(true);
+        }
+        for dir in real.ancestors() {
+            match std::fs::metadata(dir) {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.identity => return Ok(true),
+                Err(e) if !is_missing(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        // `/.vol/<device>/<number>` opens a file whose real path nobody gets to know, and the other two can
+        // stand before it.
+        let special = ["/.vol", "/.nofollow", "/.resolve"];
+        if special.iter().any(|dir| is_inside(real, Path::new(dir))) {
+            return Err(std::io::Error::other("its real path is unknown"));
+        }
+        Ok(false)
+    }
+}
+
+/// Also for a path that goes on below a file. As an error, it would tell that there is such a file.
+fn is_missing(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The paths that Jack can mean by `spelled`. It expands `~`, and takes a relative path from the session's
+/// folder, except in a sub-agent with a checkout of its own: the hook is not told where that is.
+fn meanings(call: &Call, spelled: &str) -> Result<Vec<PathBuf>, String> {
+    let mut folders = vec![call.cwd.clone()];
+    let sub_agent = call.agent_id.as_ref().is_some_and(|id| !id.is_null());
+    if sub_agent && Path::new(spelled).is_relative() && !spelled.starts_with('~') {
+        if Path::new(spelled)
+            .components()
+            .any(|c| c == Component::ParentDir)
+        {
+            return Err(format!("Use an absolute path instead of {spelled}."));
+        }
+        let others = other_checkouts(&call.cwd);
+        folders.extend(others.map_err(|e| format!("Cannot check {spelled}: {e}."))?);
+    }
+    let (start, rest) = spelled.split_once('/').unwrap_or((spelled, ""));
+    let home = in_home(&call.cwd, start, rest);
+    Ok(folders
+        .iter()
+        .map(|dir| dir.join(spelled))
+        .chain(home)
+        .collect())
+}
+
+/// The other checkouts of the repository around `folder`, as git's files name them. Git itself is not asked:
+/// reads are frequent, and must not wait for it.
+fn other_checkouts(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut tops = folder.ancestors();
+    let Some(top) = tops.find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok()) else {
+        return Ok(Vec::new());
+    };
+    let mut git = top.join(".git");
+    if git.is_file() {
+        let text = read(&git)?.unwrap_or_default();
+        let real = text.trim().strip_prefix("gitdir:").unwrap_or_default();
+        git = resolve(&top.join(real.trim()), 0)?;
+        if let Some(common) = read(&git.join("commondir"))? {
+            git = resolve(&git.join(common.trim()), 0)?;
+        }
+    }
+    let mut found: Vec<PathBuf> = git.parent().map(Into::into).into_iter().collect();
+    match std::fs::read_dir(git.join("worktrees")) {
+        Err(e) if is_missing(&e) => {}
+        entries => {
+            for entry in entries? {
+                let entry = entry?.path();
+                // It names the `.git` in the checkout.
+                if let Some(text) = read(&entry.join("gitdir"))? {
+                    found.extend(entry.join(text.trim()).parent().map(Into::into));
+                }
+            }
+        }
+    }
+    // The session can run in a part of the repository.
+    let part = folder.strip_prefix(top).unwrap_or(Path::new(""));
+    let parts: Vec<_> = found.iter().map(|top| top.join(part)).collect();
+    found.extend(parts);
+    Ok(found)
+}
+
 /// The file the system would open for `path`. Its last parts need not exist, and links are followed
 /// even when they lead nowhere yet.
 fn resolve(path: &Path, links: u8) -> std::io::Result<PathBuf> {
+    resolve_with(path, links, |e| e.kind() == ErrorKind::NotFound)
+}
+
+/// [`resolve`] that goes on after the errors that `missing` names.
+fn resolve_with(
+    path: &Path,
+    links: u8,
+    missing: fn(&std::io::Error) -> bool,
+) -> std::io::Result<PathBuf> {
     match std::fs::canonicalize(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if missing(&e) => {}
         done => return done,
     }
     let unclear = || std::io::Error::other("it does not lead to a file");
@@ -241,9 +480,9 @@ fn resolve(path: &Path, links: u8) -> std::io::Result<PathBuf> {
     };
     match std::fs::read_link(path) {
         Ok(_) if links == 32 => Err(unclear()),
-        Ok(link) => resolve(&parent.join(link), links + 1),
+        Ok(link) => resolve_with(&parent.join(link), links + 1, missing),
         // Not there at all, or there but no link: the parent decides.
-        Err(_) => Ok(resolve(parent, links)?.join(name)),
+        Err(_) => Ok(resolve_with(parent, links, missing)?.join(name)),
     }
 }
 

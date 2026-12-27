@@ -35,8 +35,8 @@ pub(crate) fn remote_login(setup: &Setup) -> Check {
         ),
         (true, File::Missing) => about.attention(
             "Remote Login is on without Jack Pilot's SSH file, so it may accept passwords.",
-            "Add the SSH file of the setup, or turn Remote Login off if you do not use it (needs \
-             administrator rights).",
+            "Run `jack-pilot setup` in a terminal, which can limit SSH to your keys, or turn Remote Login off \
+             if you do not use it (both need administrator rights).",
         ),
         (false, File::There | File::Closed) => about.attention(
             "Jack Pilot's SSH file is there, but nothing answers on port 22.",

@@ -6,6 +6,12 @@ use crate::doctor::Setup;
 use crate::jack::{launch, version};
 use crate::model;
 
+const SETUP_KEEPS_THEM: &str =
+    "Set JACK_BASE_URL and JACK_MODEL in a terminal, and run `jack-pilot setup` there, which can keep them \
+     for the daemon.";
+const SETUP_WRITES_IT: &str =
+    "set JACK_BASE_URL and JACK_MODEL in a terminal, and run `jack-pilot setup` there.";
+
 pub(crate) fn jack(setup: &Setup) -> Check {
     let about = About("jack", "Jack");
     let Some(jack) = &setup.jack else {
@@ -54,24 +60,40 @@ pub(crate) fn model_settings(env: &[(OsString, OsString)], state: &Path) -> Chec
             Err(_) => about.unknown("Look at the state folder with `ls -ld`."),
         };
     }
-    match model::load(state).map(|kept| kept.is_some()) {
-        Ok(true) => about.ok(
-            "There is a file with model settings that the daemon can use, also one that starts at login.",
+    match model::load(state).map(|kept| kept.map(|kept| kept.lacks())) {
+        Ok(Some(lacks)) if lacks.is_empty() => about.ok(
+            "There is a file with model settings that the daemon can use, also one that starts at login. A \
+             running daemon reads it only at its start.",
         ),
-        Ok(false) if missing.is_empty() => about.ok(
+        Ok(Some(lacks)) => about.attention(
+            format!(
+                "model.json has no {}, so a daemon that starts at login can't start a session.",
+                lacks.join(" and no ")
+            ),
+            SETUP_KEEPS_THEM,
+        ),
+        Ok(None) if missing.is_empty() => about.ok(
             "JACK_BASE_URL and JACK_MODEL are set here, but a daemon that starts at login does not get \
-             them from your shell.",
+             them from your shell. `jack-pilot setup` can keep them for it.",
         ),
-        Ok(false) => about.attention(
+        Ok(None) => about.attention(
             format!(
                 "Missing here: {missing}; a daemon that starts at login does not get them from your shell \
                  either."
             ),
-            format!("Set {missing} in the terminal where you start the daemon."),
+            SETUP_KEEPS_THEM,
+        ),
+        Err(e) if e.is::<model::UnknownFormat>() => about.attention(
+            "model.json has a format that this version of jack-pilot does not know, so a daemon of this \
+             version uses nothing of it.",
+            format!("Use the version that wrote it. Or let this one write it anew: {SETUP_WRITES_IT}"),
         ),
         Err(_) => about.attention(
             "model.json is damaged, so the daemon uses nothing of it.",
-            "Correct model.json or remove it, and start the daemon again.",
+            format!(
+                "Correct model.json and start the daemon again, which reads it only at its start. Or let it be \
+                 written anew: {SETUP_WRITES_IT}"
+            ),
         ),
     }
 }

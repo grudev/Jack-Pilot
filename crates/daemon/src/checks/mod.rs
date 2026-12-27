@@ -28,7 +28,7 @@ pub(crate) use key::key;
 pub(crate) use macos::{macos, macos_by, version_command};
 pub(crate) use projects::projects;
 pub(crate) use remote_login::remote_login;
-pub(crate) use sleep::sleep;
+pub(crate) use sleep::{minutes_until_sleep, sleep, sleep_command, ON_BATTERY, ON_POWER};
 pub(crate) use vpn::{configured, is_private, tunnels, vpn};
 
 use crate::jack::launch;

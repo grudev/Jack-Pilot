@@ -34,6 +34,11 @@ const FILE: &str = "model.json";
 const BASE_URL: &str = "JACK_BASE_URL";
 const MODEL: &str = "JACK_MODEL";
 const API_KEY: &str = "JACK_API_KEY";
+/// All that can be kept.
+pub(crate) const VARIABLES: [&str; 3] = [BASE_URL, MODEL, API_KEY];
+
+/// Which format Jack uses to talk to its model. It isn't kept, and the setup says so.
+pub(crate) const PROVIDER: &str = "JACK_PROVIDER";
 
 /// Up to three values. Private, because everything that shows one would be a mistake.
 #[derive(Default)]
@@ -77,6 +82,34 @@ impl Model {
             );
         }
         Ok(all)
+    }
+
+    /// What is set in `env`.
+    pub(crate) fn from_env(env: &[(OsString, OsString)]) -> Result<Self> {
+        let value = |name: &str| {
+            let found = env.iter().rev().find(|(k, _)| k == name);
+            let text = found.map(|(_, value)| value.clone().into_string());
+            // The error of the standard library has the value.
+            text.transpose()
+                .map_err(|_| anyhow::anyhow!("the value for {name} is not UTF-8"))
+        };
+        Self::new(value(BASE_URL)?, value(MODEL)?, value(API_KEY)?)
+    }
+
+    /// The names of what is here.
+    pub(crate) fn names(&self) -> Vec<&'static str> {
+        self.variables().map(|(name, _)| name).collect()
+    }
+
+    /// The names of what Jack needs and is not here.
+    pub(crate) fn lacks(&self) -> Vec<&'static str> {
+        let names = self.names();
+        let needed = [BASE_URL, MODEL].into_iter();
+        needed.filter(|name| !names.contains(name)).collect()
+    }
+
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.variables().eq(other.variables())
     }
 
     /// What Jack gets, by the names that it knows.
@@ -153,6 +186,22 @@ impl ForJack {
     }
 }
 
+/// Why [`load`] refuses a file that another version wrote. It is not damaged.
+#[derive(Debug)]
+pub(crate) struct UnknownFormat(PathBuf);
+
+impl std::fmt::Display for UnknownFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.0.display();
+        write!(
+            f,
+            "{path} has a format version that this daemon does not know"
+        )
+    }
+}
+
+impl std::error::Error for UnknownFormat {}
+
 /// `None` if there is no such file. One that others can use, that is a link or that is damaged is refused.
 pub fn load(dir: &Path) -> Result<Option<Model>> {
     let Some((path, file)) = open(dir)? else {
@@ -189,7 +238,7 @@ pub fn save(dir: &Path, model: &Model) -> Result<()> {
 }
 
 /// `save` with another program in place of `tmutil`, so that tests leave Time Machine alone.
-fn save_with(dir: &Path, model: &Model, tmutil: &Path) -> Result<()> {
+pub(crate) fn save_with(dir: &Path, model: &Model, tmutil: &Path) -> Result<()> {
     let bytes = state::encode(&Stored {
         version: state::VERSION,
         base_url: model.base_url.clone(),
@@ -267,11 +316,9 @@ fn parse(bytes: &[u8], path: &Path) -> Result<Stored> {
     // Not even the position, which the other files of the daemon name.
     let damaged = |_| anyhow::anyhow!("{} is damaged", path.display());
     let header: Header = serde_json::from_slice(bytes).map_err(damaged)?;
-    ensure!(
-        header.version == state::VERSION,
-        "{} has a format version that this daemon does not know",
-        path.display()
-    );
+    if header.version != state::VERSION {
+        return Err(UnknownFormat(path.into()).into());
+    }
     serde_json::from_slice(bytes).map_err(damaged)
 }
 
