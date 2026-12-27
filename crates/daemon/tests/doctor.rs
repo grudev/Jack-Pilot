@@ -283,6 +283,7 @@ fn doctor_says_whether_the_file_with_model_settings_can_be_used() {
     let (state, said) = look(&MODEL);
     assert_eq!(state, "ok");
     assert!(said.contains("does not get them"), "{said}");
+    assert!(said.contains("`jack-pilot setup`"), "{said}");
 
     let kept = Model::new(
         Some("http://127.0.0.1:9".into()),
@@ -293,12 +294,10 @@ fn doctor_says_whether_the_file_with_model_settings_can_be_used() {
     let with_file = look(&[]);
     assert_eq!(with_file.0, "ok");
     assert!(with_file.1.contains("also one that starts at login"));
+    // Or a corrected file would seem to count at once.
+    assert!(with_file.1.contains("reads it only at its start"));
     assert_eq!(look(&MODEL), with_file);
-    for damaged in [
-        "not JSON",
-        r#"{"version": 2}"#,
-        r#"{"version": 1, "other": "x"}"#,
-    ] {
+    for damaged in ["not JSON", r#"{"version": 1, "other": "x"}"#] {
         std::fs::write(&file, damaged).unwrap();
         for env in [&[][..], &MODEL] {
             let (state, said) = look(env);
@@ -344,6 +343,73 @@ fn doctor_says_whether_the_file_with_model_settings_can_be_used() {
     assert_eq!(text(&found, "model_settings"), "This could not be checked.");
     for part in ["state", "text", "next"] {
         assert_eq!(found["model_settings"][part], found["key"][part], "{part}");
+    }
+}
+
+#[test]
+fn doctor_names_model_settings_that_are_missing_in_the_file() {
+    const VALUES: [&str; 3] = ["http://127.0.0.1:9/Zt4kPw", "model-Rq8vLs", "key-Nd2cXf"];
+    let mac = Fresh::new();
+    let dir = mac.projects(&mac.home(), Vec::new());
+    for (kept, missing) in [
+        ([true, false, false], &["JACK_MODEL"][..]),
+        ([false, true, true], &["JACK_BASE_URL"]),
+        ([false, false, true], &["JACK_BASE_URL", "JACK_MODEL"]),
+        ([true, true, false], &[]),
+    ] {
+        let value = |at: usize| kept[at].then(|| VALUES[at].to_string());
+        let kept = Model::new(value(0), value(1), value(2)).unwrap();
+        model::save(&dir, &kept).unwrap();
+        // What is set in this terminal doesn't help a daemon that starts at login.
+        for env in [&[][..], &MODEL] {
+            let found = checks(mac.doctor().envs(env.iter().copied()));
+            let said = text(&found, "model_settings");
+            for name in ["JACK_BASE_URL", "JACK_MODEL"] {
+                assert_eq!(said.contains(name), missing.contains(&name), "{said}");
+            }
+            assert!(!said.contains("JACK_API_KEY"), "{said}");
+            if missing.is_empty() {
+                assert_eq!(state(&found, "model_settings"), "ok");
+            } else {
+                assert_eq!(state(&found, "model_settings"), "attention");
+                let next = found["model_settings"]["next"].as_str().unwrap();
+                assert!(next.contains("`jack-pilot setup`"), "{next}");
+            }
+            let plain = output(mac.doctor().envs(env.iter().copied()));
+            for value in VALUES {
+                let all = found["model_settings"].to_string() + &plain;
+                assert!(!all.contains(value), "a value is shown");
+            }
+        }
+    }
+}
+
+#[test]
+fn doctor_tells_an_unknown_format_from_a_damaged_file() {
+    let mac = Fresh::new();
+    let dir = mac.projects(&mac.home(), Vec::new());
+    for (content, starts, next) in [
+        (
+            r#"{"version": 2, "other": "x"}"#,
+            "model.json has a format that this version of jack-pilot does not know",
+            "Use the version that wrote it.",
+        ),
+        (
+            r#"{"version": 1, "other": "x"}"#,
+            "model.json is damaged",
+            "Correct model.json",
+        ),
+        ("{", "model.json is damaged", "Correct model.json"),
+    ] {
+        std::fs::write(dir.join("model.json"), content).unwrap();
+        mode(&dir.join("model.json"), 0o600);
+        let found = checks(&mut mac.doctor());
+        assert_eq!(state(&found, "model_settings"), "attention");
+        let said = text(&found, "model_settings");
+        assert!(said.starts_with(starts), "{said}");
+        let advice = found["model_settings"]["next"].as_str().unwrap();
+        assert!(advice.starts_with(next), "{advice}");
+        assert!(advice.contains("`jack-pilot setup`"), "{advice}");
     }
 }
 
@@ -592,6 +658,12 @@ fn doctor_shows_names_of_projects_and_no_paths() {
         text(&found, "projects"),
         "5 project folders are listed; missing: login-fix; not trusted by Jack: untrusted."
     );
+    let next = found["projects"]["next"].as_str().unwrap();
+    assert!(next.contains("Start `jack` once"), "{next}");
+    assert!(
+        next.contains("out of the list with `jack-pilot setup`"),
+        "{next}"
+    );
     for format in [&["--json"][..], &[]] {
         let shown = output(mac.doctor().args(format));
         for path in [&mac.root, &home, &dir] {
@@ -638,6 +710,40 @@ fn doctor_never_advises_to_trust_a_home_folder() {
         assert!(!next.contains("trust"), "{next}");
         assert!(next.contains("folders inside it"), "{next}");
     }
+}
+
+#[test]
+fn doctor_points_to_the_setup_for_what_it_does() {
+    let mac = Fresh::new();
+    let home = mac.home();
+    mac.projects(&home, Vec::new());
+    let found = checks(&mut mac.doctor());
+    let next = found["projects"]["next"].as_str().unwrap();
+    assert!(next.contains("`jack-pilot setup`"), "{next}");
+
+    // By its second path, trust would not help: Jack writes down the first one.
+    let shop = home.join("shop");
+    std::fs::create_dir(&shop).unwrap();
+    let second = Path::new("/System/Volumes/Data").join(shop.strip_prefix("/").unwrap());
+    assert!(second.is_dir(), "{}", second.display());
+    trust(&home, &[shop]);
+    mac.projects(&home, vec![second]);
+    let found = checks(&mut mac.doctor());
+    assert!(text(&found, "projects").contains("not trusted by Jack: shop"));
+    let next = found["projects"]["next"].as_str().unwrap();
+    assert!(
+        next.contains("only by another path: `jack-pilot setup`"),
+        "{next}"
+    );
+    assert!(!next.contains("Start `jack`"), "{next}");
+
+    let mut setup = mac.library(&[]);
+    setup.pmset = mac.root.join("bin/pmset");
+    script(&setup.pmset, "printf 'AC Power:\\n sleep 1\\n'");
+    let found = doctor::report(&mut setup);
+    let sleep = found.checks.iter().find(|c| c.id == "sleep").unwrap();
+    let next = sleep.next.as_deref().unwrap();
+    assert!(next.contains("`jack-pilot setup`"), "{next}");
 }
 
 #[test]

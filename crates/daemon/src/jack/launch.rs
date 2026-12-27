@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::guard;
 use crate::model::ForJack;
-use crate::session::holds_home;
+use crate::session::touches_state;
 
 /// The tools that can run shell commands. Jack takes exact names here, no patterns.
 const ASK: &str = "Bash,Monitor,WatchOutput";
@@ -166,14 +166,11 @@ pub(crate) fn prepare_with(
             folder.display()
         );
     }
-    // By identity, because macOS shows the same folder under more than one real path.
-    for (above, below) in [(&folder, &state), (&state, &folder)] {
-        ensure!(
-            !holds_home(above, below).context("the state folder cannot be compared")?,
-            "{} contains or belongs to Jack Pilot's own files",
-            folder.display()
-        );
-    }
+    ensure!(
+        !touches_state(&folder, &state).context("the state folder cannot be compared")?,
+        "{} contains or belongs to Jack Pilot's own files",
+        folder.display()
+    );
 
     let removed = |name: &OsStr| {
         REMOVED.iter().any(|r| name == *r) || name.as_encoded_bytes().starts_with(b"HERDR_")

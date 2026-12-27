@@ -19,7 +19,8 @@ pub(crate) fn sleep(setup: &Setup) -> Check {
                 "On power the Mac sleeps after {minutes} min, and then no phone reaches it unless Jack is \
                  at work."
             ),
-            "In System Settings, keep it from sleeping on power (needs administrator rights).",
+            "Run `jack-pilot setup` and say that you need to reach this Mac when you are away. It can keep \
+             the Mac from sleeping on power (needs administrator rights).",
         ),
         None => about.unknown("Look at the output of `pmset -g custom`."),
     }

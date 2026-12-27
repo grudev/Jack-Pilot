@@ -244,9 +244,9 @@ fn model_for_jack(kept: Result<Option<Model>>) -> ForJack {
     let missing = model.missing(&env);
     if !missing.is_empty() {
         say(&format!(
-            "error: missing or empty in the environment of this daemon: {}. Jack can't reach a model without \
-             them. Set them in the terminal where you start the daemon. One that launchd starts at login does \
-             not get them",
+            "error: missing or empty in the environment of this daemon, and not in model.json either: {}. \
+             Jack can't reach a model without them. Set all model settings in the terminal and run \
+             `jack-pilot setup` there, which can keep them for the daemon",
             missing.join(" and ")
         ));
     }

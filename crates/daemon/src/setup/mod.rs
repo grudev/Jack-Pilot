@@ -18,6 +18,7 @@ mod config;
 mod folders;
 mod place;
 mod record;
+mod service;
 mod sleep;
 mod ssh;
 mod system;
@@ -29,6 +30,7 @@ pub use folders::ProjectFolders;
 pub use place::{Folders, Outside, Place, Programs};
 pub use record::{Change, Thing, Value};
 use record::{Entry, Progress, Record};
+pub use service::Service;
 pub use sleep::Sleep;
 pub use ssh::{confirm as confirm_ssh, Ssh};
 pub use system::System;
@@ -44,6 +46,7 @@ pub(crate) fn steps() -> Vec<Box<dyn Step>> {
         Box::new(Ssh),
         Box::new(Sleep),
         Box::new(ProjectFolders::default()),
+        Box::new(Service::from_terminal()),
     ]
 }
 
@@ -71,18 +74,29 @@ pub enum Undo {
     Go,
     /// Only after a yes to this question.
     Ask(String),
+    /// Only after a yes to this question, and then nothing is there, also if something was there before the
+    /// setup: that was not kept. For a value that is not kept, so that nobody can tell who made it.
+    Clear(String),
+    /// Yes, but what was there before the setup can't come back, so that nothing is there then.
+    Remove,
     /// Not at all: it stays, and leaves the record. The text tells the person how to do it by hand.
     Stay(String),
 }
 
 /// One step of the setup. The frame calls these functions, and only it does.
 ///
-/// Only `make` and `undo` may change anything outside the step.
+/// Only `make` and `undo` may change anything outside the step, and `clean_up` what they left half-made.
 pub trait Step {
     /// In the record. It stays the same from version to version.
     fn id(&self) -> &'static str;
 
     fn title(&self) -> &'static str;
+
+    /// Removes what a run left half-made that was stopped in the middle of `make`: `look` doesn't see it, so to
+    /// the frame it is as if nothing had happened. The frame calls it first, also before an undo.
+    fn clean_up(&mut self, _place: &mut Place) -> Result<()> {
+        Ok(())
+    }
 
     /// Whether anything is left to do. Only reads and asks nothing. It has to look at everything that makes
     /// the step right: after a stop, nobody else does.
@@ -181,6 +195,9 @@ pub fn undo(place: &mut Place, steps: &mut [Box<dyn Step>]) -> Result<()> {
          run this again: it goes on where it stopped.",
     )?;
 
+    for step in steps.iter_mut() {
+        step.clean_up(frame.place)?;
+    }
     let mut left = Vec::new();
     // From the end, so that removing one doesn't move those that are still to come.
     for at in (0..frame.record.entries().len()).rev() {
@@ -248,6 +265,7 @@ impl Frame<'_> {
     }
 
     fn step(&mut self, step: &mut dyn Step) -> Result<End> {
+        step.clean_up(self.place)?;
         self.settle(step)?;
         match step.check(self.place)? {
             Found::AlreadyRight(line) => {
@@ -366,6 +384,14 @@ impl Frame<'_> {
                 self.tell(&format!(
                     "The last run was stopped right before it changed {shown}."
                 ))?;
+            } else if !after.is(after) {
+                // Nobody will ever know more about a value that is not kept. So this is said once, and the undo
+                // still asks.
+                self.record.mark_made(self.place, at)?;
+                self.tell(&format!(
+                    "The last run was stopped while it changed {shown}. Now it is {}.",
+                    now.shown()
+                ))?;
             } else {
                 // It stays in doubt. If the step wants to write over it, `may_write_over` asks.
                 self.tell(&format!(
@@ -397,8 +423,14 @@ impl Frame<'_> {
     }
 
     fn ask_to_write_over(&mut self, change: &Change, story: &str) -> Result<bool> {
+        // One that is not kept is never the same as another one, also if nobody changed it.
+        let who = if change.before.is(&change.before) {
+            "that was not the setup"
+        } else {
+            "whether that was the setup is not known"
+        };
         self.tell(&format!(
-            "{}: {story} Now it is {}, and that was not the setup.",
+            "{}: {story} Now it is {}, and {who}.",
             change.thing.shown(),
             change.before.shown()
         ))?;
@@ -458,13 +490,23 @@ impl Frame<'_> {
             self.tell(&format!("\n{shown}: it is {} again already.", now.shown()))?;
             return Ok(true);
         }
-        let question = match step.before_undo(self.place, change)? {
+        let mut goes = false;
+        let (question, clear) = match step.before_undo(self.place, change)? {
             Undo::Stay(how) => {
                 self.tell(&format!("\n{shown}: this stays. {how}"))?;
                 return Ok(true);
             }
-            Undo::Ask(question) => Some(question),
-            Undo::Go => None,
+            Undo::Clear(_) | Undo::Remove if now.is_nothing() => {
+                self.tell(&format!("\n{shown}: there is nothing any more."))?;
+                return Ok(true);
+            }
+            Undo::Clear(question) => (Some(question), true),
+            Undo::Ask(question) => (Some(question), false),
+            Undo::Go => (None, false),
+            Undo::Remove => {
+                goes = true;
+                (None, false)
+            }
         };
         self.tell(&format!(
             "\n{shown}: now {}, and before the setup {}.",
@@ -473,12 +515,16 @@ impl Frame<'_> {
         ))?;
         // Until nothing has changed while a question was open.
         loop {
-            if !now.is(&change.after) {
+            if !clear && !now.is(&change.after) {
                 self.tell(&format!(
                     "{} What is there now may be from somebody else.",
                     given(entry)
                 ))?;
-                let question = format!("Set it back to {} all the same?", change.before.shown());
+                let question = if goes {
+                    "Remove it all the same?".into()
+                } else {
+                    format!("Set it back to {} all the same?", change.before.shown())
+                };
                 if !self.place.ask_yes(&question)? {
                     return self.stays();
                 }
@@ -505,7 +551,7 @@ impl Frame<'_> {
         self.place.point("after an undone change");
         let now = step.look(self.place, &change.thing)?;
         ensure!(
-            now.can_be(&change.before),
+            now.can_be(&change.before) || (clear || goes) && now.is_nothing(),
             "{shown} should be {} again, but it is {}",
             change.before.shown(),
             now.shown()
@@ -573,6 +619,10 @@ impl Frame<'_> {
 fn given(entry: &Entry) -> String {
     let after = entry.change.after.shown();
     match entry.progress {
+        // Also one that was in doubt, see `settle`.
+        Progress::Made if !entry.change.after.is(&entry.change.after) => {
+            "The setup changed it before, or was stopped while it did.".into()
+        }
         Progress::Made => format!("The setup set it to {after} before."),
         Progress::Planned => format!("The setup was about to set it to {after}."),
     }

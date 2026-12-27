@@ -375,8 +375,8 @@ fn run_names_the_model_settings_that_are_missing() {
         let (out, errors) = (read(&out), read(&errors));
         let said: Vec<_> = errors.lines().filter(|l| l.contains("JACK_")).collect();
         assert_eq!(said.len(), usize::from(!missing.is_empty()), "{errors}");
-        // What helps today: nothing else sets them.
-        let helps = |line: &&str| line.contains("in the terminal") && !line.contains("setup");
+        let helps =
+            |line: &&str| line.contains("in the terminal") && line.contains("`jack-pilot setup`");
         assert!(said.iter().all(helps), "{errors}");
         for name in ["JACK_BASE_URL", "JACK_MODEL", "JACK_API_KEY"] {
             let named = said.iter().any(|line| line.contains(name));

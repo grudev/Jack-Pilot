@@ -103,8 +103,9 @@ impl Step for ProjectFolders {
             say_paths(place, trust)?;
         }
 
-        if !new.is_empty() || !gone.is_empty() {
-            config::tell_what_stops(place)?;
+        let listed_anew = new.len() + gone.len();
+        if listed_anew > 0 {
+            config::tell_what_stops_for(place, listed_anew)?;
         }
         // First the trust: without it, no session starts in a folder.
         let changes = trust.iter().map(|folder| (TRUSTS, folder, true));
