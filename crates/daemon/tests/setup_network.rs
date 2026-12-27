@@ -52,6 +52,8 @@ struct World {
     gateway_answers: bool,
     /// The state folder of the installed agent, and whether launchd runs it.
     agent: Option<(PathBuf, Status)>,
+    /// What launchd says instead when it is asked for the first time. An error for `None`.
+    first_status: Option<Option<Status>>,
     /// A daemon that runs, with its lock.
     daemon: Option<State>,
     /// What happens right after the agent has stopped.
@@ -146,10 +148,14 @@ impl Outside for Pretend {
         assert_eq!(named.label, world.label);
         assert_eq!(named.launchctl, Path::new("/pretend/launchctl"));
         assert!(named.folder.ends_with("agents"));
+        let first = world.first_status.take();
+        if first == Some(None) {
+            bail!("launchd does not answer");
+        }
         Ok(world.agent.as_ref().map(|(state, status)| {
             let mut agent = named.clone();
             agent.state.clone_from(state);
-            (agent, *status)
+            (agent, first.flatten().unwrap_or(*status))
         }))
     }
 
@@ -264,6 +270,7 @@ impl Mac {
             addresses: addresses.to_vec(),
             gateway_answers: true,
             agent: None,
+            first_status: None,
             daemon: None,
             after_stop: None,
             stop_fails: None,
@@ -650,8 +657,84 @@ fn setup_wireguard_goes_on_with_the_local_network() {
     let fixed = json!({ "listen": { "interfaces": [], "addresses": ["192.168.1.20"] } });
     let mac = Mac::with(&[HOME]).configured(fixed);
     assert_eq!(mac.run(&[]), Ended::Well);
-    mac.says(&["PersistentKeepalive = 25", "names no interface"]);
+    mac.says(&["PersistentKeepalive = 25"]);
     assert!(!mac.said().contains("does not have"), "{}", mac.said());
+}
+
+#[test]
+fn setup_wireguard_a_missing_local_address_is_not_a_tunnel() {
+    // From another network, for example. Nothing says that it was never a tunnel's.
+    let old = json!({ "listen": { "interfaces": ["en*"], "addresses": ["192.168.7.20"] } });
+    let mac = Mac::with(&[HOME]).configured(old);
+    let before = mac.config();
+    assert_eq!(mac.run(&[]), Ended::Well);
+    mac.says(&[
+        "This Mac does not have 192.168.7.20 from config.json now.",
+        "Whether that belongs to a tunnel or to the local network, the setup can't tell",
+        "If it is from your WireGuard, turn WireGuard on",
+        "If it is out of date, take it out of listen.addresses.",
+        REACHED,
+    ]);
+    let said = mac.said();
+    assert!(!said.contains("tunnel is probably off"), "{said}");
+    assert_eq!(mac.config(), before);
+}
+
+#[test]
+fn setup_wireguard_says_truly_whether_the_local_network_is_used() {
+    let used = "goes on with the local network";
+    let not_used = "does not use the local network";
+    let case = |listen: Json, addresses: &[(&'static str, &'static str)], answers: &[_]| {
+        let mac = Mac::with(addresses).configured(json!({ "listen": listen }));
+        assert_eq!(mac.run(answers), Ended::Well);
+        mac.said()
+    };
+    let only = |addr: &str| json!({ "interfaces": [], "addresses": [addr] });
+    // Its address names the local network as well as an interface does.
+    for addr in ["192.168.1.20", "::ffff:192.168.1.20"] {
+        let said = case(only(addr), &[HOME], &[]);
+        assert!(said.contains(used), "{said}");
+        assert!(said.contains("listens on 192.168.1.20"), "{said}");
+        assert!(!said.contains(not_used), "{said}");
+    }
+    let said = case(only("192.168.1.20"), &[HOME, TUNNEL], &[(IS_IT, NO)]);
+    assert!(said.contains(used) && !said.contains(not_used), "{said}");
+
+    // These do not: one that is not there, and the Mac itself.
+    let loopback = ("lo0", "127.0.0.1");
+    for addr in ["10.77.0.10", "127.0.0.1"] {
+        let said = case(only(addr), &[HOME, loopback], &[]);
+        assert!(said.contains(not_used), "{said}");
+        assert!(!said.contains(used), "{said}");
+    }
+    let usual = json!({ "interfaces": ["en*"], "addresses": [] });
+    let said = case(usual, &[HOME], &[]);
+    assert!(said.contains(used) && !said.contains(not_used), "{said}");
+}
+
+#[test]
+fn setup_wireguard_knows_a_mapped_address() {
+    let mapped = json!({ "interfaces": ["en*"], "addresses": ["::ffff:10.77.0.10"] });
+    let mac = Mac::with(&[HOME, TUNNEL]).configured(json!({ "listen": mapped }));
+    let before = mac.config();
+    assert_eq!(mac.run(&[]), Ended::Well);
+    mac.says(&["Already right: utun4 has 10.77.0.10"]);
+    assert_eq!(mac.config(), before);
+
+    // With the tunnel off, it is not taken for another one either.
+    let mac = Mac::with(&[HOME]).configured(json!({ "listen": mapped }));
+    assert_eq!(mac.run(&[]), Ended::Well);
+    mac.says(&["does not have 10.77.0.10 from config.json now"]);
+
+    // Written so by the person after the setup saved it: the undo knows that it is the same one.
+    let mac = Mac::with(&[HOME, TUNNEL]);
+    assert_eq!(mac.run(&SAVES), Ended::Well);
+    let mut config = mac.config();
+    config["listen"] = mapped;
+    mac.write_config(&config);
+    assert_eq!(mac.undo(&[]), Ended::Well);
+    mac.says(&["Undone and checked."]);
+    assert_eq!(mac.listens_on(), json!([]));
 }
 
 #[test]
@@ -769,6 +852,27 @@ fn setup_config_can_change_while_the_daemon_runs() {
         assert!(error.contains(part), "{error}");
     }
     std::fs::set_permissions(mac.path("state"), PermissionsExt::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn setup_config_warns_when_launchd_is_unclear() {
+    // Unclear before the yes, and clear when the daemon is stopped a moment later.
+    for first in [Some(Status::Unknown), None] {
+        let mac = Mac::with(&[HOME, TUNNEL]);
+        mac.has_agent();
+        mac.world.borrow_mut().first_status = Some(first);
+        assert_eq!(mac.run(&SAVES), Ended::Well);
+        mac.in_order(&[
+            "It is not clear whether the daemon runs now.",
+            DO_IT,
+            "stop",
+        ]);
+        mac.says(&["the sessions that run then end with it"]);
+    }
+    // Without a daemon, nothing is said about one.
+    let mac = Mac::with(&[HOME, TUNNEL]);
+    assert_eq!(mac.run(&SAVES), Ended::Well);
+    assert!(!mac.said().contains("daemon runs"), "{}", mac.said());
 }
 
 #[test]

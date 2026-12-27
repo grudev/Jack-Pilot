@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use jack_pilot_proto::wire::error_code;
 
 pub use children::Leftover;
+pub(crate) use folder::TrustList;
 pub(crate) use log::note;
 pub use log::{Follower, Position};
 pub(crate) use manager::{blocking, session_id};
@@ -59,6 +60,28 @@ pub(crate) fn holds_home(real: &Path, home: &Path) -> io::Result<bool> {
 /// Whether Jack trusts the folder with this real path, as it is checked before a session starts.
 pub(crate) fn is_trusted(real: &Path, home: &Path) -> bool {
     folder::check_trust(real, &folder::jack_config(home)).is_ok()
+}
+
+/// Whether a session could start in the folder with this real path if it were a project. As the daemon checks
+/// it, but with the list of trusted folders in `jack_config`.
+pub(crate) fn check_as_project(real: &Path, home: &Path, jack_config: &Path) -> Result<(), Error> {
+    folder::check(real, &[real.into()], home, jack_config).map(drop)
+}
+
+/// Whether the folder with this real path is the daemon's state folder, in it or above it.
+pub(crate) fn touches_state(real: &Path, state: &Path) -> io::Result<bool> {
+    folder::touches_state(real, state)
+}
+
+/// The path under which Jack trusts the folder with this real path, and so the only one under which the daemon
+/// can start a session there.
+pub(crate) fn name_for_jack(real: &Path) -> io::Result<PathBuf> {
+    folder::name_for_jack(real)
+}
+
+/// `JACK_CONFIG_DIR`, if this process has it. A daemon that starts at login doesn't.
+pub(crate) fn named_jack_config() -> Option<PathBuf> {
+    folder::named_jack_config()
 }
 
 /// Why something was refused, for code that answers a device.

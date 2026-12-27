@@ -14,10 +14,14 @@ const TRUSTED: &str = "trusted-workspaces.json";
 
 /// Where Jack keeps its settings: `JACK_CONFIG_DIR`, else `.jack` in the home folder.
 pub(super) fn jack_config(home: &Path) -> PathBuf {
-    match std::env::var("JACK_CONFIG_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => dir.trim().into(),
-        _ => home.join(".jack"),
-    }
+    named_jack_config().unwrap_or_else(|| home.join(".jack"))
+}
+
+/// `JACK_CONFIG_DIR`, if this process has it.
+pub(super) fn named_jack_config() -> Option<PathBuf> {
+    let dir = std::env::var("JACK_CONFIG_DIR").ok()?;
+    let dir = dir.trim();
+    (!dir.is_empty()).then(|| dir.into())
 }
 
 /// The one of this daemon, and so of every Jack that it starts. `None` if there is no home folder.
@@ -91,12 +95,34 @@ pub(super) fn holds_home(real: &Path, identity: Identity, home: &Path) -> io::Re
     Ok(false)
 }
 
+/// Whether the folder is the daemon's own one, in it or above it. A session there could reach the key and the
+/// list of devices. An error means that this is not known.
+pub(super) fn touches_state(real: &Path, state: &Path) -> io::Result<bool> {
+    let state = state.canonicalize()?;
+    let holds = |above: &Path, below: &Path| {
+        let identity = Identity::from(&std::fs::metadata(above)?);
+        holds_home(above, identity, below)
+    };
+    Ok(holds(real, &state)? || holds(&state, real)?)
+}
+
+/// The path by which Jack knows a folder when it starts there, and which it writes into its list. A folder can
+/// have a second real path, in `/System/Volumes/Data`, that `canonicalize` keeps.
+pub(super) fn name_for_jack(real: &Path) -> io::Result<PathBuf> {
+    path_of(&open(real)?, libc::F_GETPATH)
+}
+
 /// The path of an open folder that goes through the volumes as they are mounted.
 fn without_firmlinks(folder: &File) -> io::Result<PathBuf> {
+    path_of(folder, libc::F_GETPATH_NOFIRMLINK)
+}
+
+/// `which` is one of the commands of `fcntl` that write a path.
+fn path_of(folder: &File, which: libc::c_int) -> io::Result<PathBuf> {
     let mut path = [0u8; libc::PATH_MAX as usize];
     let buffer = path.as_mut_ptr();
     // SAFETY: the call writes at most `PATH_MAX` bytes, and the buffer has that many.
-    if unsafe { libc::fcntl(folder.as_raw_fd(), libc::F_GETPATH_NOFIRMLINK, buffer) } == -1 {
+    if unsafe { libc::fcntl(folder.as_raw_fd(), which, buffer) } == -1 {
         return Err(io::Error::last_os_error());
     }
     let path = CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
@@ -147,22 +173,41 @@ pub(super) fn check(
     })
 }
 
+/// Jack's list of the folders that it trusts, as it was read.
+pub(crate) struct TrustList {
+    pub file: PathBuf,
+    /// What is in the file. `None` if there is none.
+    pub bytes: Option<Vec<u8>>,
+    pub folders: Vec<PathBuf>,
+}
+
+impl TrustList {
+    pub fn read(jack_config: &Path) -> Result<Self, Error> {
+        let file = jack_config.join(TRUSTED);
+        let refused = |why: String| Err(Error::new(ErrorKind::FolderNotTrusted, why));
+        // Jack would look for a relative one in the session's folder, which could then trust itself.
+        if !file.is_absolute() {
+            return refused("JACK_CONFIG_DIR is not an absolute path".into());
+        }
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == NotFound => None,
+            Err(e) => return refused(format!("cannot read {}: {e}", file.display())),
+        };
+        let Ok(folders) = serde_json::from_slice(bytes.as_deref().unwrap_or(b"[]")) else {
+            return refused(format!("{} is damaged", file.display()));
+        };
+        Ok(Self {
+            file,
+            bytes,
+            folders,
+        })
+    }
+}
+
 /// Jack trusts exactly the folders in its list, not those below them. It compares real paths.
 pub(super) fn check_trust(real: &Path, jack_config: &Path) -> Result<(), Error> {
-    let file = jack_config.join(TRUSTED);
-    let refused = |why: String| Err(Error::new(ErrorKind::FolderNotTrusted, why));
-    // Jack would look for a relative one in the session's folder, which could then trust itself.
-    if !file.is_absolute() {
-        return refused("JACK_CONFIG_DIR is not an absolute path".into());
-    }
-    let list = match std::fs::read(&file) {
-        Ok(list) => list,
-        Err(e) if e.kind() == NotFound => b"[]".to_vec(),
-        Err(e) => return refused(format!("cannot read {}: {e}", file.display())),
-    };
-    let Ok(list) = serde_json::from_slice::<Vec<PathBuf>>(&list) else {
-        return refused(format!("{} is damaged", file.display()));
-    };
+    let list = TrustList::read(jack_config)?.folders;
     let trusted = list
         .iter()
         .filter(|entry| entry.is_absolute())
@@ -170,10 +215,11 @@ pub(super) fn check_trust(real: &Path, jack_config: &Path) -> Result<(), Error> 
     if trusted {
         return Ok(());
     }
-    refused(format!(
+    let why = format!(
         "{} is not trusted; run `jack --trust-workspace` there",
         real.display()
-    ))
+    );
+    Err(Error::new(ErrorKind::FolderNotTrusted, why))
 }
 
 #[cfg(test)]
@@ -382,6 +428,37 @@ mod tests {
             let identity = Identity::from(&std::fs::metadata(folder).unwrap());
             assert!(!holds_home(folder, identity, &home).unwrap(), "{folder:?}");
         }
+    }
+
+    #[test]
+    fn the_state_folder_is_known_from_inside_and_from_above() {
+        let place = Place::new();
+        let state = place.root.join("own/state");
+        let (logs, beside) = (state.join("sessions"), place.root.join("own/state2"));
+        for folder in [&logs, &beside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let link = place.root.join("link");
+        symlink(&state, &link).unwrap();
+        for state in [&state, &link] {
+            for folder in [
+                &place.root.join("own/state"),
+                &logs,
+                &place.root.join("own"),
+            ] {
+                assert!(touches_state(folder, state).unwrap(), "{folder:?}");
+            }
+            for folder in ["/", "/System/Volumes/Data"] {
+                assert!(touches_state(Path::new(folder), state).unwrap());
+            }
+            for folder in [&beside, &place.shop, &place.home] {
+                assert!(!touches_state(folder, state).unwrap(), "{folder:?}");
+            }
+        }
+        // By its other name, only the identity tells.
+        let other = without_firmlinks(&File::open(&logs).unwrap()).unwrap();
+        assert!(touches_state(&other, &state).unwrap(), "{other:?}");
+        assert!(touches_state(&place.shop, &place.root.join("missing")).is_err());
     }
 
     #[test]

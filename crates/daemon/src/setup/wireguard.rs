@@ -57,7 +57,7 @@ impl Step for WireGuard {
         let mut tunnels = tunnels(&present);
         // Those that probably are not WireGuard come last.
         tunnels.sort_by_key(|t| is_shared(&t.addr));
-        let local = local_network(&config);
+        let local = local_network(&config, &present);
 
         let here = |addr: &IpAddr| present.iter().any(|p| is_same(&p.addr, addr));
         let off: Vec<_> = configured(&config.listen)
@@ -67,8 +67,10 @@ impl Step for WireGuard {
             .collect();
         let off = (!off.is_empty()).then(|| {
             format!(
-                "This Mac does not have {} from config.json now, so the tunnel is probably off. That stays in \
-                 config.json: turn WireGuard on, and the daemon listens there.",
+                "This Mac does not have {} from config.json now. Whether that belongs to a tunnel or to the \
+                 local network, the setup can't tell, so it stays in config.json. If it is from your \
+                 WireGuard, turn WireGuard on, and the daemon listens there. If it is out of date, take it \
+                 out of listen.addresses.",
                 off.join(", ")
             )
         });
@@ -83,7 +85,7 @@ impl Step for WireGuard {
         }
 
         let Some(tunnel) = choose(place, tunnels)? else {
-            // Whoever has a tunnel that is off needs no other one from the administrator.
+            // Whoever may have a tunnel that is off needs no other one from the administrator.
             if let Some(off) = off {
                 return Ok(Plan::Skip(format!("{off} {local}")));
             }
@@ -241,12 +243,25 @@ fn what_to_ask_for(config: &Config) -> String {
 }
 
 /// What is left without the tunnel, for the end of a [`Plan::Skip`].
-fn local_network(config: &Config) -> &'static str {
-    if config.listen.interfaces.is_empty() {
-        "config.json names no interface in listen.interfaces, so the daemon does not use the local network \
-         either."
-    } else {
-        "The setup goes on with the local network: phone and Mac have to be in the same one."
+fn local_network(config: &Config, present: &[Present]) -> String {
+    if !config.listen.interfaces.is_empty() {
+        return "The setup goes on with the local network: phone and Mac have to be in the same one."
+            .into();
+    }
+    let tunnels = tunnels(present);
+    let has = |all: &[Present], addr: &IpAddr| all.iter().any(|p| is_same(&p.addr, addr));
+    let configured = configured(&config.listen);
+    let mut local = configured
+        .iter()
+        .filter(|addr| is_private(addr) && has(present, addr) && !has(&tunnels, addr));
+    match local.next() {
+        Some(addr) => format!(
+            "The setup goes on with the local network, where the daemon listens on {addr}: phone and Mac have \
+             to be in the same one."
+        ),
+        None => "config.json names no interface in listen.interfaces, and no address that this Mac has in the \
+                 local network now. So the daemon does not use the local network now either."
+            .into(),
     }
 }
 

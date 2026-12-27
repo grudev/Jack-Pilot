@@ -11,17 +11,21 @@ use crate::admin;
 use crate::service::launchd::{Agent, Status};
 use crate::state::Config;
 
-/// For before the yes of the person: what it means for a daemon that runs now.
+/// For before the yes of the person: what it means for a daemon that runs now, or that may run.
 pub(super) fn tell_what_stops(place: &mut Place) -> Result<()> {
-    // If this can't be found out, `change` finds it out when it matters.
-    if let Ok(Some((_, Status::Running { .. }))) = place.agent() {
-        tell(
-            place,
+    let text = match place.agent() {
+        Ok(Some((_, Status::Running { .. }))) => {
             "The daemon runs now, and it has to stop for a moment for this. The sessions that run now end \
-             with it. You can resume them afterwards.",
-        )?;
-    }
-    Ok(())
+             with it. You can resume them afterwards."
+        }
+        // It can be clear a moment later, when `change` stops the daemon.
+        Ok(Some((_, Status::Unknown))) | Err(_) => {
+            "It is not clear whether the daemon runs now. If it does, it has to stop for a moment for this, \
+             and the sessions that run then end with it. You can resume them afterwards."
+        }
+        Ok(_) => return Ok(()),
+    };
+    tell(place, text)
 }
 
 /// An agent that was told to stop.

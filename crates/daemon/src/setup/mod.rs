@@ -15,17 +15,21 @@
 //! A new step gets a file of its own here and one line in [`steps`].
 
 mod config;
+mod folders;
 mod place;
 mod record;
+mod sleep;
 mod ssh;
 mod system;
 mod wireguard;
 
 use anyhow::{ensure, Context, Result};
 
+pub use folders::ProjectFolders;
 pub use place::{Folders, Outside, Place, Programs};
 pub use record::{Change, Thing, Value};
 use record::{Entry, Progress, Record};
+pub use sleep::Sleep;
 pub use ssh::{confirm as confirm_ssh, Ssh};
 pub use system::System;
 pub use wireguard::WireGuard;
@@ -38,6 +42,8 @@ pub(crate) fn steps() -> Vec<Box<dyn Step>> {
         Box::new(System::default()),
         Box::new(WireGuard),
         Box::new(Ssh),
+        Box::new(Sleep),
+        Box::new(ProjectFolders::default()),
     ]
 }
 

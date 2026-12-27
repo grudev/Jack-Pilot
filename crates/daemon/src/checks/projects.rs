@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::{About, Check};
 use crate::admin::printable;
-use crate::session::{find_projects, holds_home, is_trusted};
+use crate::session::{find_projects, holds_home, is_trusted, named_jack_config};
 use crate::state::Config;
 
 /// Folders by the names that a phone gets, never by their paths.
@@ -41,8 +41,17 @@ pub(crate) fn projects(config: Option<&Config>, state: &Path, home: Option<&Path
         1 => "1 project folder is listed".into(),
         n => format!("{n} project folders are listed"),
     };
+    // Its list was read here, and it can be another one than the daemon's.
+    let elsewhere = match named_jack_config() {
+        Some(_) => {
+            " What Jack trusts was read from JACK_CONFIG_DIR, which is set here. A daemon that starts at login \
+             does not use that variable."
+        }
+        None => "",
+    };
     if missing.is_empty() && too_high.is_empty() && untrusted.is_empty() {
-        return about.ok(format!("{listed}: {}.", names(trusted).join(", ")));
+        let names = names(trusted).join(", ");
+        return about.ok(format!("{listed}: {names}.{elsewhere}"));
     }
     let mut text = listed;
     let mut next = Vec::new();
@@ -59,7 +68,7 @@ pub(crate) fn projects(config: Option<&Config>, state: &Path, home: Option<&Path
         text += &format!("; not trusted by Jack: {}", names(untrusted).join(", "));
         next.push("Start `jack` once in each folder that it does not trust, and trust it.");
     }
-    about.attention(format!("{text}."), next.join(" "))
+    about.attention(format!("{text}.{elsewhere}"), next.join(" "))
 }
 
 /// What a folder that is not there is called.
