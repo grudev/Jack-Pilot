@@ -96,6 +96,8 @@ pub enum ErrorKind {
     /// Another folder took its place while the session was starting. Jack did not run.
     FolderReplaced,
     CannotStart,
+    /// Git was too slow for the guard, also after a wait. Jack did not run.
+    GitTooSlow,
     /// `model.json` can't be used, and the daemon's environment has not all that Jack needs. Jack did not run.
     ModelSettings,
     /// Jack's first message is not what the daemon expects. It got no prompt and was stopped.
@@ -144,6 +146,7 @@ impl ErrorKind {
             // There is no code of their own for these. All of them can be over at the next try.
             Self::FolderReplaced
             | Self::CannotStart
+            | Self::GitTooSlow
             | Self::OldJackRuns
             | Self::NameTaken
             | Self::TooMany
@@ -195,6 +198,11 @@ impl fmt::Display for Error {
             ErrorKind::FolderNotTrusted => "Jack does not trust this folder",
             ErrorKind::FolderReplaced => "the folder was replaced during the start",
             ErrorKind::CannotStart => "Jack could not be started",
+            ErrorKind::GitTooSlow => {
+                "git on the Mac did not answer in time, so Jack was not started. Try again when the Mac is \
+                 less busy. If that doesn't help, run `git status` in the project's folder in a terminal \
+                 there and see whether it answers."
+            }
             ErrorKind::ModelSettings => {
                 "the model settings on the Mac can't be used; `jack-pilot doctor` there says more"
             }

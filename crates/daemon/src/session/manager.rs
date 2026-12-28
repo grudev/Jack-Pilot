@@ -464,7 +464,18 @@ impl Manager {
             name,
             session,
         };
-        launch::prepare_with(&request, std::env::vars_os(), &self.0.model).map_err(cannot_start)
+        let launch = launch::prepare_with(&request, std::env::vars_os(), &self.0.model);
+        launch.map_err(|e| {
+            if !e.is::<launch::GitTooSlow>() {
+                return cannot_start(e);
+            }
+            let e = Error::new(ErrorKind::GitTooSlow, format!("{e:#}"));
+            note(&format!(
+                "a session was not started: {}",
+                printable(e.detail())
+            ));
+            e
+        })
     }
 
     /// Starts Jack and waits for its first message.

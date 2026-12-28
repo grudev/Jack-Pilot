@@ -171,6 +171,8 @@ A newer app or daemon can send a type that the other side does not know. This mu
 
 `start_session` and `resume_session` get `not_running` for one of three reasons, and `message` says which. What Jack wrote first is not what the daemon expects, so this version of Jack isn't supported. Or Jack did not write its first message in time. In both cases the daemon has stopped it. Or the daemon can't use its file with the model settings, and its environment has not all that Jack needs. Then Jack was not started, and this stays so until the daemon is started again. Each time there is no new session, and a resumed one is as before; don't try again by itself. A Jack that ends by itself without writing anything is not this error: the reply is `started` or `resumed`, and `pilot_session_stopped` with `requested` false follows in the session.
 
+Both can also get `busy` because git on the Mac did not answer in time. Jack was not started then, and `message` says what a person can do. Another try can work.
+
 More codes can come later. Treat an unknown code as a plain failure and show `message`.
 
 ## Changing a file

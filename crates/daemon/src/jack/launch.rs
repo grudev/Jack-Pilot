@@ -4,6 +4,7 @@
 //! phone full access to this Mac, so [`prepare`] refuses to launch when anything is unclear.
 
 use std::ffi::{CString, OsStr, OsString};
+use std::fmt;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -40,6 +41,23 @@ const MODEL: [&str; 2] = ["JACK_BASE_URL", "JACK_MODEL"];
 /// Seconds. When it is over Jack lets the call run, so the guard gives up long before.
 const HOOK_TIME_LIMIT: u32 = 600;
 const CHECK_TIME_LIMIT: Duration = Duration::from_secs(20);
+/// How long a start waits in all for a git that did not answer the guard in time. No check of the guard begins
+/// later, so with the guard's own limit for git this is at most 20 seconds.
+const GIT_PATIENCE: Duration = Duration::from_secs(11);
+/// The end of the error of a command that ran out of time.
+const TOO_LATE: &str = "did not answer in time";
+
+/// Why Jack is not started when git was too slow for the guard again and again. It names the project's path.
+#[derive(Debug)]
+pub(crate) struct GitTooSlow(String);
+
+impl fmt::Display for GitTooSlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "git {TOO_LATE}, so Jack is not started. {}", self.0)
+    }
+}
+
+impl std::error::Error for GitTooSlow {}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Session {
@@ -201,10 +219,19 @@ pub(crate) fn prepare_with(
         anyhow::Ok((output.status, output.stdout))
     };
 
-    check_guard(&folder, &state, |input| {
+    let ask_guard = |input: &[u8]| {
         let args = ["-c".as_ref(), hook.as_ref()];
         let command = here("/bin/sh".as_ref(), &args);
         run(command, input, CHECK_TIME_LIMIT, Stdio::piped())
+    };
+    let wait_for_git = |limit| {
+        let command = here(git.as_os_str(), &["--version".as_ref()]);
+        // Whatever it says, the guard is asked again.
+        let _ = run(command, b"", limit, Stdio::null());
+    };
+    let begin = Instant::now();
+    check_guard(&folder, &state, &git, ask_guard, wait_for_git, || {
+        begin.elapsed()
     })?;
     let (status, version) = jack(&["--version".as_ref()])?;
     ensure!(status.success(), "jack --version failed ({status})");
@@ -320,8 +347,22 @@ fn write_plugin(plugin: &Path, guard: &Path, git: &Path, state: &Path) -> Result
 
 /// Runs the hook the way Jack does. A guard that refuses everything is as broken as one that allows
 /// everything, so both answers are checked.
-fn check_guard(folder: &Path, state: &Path, run: impl Fn(&[u8]) -> Result<Output>) -> Result<()> {
+///
+/// The guard gives git little time, because Jack waits for it during a session. Here there is more: when git
+/// was too slow for the guard, `wait_for_git` lets it answer once without being stopped so soon, and then the
+/// guard is asked again. Any other answer counts the first time. `now` is a clock.
+fn check_guard(
+    folder: &Path,
+    state: &Path,
+    git: &Path,
+    ask_guard: impl Fn(&[u8]) -> Result<Output>,
+    wait_for_git: impl Fn(Duration),
+    now: impl Fn() -> Duration,
+) -> Result<()> {
     const ANY: &str = "jack-pilot-guard-check.txt";
+    let too_slow = format!("{} {TOO_LATE}.", git.display());
+    // For all calls below together.
+    let mut waited = Duration::ZERO;
     let write = |file: &str| ("Write", folder.join(file), file.to_string());
     let own = |tool| {
         let what = format!("a {tool} in Jack Pilot's own folder");
@@ -349,17 +390,33 @@ fn check_guard(folder: &Path, state: &Path, run: impl Fn(&[u8]) -> Result<Output
             "tool_name": tool,
             "tool_input": input,
         });
-        let output = run(call.to_string().as_bytes())?;
-        let status = output.status;
-        let expected = if allowed { 0 } else { guard::REFUSED.into() };
-        // Jack could read any output as an answer of its own.
-        if status.code() != Some(expected) || !output.stdout.is_empty() {
+        loop {
+            let begin = now();
+            let output = ask_guard(call.to_string().as_bytes())?;
+            let status = output.status;
+            let expected = if allowed { 0 } else { guard::REFUSED.into() };
+            // Jack could read any output as an answer of its own.
+            let silent = output.stdout.is_empty();
+            if status.code() == Some(expected) && silent {
+                break;
+            }
             let reason = String::from_utf8_lossy(&output.stderr);
-            // The guard works then, and somebody has to mend the repository.
-            if let Some(reason) = reason.lines().find(|line| line.contains(guard::NO_ANSWER)) {
+            let Some(reason) = reason.lines().find(|line| line.contains(guard::NO_ANSWER)) else {
+                bail!(
+                    "the guard gives a wrong answer for {what} ({status}), so Jack is not started"
+                );
+            };
+            // Only a refusal can be for want of time.
+            let refused = status.code() == Some(guard::REFUSED.into()) && silent;
+            if !(allowed && refused && reason.ends_with(&too_slow)) {
+                // The guard works then, and somebody has to mend the repository.
                 bail!("Jack is not started, because git does not answer the guard here. {reason}");
             }
-            bail!("the guard gives a wrong answer for {what} ({status}), so Jack is not started");
+            wait_for_git(GIT_PATIENCE.saturating_sub(waited + (now() - begin)));
+            waited += now() - begin;
+            if waited >= GIT_PATIENCE {
+                return Err(GitTooSlow(reason.into()).into());
+            }
         }
     }
     Ok(())
@@ -452,7 +509,7 @@ pub(crate) fn run_keeping(
             }),
             None => {
                 let _ = child.wait();
-                bail!("{program} did not answer in time")
+                bail!("{program} {TOO_LATE}")
             }
         }
     })
@@ -466,4 +523,83 @@ fn read_all(pipe: Option<impl Read>, most: u64) -> Vec<u8> {
         let _ = std::io::copy(&mut pipe, &mut std::io::sink());
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use super::*;
+
+    /// The most that git may add to a start, whatever it does. A client waits 120 s for a session, and Jack
+    /// can need 75 of them for its first message.
+    const MOST: Duration = Duration::from_secs(20);
+
+    /// Checks a guard that works, with a git that needs `first` for its first question and `later` for each
+    /// other one. The guard asks `questions` when a new file is written in the project, and nothing for the other
+    /// calls. Returns the time that git had, by a clock that only git moves.
+    fn checked(first: Duration, later: Duration, questions: u32) -> (Duration, Result<()>) {
+        let one = Duration::from_secs(3);
+        let clock = Cell::new(Duration::ZERO);
+        let asked = Cell::new(false);
+        // Whether it answers within `limit`.
+        let git = |limit: Duration| {
+            let needs = if asked.replace(true) { later } else { first };
+            clock.set(clock.get() + needs.min(limit));
+            needs < limit
+        };
+        let ask_guard = |call: &[u8]| {
+            let call: Value = serde_json::from_slice(call).unwrap();
+            let path = call["tool_input"]["file_path"].as_str().unwrap();
+            let in_project = path == "/shop-api/jack-pilot-guard-check.txt";
+            let mut answer = (0, String::new());
+            if !in_project {
+                answer.0 = guard::REFUSED;
+            } else if call["tool_name"] == "Write" {
+                let end = clock.get() + guard::ALL_GIT_TIME_LIMIT;
+                if !(0..questions).all(|_| git(one.min(end - clock.get()))) {
+                    let why = format!("{}: /usr/bin/git {TOO_LATE}.\n", guard::NO_ANSWER);
+                    answer = (guard::REFUSED, why);
+                }
+            }
+            Ok(Output {
+                status: ExitStatus::from_raw(i32::from(answer.0) << 8),
+                stdout: Vec::new(),
+                stderr: answer.1.into(),
+            })
+        };
+        let wait_for_git = |limit| {
+            git(limit);
+        };
+        let [folder, state, program] = ["/shop-api", "/state", "/usr/bin/git"].map(Path::new);
+        let now = || clock.get();
+        let checked = check_guard(folder, state, program, ask_guard, wait_for_git, now);
+        (clock.get(), checked)
+    }
+
+    #[test]
+    fn launch_gives_git_at_most_20_seconds_in_all() {
+        assert!(GIT_PATIENCE + guard::ALL_GIT_TIME_LIMIT <= MOST);
+        let tenths = |n: u64| Duration::from_millis(100 * n);
+        let (mut starts, mut refusals) = (0, 0);
+        for first in (0..=200).step_by(5).map(tenths) {
+            for later in (0..=60).map(tenths) {
+                for questions in [1, 2, 3, 4, 100] {
+                    let (time, checked) = checked(first, later, questions);
+                    let what = format!("{first:?}, {later:?}, {questions}: {time:?}");
+                    assert!(time <= MOST, "{what}");
+                    match checked {
+                        Ok(()) => starts += 1,
+                        Err(e) => {
+                            refusals += 1;
+                            assert!(e.is::<GitTooSlow>(), "{what}: {e:#}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(starts > 0 && refusals > 0);
+    }
 }

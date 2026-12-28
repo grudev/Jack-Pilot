@@ -32,7 +32,7 @@ pub const REFUSED: u8 = 2;
 const TIME_LIMIT: Duration = Duration::from_secs(10);
 /// For all questions to git together. It ends before [`TIME_LIMIT`], because a git that still runs
 /// has to be ended by the guard and would outlive it otherwise.
-const ALL_GIT_TIME_LIMIT: Duration = Duration::from_secs(9);
+pub(super) const ALL_GIT_TIME_LIMIT: Duration = Duration::from_secs(9);
 /// For one question to git, which normally answers in a few hundredths of a second.
 const GIT_TIME_LIMIT: Duration = Duration::from_secs(3);
 /// Part of the reason when git is the cause of a refusal.
@@ -1244,5 +1244,17 @@ fn read(path: &Path) -> std::io::Result<Option<String>> {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_limits_stay_as_they_are() {
+        // A busy Mac is no reason to raise them: `launch` waits for git before a start.
+        let limits = [GIT_TIME_LIMIT, ALL_GIT_TIME_LIMIT, TIME_LIMIT];
+        assert_eq!(limits, [3, 9, 10].map(Duration::from_secs));
     }
 }
