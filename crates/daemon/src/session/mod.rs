@@ -6,6 +6,8 @@
 //! it to a client and takes its messages. `old_logs.rs` deletes what is old or too much.
 
 mod at;
+#[cfg(test)]
+mod bridge_tests;
 mod children;
 mod conversation;
 mod folder;
@@ -19,6 +21,7 @@ mod recover;
 #[cfg(test)]
 mod replay_tests;
 mod serve;
+mod source;
 #[cfg(test)]
 mod tests;
 

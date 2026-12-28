@@ -21,6 +21,9 @@ const GUARD: &str = "#!/bin/sh
 grep -Eq '[.]git/|[.]jack/|[.]mcp|/state/' && exit 2
 echo 'jack-pilot-guard: allowed'
 ";
+/// For a stand-in that is a script: it knows nothing of a private line.
+const OLD: &str =
+    "case \"$1\" in --bridge-fd) echo \"error: unknown option '$1'\" >&2; exit 1;; esac\n";
 /// Names the folder for a test that runs as a process of its own.
 pub(super) const CHILD_DIR: &str = "JACK_PILOT_SESSION_TEST_DIR";
 
@@ -438,16 +441,23 @@ async fn session_runs_a_second_prompt_after_the_first() {
 #[tokio::test]
 async fn session_survives_bad_and_long_lines_that_nobody_reads() {
     const MIB: usize = 1024 * 1024;
-    let script = json!([
-        [
-            { "raw": "not json" },
-            { "raw": "{\"type\":\"BAD\"}" },
-            { "long": 17 * MIB },
-            { "long": 5 * MIB },
-        ],
-        vec![json!({ "long": 14 * MIB }); 8],
-    ]);
-    let setup = Setup::new(script, TIMES);
+    let bad = [
+        json!({ "raw": "not json" }),
+        json!({ "raw": "{\"type\":\"BAD\"}" }),
+    ];
+    let first = [json!({ "long": 17 * MIB }), json!({ "long": 5 * MIB })];
+    let second = vec![json!({ "long": 14 * MIB }); 8];
+    // On its private line Jack writes nothing that is not JSON.
+    for bridge in [false, true] {
+        let bad = bad.iter().filter(|_| !bridge);
+        let first: Vec<_> = bad.chain(&first).collect();
+        let script = json!({ "first": [first, second], "bridge": bridge });
+        bad_and_long_lines(&Setup::new(script, TIMES), !bridge).await;
+    }
+}
+
+async fn bad_and_long_lines(setup: &Setup, bad: bool) {
+    const MIB: usize = 1024 * 1024;
     // The stand-in writes this as the byte ff. serde_json cannot hold it.
     let file = setup.root.join("script.json");
     let script = std::fs::read_to_string(&file).unwrap();
@@ -459,15 +469,15 @@ async fn session_survives_bad_and_long_lines_that_nobody_reads() {
     // A client learns that something is missing.
     let (_, all) = frames(&session);
     let of_daemon = all.iter().map(|frame| &frame["msg"]);
-    let dropped: Vec<_> = of_daemon
+    let mut dropped: Vec<_> = of_daemon
         .filter(|msg| msg["type"] == "pilot_line_dropped")
         .map(|msg| (msg["why"].as_str().unwrap(), msg["bytes"].as_u64().unwrap()))
         .collect();
-    assert_eq!(dropped[0], ("not_a_message", 8));
-    assert_eq!(dropped[1], ("not_utf8", 12));
-    assert_eq!(dropped[2].0, "too_long");
-    assert!(dropped[2].1 > 17 * MIB as u64);
-    assert_eq!(dropped.len(), 3);
+    let (why, bytes) = dropped.pop().unwrap();
+    assert_eq!(why, "too_long");
+    assert!(bytes > 17 * MIB as u64);
+    let expected = [("not_a_message", 8), ("not_utf8", 12)];
+    assert_eq!(dropped, if bad { &expected[..] } else { &[] });
     assert_eq!(said(&session)[0].len(), 5 * MIB);
 
     // The log has a limit, and says what is gone.
@@ -610,8 +620,10 @@ async fn session_gets_no_open_files_of_the_daemon() {
     );
     let session = setup.start().await;
     wait_for(&session, "system", 1).await;
-    let open = messages(&session)[0]["open_files"].clone();
-    assert_eq!(open, json!([0, 1, 2]));
+    let init = messages(&session).remove(0);
+    // And its own end of the line to the daemon.
+    let bridge = init["bridge_fd"].as_u64().unwrap();
+    assert_eq!(init["open_files"], json!([0, 1, 2, bridge]));
     setup.stop(&session).await.unwrap();
 }
 
@@ -951,7 +963,7 @@ async fn an_mcp_server_is_ended_also_if_the_refused_jack_has_ended_itself() {
     let jack = setup.root.join("jack");
     std::fs::rename(&jack, setup.root.join("jack.py")).unwrap();
     let script = format!(
-        "#!/bin/sh\ncase \"$*\" in *stream-json*) set -m; /bin/sleep 120 >/dev/null 2>&1 &\n\
+        "#!/bin/sh\n{OLD}case \"$*\" in *stream-json*) set -m; /bin/sleep 120 >/dev/null 2>&1 &\n\
          echo $! > '{0}/servers'\n\
          (while kill -0 $$ 2>/dev/null; do sleep 0.02; done; echo Welcome) &\n\
          sleep 2; exit;; esac\nexec /usr/bin/python3 '{0}/jack.py' \"$@\"\n",
@@ -1072,7 +1084,7 @@ async fn contract_a_jack_that_ignores_everything_is_ended_too() {
     let jack = setup.root.join("jack");
     std::fs::rename(&jack, setup.root.join("jack.py")).unwrap();
     let script = format!(
-        "#!/bin/sh\ncase \"$*\" in *stream-json*) trap '' TERM; echo $$ > '{0}/silent'; echo why >&2;\n\
+        "#!/bin/sh\n{OLD}case \"$*\" in *stream-json*) trap '' TERM; echo $$ > '{0}/silent'; echo why >&2;\n\
          while :; do sleep 0.05; done;; esac\nexec /usr/bin/python3 '{0}/jack.py' \"$@\"\n",
         setup.root.display()
     );

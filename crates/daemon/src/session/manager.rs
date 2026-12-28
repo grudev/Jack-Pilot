@@ -19,14 +19,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use anyhow::Context;
 use futures_util::{stream, StreamExt};
 use jack_pilot_proto::identity::{create_private_dir, write_private};
-use jack_pilot_proto::wire::PilotMessage;
+use jack_pilot_proto::wire::{resolved_by, PendingRequest, PilotMessage};
 use jack_pilot_proto::Fingerprint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::log::{self, note, Entry, History, Known, Writer};
-use super::process::{Failed, Process, REPLACED};
+use super::process::{Failed, Process, Start, REPLACED};
 use super::project::{self, Project};
 use super::{
     conversation, folder, name, old_logs, recover, End, Error, ErrorKind, Follower, Position,
@@ -36,6 +36,7 @@ use crate::admin::printable;
 use crate::audit::{self, Action, Audit, Recorded, Who};
 use crate::awake::Awake;
 use crate::devices::{now, Device, Devices};
+use crate::jack::bridge::{self, Answer};
 use crate::jack::launch::{self, Launch};
 use crate::jack::version::{NEWEST_TESTED, OLDEST_TESTED};
 use crate::model::ForJack;
@@ -491,9 +492,17 @@ impl Manager {
         let started = Entry::pilot(&PilotMessage::SessionStarted { resumed });
         let times = self.0.settings.times;
         // The launch has only the path, and checking Jack took a while.
-        let mut command = launch.command();
-        self.0.model.apply(&mut command);
-        let spawned = Process::spawn(command, folder.identity, times, log, &started, dir, id);
+        let command = || {
+            let mut command = launch.command();
+            self.0.model.apply(&mut command);
+            command
+        };
+        let start = Start {
+            command: &command,
+            bridge: launch.bridge,
+            asked: Arc::new(deny_at_once),
+        };
+        let spawned = Process::spawn(&start, folder.identity, times, log, &started, dir, id);
         spawned.map_err(|failed| match failed {
             Failed::Start(e) if e.raw_os_error() == Some(REPLACED) => {
                 let detail = format!("{} was replaced", folder.path.display());
@@ -790,6 +799,11 @@ impl Manager {
         let lock = self.0.sessions.lock();
         lock.unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Nobody can be asked yet. So a request gets the answer that a Jack without a private line gives itself.
+fn deny_at_once(line: &bridge::Line, request: &PendingRequest) {
+    line.answer(bridge::id_of(request), Answer::Deny, resolved_by::DAEMON);
 }
 
 fn no_such_session(id: Uuid) -> Error {

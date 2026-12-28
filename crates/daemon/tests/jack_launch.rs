@@ -28,6 +28,7 @@ const FAKE_JACK: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo 'jack 1.2.3' ;;
   --plugin-dir) cat "$2/hooks/hooks.json" ;;
+  --bridge-fd) echo "error: --bridge-fd: descriptor $2 is not open" >&2; exit 1 ;;
   --dump-mcp) echo '[{"name":"tickets","command":"no-such-program"},{"name":"files","command":"sh"},{"name":"remote","command":null}]' ;;
 esac
 "#;
@@ -143,6 +144,8 @@ fn launch_has_exactly_the_known_options() {
         assert_eq!(launch.program, setup.jack);
         assert_eq!(launch.folder, setup.folder);
         assert_eq!(launch.version, "jack 1.2.3");
+        // Its descriptor is known only at the start.
+        assert!(launch.bridge);
         assert_eq!(
             strings(&launch.args),
             [

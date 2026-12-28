@@ -18,7 +18,7 @@ use jack_pilot_proto::identity::{create_private_dir, write_private};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::guard;
+use super::{guard, version};
 use crate::model::ForJack;
 use crate::session::touches_state;
 
@@ -44,6 +44,10 @@ const CHECK_TIME_LIMIT: Duration = Duration::from_secs(20);
 /// How long a start waits in all for a git that did not answer the guard in time. No check of the guard begins
 /// later, so with the guard's own limit for git this is at most 20 seconds.
 const GIT_PATIENCE: Duration = Duration::from_secs(11);
+/// How long Jack may take to say whether it knows `--bridge-fd`.
+const BRIDGE_TIME_LIMIT: Duration = Duration::from_secs(10);
+/// No descriptor of Jack has this number when it is asked, because it gets only the first three.
+const NOT_OPEN: &str = "99";
 /// The end of the error of a command that ran out of time.
 const TOO_LATE: &str = "did not answer in time";
 
@@ -90,6 +94,8 @@ pub struct Launch {
     pub folder: PathBuf,
     /// What `jack --version` printed.
     pub version: String,
+    /// Whether this Jack takes one end of a line to the daemon, see `bridge.rs`. The arguments don't have it.
+    pub bridge: bool,
     /// For the log on this Mac only: these lines name the user's MCP servers.
     pub warnings: Vec<String>,
 }
@@ -113,6 +119,11 @@ pub(crate) fn missing_model_settings(env: &[(OsString, OsString)]) -> Vec<&'stat
             .any(|(k, v)| k == name && !v.to_string_lossy().trim().is_empty())
     };
     MODEL.into_iter().filter(|name| !set(name)).collect()
+}
+
+/// The option with which Jack gets its end of the line.
+pub(crate) fn bridge_option(descriptor: impl fmt::Display) -> [OsString; 2] {
+    ["--bridge-fd".into(), descriptor.to_string().into()]
 }
 
 /// Asks Jack for its version and nothing else: no update, and no settings of a project.
@@ -248,11 +259,6 @@ pub(crate) fn prepare_with(
         contains(&hooks, &hook),
         "Jack does not load Jack Pilot's guard in this folder; is it in .jack/exclude-plugins?"
     );
-    let (status, servers) = jack(&["--dump-mcp".as_ref(), "--json".as_ref()])?;
-    let warnings = match serde_json::from_slice::<Vec<Value>>(&servers) {
-        Ok(servers) if status.success() => unstartable(&servers, path.as_ref(), &folder),
-        _ => vec!["Jack could not list its MCP servers".into()],
-    };
 
     let mut args: Vec<OsString> = [
         "--print",
@@ -277,6 +283,19 @@ pub(crate) fn prepare_with(
     };
     args.extend([flag.into(), id.to_string().into()]);
 
+    let asked = bridge_option(NOT_OPEN);
+    let asked: Vec<&OsStr> = asked.iter().chain(&args).map(OsString::as_ref).collect();
+    let mut command = here(request.jack.as_os_str(), &asked);
+    model.apply(&mut command);
+    let bridge = knows_bridge(run(command, b"", BRIDGE_TIME_LIMIT, Stdio::piped()));
+
+    let (status, servers) = jack(&["--dump-mcp".as_ref(), "--json".as_ref()])?;
+    let mut warnings = match serde_json::from_slice::<Vec<Value>>(&servers) {
+        Ok(servers) if status.success() => unstartable(&servers, path.as_ref(), &folder),
+        _ => vec!["Jack could not list its MCP servers".into()],
+    };
+    warnings.extend(bridge.as_ref().err().cloned());
+
     Ok(Launch {
         program: request.jack.into(),
         args,
@@ -284,8 +303,38 @@ pub(crate) fn prepare_with(
         env_remove,
         folder,
         version: String::from_utf8_lossy(&version).trim().into(),
+        bridge: bridge.unwrap_or(false),
         warnings,
     })
+}
+
+/// Whether Jack takes one end of a line, from its answer to an end that is not there. With that no session
+/// starts, whether Jack knows the option or not. The version would not tell: Jack can be built without it.
+///
+/// An error is an answer that nobody expects. Then it gets no line, and the log on this Mac says why.
+fn knows_bridge(answer: Result<Output>) -> Result<bool, String> {
+    let what = "Jack did not say whether it takes a private line, so it gets none";
+    let output = answer.map_err(|e| format!("{what}: {e:#}"))?;
+    let said = String::from_utf8_lossy(&output.stderr);
+    let says = |line: String| said.lines().any(|l| l.trim() == line);
+    if output.status.code() == Some(1) {
+        if says(format!(
+            "error: --bridge-fd: descriptor {NOT_OPEN} is not open"
+        )) {
+            return Ok(true);
+        }
+        if says("error: unknown option '--bridge-fd'".into()) {
+            return Ok(false);
+        }
+    }
+    let said = version::shown(&said);
+    Err(format!("{what} ({}): {said}", output.status))
+}
+
+/// Whether a Jack that ended at once has refused the option after all. `said` is its standard error.
+pub(crate) fn refuses_bridge(said: &str) -> bool {
+    let mut lines = said.lines().map(str::trim);
+    lines.any(|line| line.starts_with("error: ") && line.contains("--bridge-fd"))
 }
 
 /// The git a session would use, unless the session could replace it.
@@ -452,6 +501,25 @@ fn unstartable(servers: &[Value], path: Option<&OsString>, folder: &Path) -> Vec
         .collect()
 }
 
+/// Lets a new process have none of the daemon's open files but its first three. **Every program that the
+/// running daemon starts goes through here.**
+///
+/// macOS cannot open a pipe or a socketpair, or accept a connection, and mark it close-on-exec in one step.
+/// In between, another thread may start a program, and that would get it: a phone's connection, the input of
+/// a session, or the daemon's end of a line to Jack, with which it could answer every request.
+pub(crate) fn keep_files_away(command: &mut Command) {
+    // SAFETY: the closure makes only system calls that are allowed between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            // Marked and not closed: one of them reports a failed start.
+            for fd in 3..libc::getdtablesize() {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Runs a short command in its own process group, which is gone when this returns. What it writes to
 /// `stderr` is in the output if that is a pipe.
 pub(super) fn run(
@@ -472,6 +540,7 @@ pub(crate) fn run_keeping(
     most: u64,
 ) -> Result<Output> {
     let program = command.get_program().to_string_lossy().into_owned();
+    keep_files_away(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -536,6 +605,35 @@ mod tests {
     /// The most that git may add to a start, whatever it does. A client waits 120 s for a session, and Jack
     /// can need 75 of them for its first message.
     const MOST: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn bridge_only_the_two_known_answers_count() {
+        let answer = |code: i32, stderr: &str| {
+            knows_bridge(Ok(Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            }))
+        };
+        let (yes, no) = (
+            "error: --bridge-fd: descriptor 99 is not open\n",
+            "error: unknown option '--bridge-fd'\n",
+        );
+        assert_eq!(answer(1, yes), Ok(true));
+        assert_eq!(answer(1, no), Ok(false));
+        for (code, said) in [
+            (0, yes),
+            (2, no),
+            (1, ""),
+            (1, "error: --bridge-fd: descriptor 9 is not open"),
+            (1, "error: unknown option '--name'"),
+        ] {
+            let why = answer(code, said).unwrap_err();
+            assert!(why.contains("so it gets none"), "{why}");
+        }
+        let late = knows_bridge(Err(anyhow::anyhow!("jack {TOO_LATE}"))).unwrap_err();
+        assert!(late.ends_with(&format!("jack {TOO_LATE}")), "{late}");
+    }
 
     /// Checks a guard that works, with a git that needs `first` for its first question and `later` for each
     /// other one. The guard asks `questions` when a new file is written in the project, and nothing for the other
