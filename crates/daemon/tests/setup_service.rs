@@ -107,14 +107,19 @@ fn assert_no_value(what: &str, mac: &Mac, but_in: &[&Path]) {
 
 /// An agent that was there before, with a key in it, as somebody could have made it by hand.
 fn other_agent(mac: &Mac) -> String {
+    let state = mac.root.join("older/state");
+    std::fs::create_dir_all(&state).unwrap();
+    private_state(&state);
+    std::fs::write(mac.root.join("older/listening"), "[]").unwrap();
+    other_agent_on(mac, state)
+}
+
+fn other_agent_on(mac: &Mac, state: PathBuf) -> String {
     let program = mac.root.join("older-jack-pilot");
     common::service::program(&program, Some(STAND_IN));
     let mut agent = mac.agent();
     agent.program = program;
-    agent.state = mac.root.join("older/state");
-    std::fs::create_dir_all(&agent.state).unwrap();
-    private_state(&agent.state);
-    std::fs::write(mac.root.join("older/listening"), "[]").unwrap();
+    agent.state = state;
     agent.path = mac.root.join("tools").into();
     agent.extra_env = vec![("JACK_API_KEY".into(), KEY.into())];
     agent.install().unwrap();
@@ -549,7 +554,8 @@ const FOLDERS_TOO: &[(&str, &str)] = &[
 
 fn projects(mac: &Mac) -> usize {
     let config = read(&mac.folders.state.join("config.json"));
-    let config: Value = serde_json::from_str(&config).unwrap();
+    // It is not there before the first change.
+    let config: Value = serde_json::from_str(&config).unwrap_or_default();
     config["projects"].as_array().map_or(0, Vec::len)
 }
 
@@ -812,7 +818,10 @@ fn setup_service_starts_an_agent_that_was_left_stopped() {
     ]);
     mac.world.borrow_mut().stop_at = Some("before the change of config.json".into());
     assert_eq!(mac.go_with(false, steps()), Ended::Stopped);
-    mac.says(&["until you log in again or run the setup again"]);
+    mac.says(&[
+        "the daemon stays off until you log in again. If you run `jack-pilot setup",
+        "again, it starts the daemon, or says how you can.",
+    ]);
     assert_eq!(mac.agent().status().unwrap(), Status::NotLoaded);
 
     // The folder is not wanted any more, so the steps before have nothing to change.
@@ -1092,4 +1101,256 @@ fn setup_service_undo_removes_what_was_half_written() {
     for name in kept {
         assert!(state.join(name).exists(), "{name}");
     }
+}
+
+/// What an undo says of a daemon that a stopped setup left off, and of one that somebody may want off.
+const LEFT_OFF: &str = "An earlier run of the setup was stopped while it had the daemon off.";
+const STARTED: &str = "The daemon was started again.";
+const IS_OFF: &str = "The daemon is off";
+const HOW: &str = "To start it, log in again or run this:";
+
+/// Keeps an agent that the setup can't tell from one of somebody else.
+const UNDO_WITH_A_NO: &[(&str, &str)] = &[
+    ("all the same?", "n"),
+    ("Delete this copy", "n"),
+    (DELETE, "y"),
+];
+const WITH_THE_FOLDERS: &[(&str, &str)] = &[
+    ("Their numbers", "1"),
+    ("Full path of a folder", ""),
+    ("Change this list", "n"),
+    ("all the same?", "y"),
+    (KEEP, "y"),
+    (DO_IT, "y"),
+    (DELETE, "y"),
+];
+
+fn note(mac: &Mac) -> PathBuf {
+    mac.folders.state.join("setup-stopped.json")
+}
+
+fn status(mac: &Mac) -> Status {
+    mac.agent().status().unwrap()
+}
+
+/// Ends a run or an undo at this point, where the daemon is off.
+fn stops_at(mac: &Mac, undoing: bool, point: &str) {
+    mac.answers(WITH_THE_FOLDERS);
+    mac.world.borrow_mut().stop_at = Some(point.into());
+    let ended = mac.go_with(undoing, with_folders(mac));
+    assert_eq!(ended, Ended::Stopped, "{point}: {}", mac.said());
+    assert_eq!(status(mac), Status::NotLoaded, "{point}");
+    assert_eq!(mode_of(&note(mac)), 0o600, "{point}");
+    assert_not_in(point, &read(&note(mac)));
+}
+
+/// A Mac with an older agent on the state folder of the setup, and the text of its plist.
+fn with_an_older_agent() -> (Mac, String) {
+    let mut mac = Mac::new();
+    Launchd::waits_for_the_daemon(&mac.root.join("tools"));
+    let old = other_agent_on(&mac, mac.folders.state.clone());
+    mac.assert_answers();
+    mac.set_env(&ALL);
+    (mac, old)
+}
+
+/// Stops the setup or its undo there, and then undoes it, with a yes or a no to the question about the agent.
+fn undoes_after_a_stop((undoing, point, asks): (bool, &str, bool), no: bool) {
+    let (mac, old) = with_an_older_agent();
+    if undoing {
+        mac.answers(WITH_THE_FOLDERS);
+        assert_eq!(mac.go_with(false, with_folders(&mac)), Ended::Well);
+    }
+    stops_at(&mac, undoing, point);
+    if no {
+        mac.answers(UNDO_WITH_A_NO);
+    }
+    assert_eq!(mac.go_with(true, with_folders(&mac)), Ended::Well);
+    let said = mac.said();
+    assert_eq!(mac.asked("all the same?"), asks, "{point}: {said}");
+    assert!(!said.contains(IS_OFF), "{point}: {said}");
+    mac.assert_answers();
+    assert_eq!(read(&mac.plist()), old, "{point}");
+    assert!(!note(&mac).exists(), "{point}");
+    // Or the undo of the agent started it already.
+    let by_the_note = no && asks || point.contains("config.json");
+    assert!(
+        !by_the_note || said.contains(LEFT_OFF) && said.contains(STARTED),
+        "{point}: {said}"
+    );
+    assert_no_value(point, &mac, &[&mac.plist(), &kept_plist(&mac)]);
+    if !(no && asks) {
+        assert_all_undone(&mac);
+    }
+}
+
+#[test]
+fn setup_undo_starts_a_daemon_that_a_stopped_setup_left_off() {
+    // Whether the undo is what is stopped, where, and whether the undo after it is asked about the agent.
+    let stops = [
+        (false, "before the change of config.json", false),
+        (false, "after the change of config.json", false),
+        (false, "before the model settings are saved", false),
+        (false, "after the stop of the older agent", true),
+        (false, "after the write of the new plist", false),
+        (true, "after the stop of the agent", false),
+        (true, "before the old agent is started", true),
+        (true, "before the change of config.json", false),
+    ];
+    std::thread::scope(|scope| {
+        for part in stops.chunks(2) {
+            scope.spawn(move || {
+                for stop in part {
+                    undoes_after_a_stop(*stop, false);
+                    undoes_after_a_stop(*stop, true);
+                }
+            });
+        }
+    });
+
+    // Without a record there is nothing to undo, and the daemon is off all the same.
+    let (mac, old) = with_an_older_agent();
+    stops_at(&mac, false, "before the change of config.json");
+    std::fs::remove_file(mac.folders.state.join("setup.json")).unwrap();
+    mac.answers(&[]);
+    assert_eq!(mac.go_with(true, with_folders(&mac)), Ended::Well);
+    mac.says(&[LEFT_OFF, STARTED]);
+    mac.assert_answers();
+    assert_eq!(read(&mac.plist()), old);
+    assert!(!note(&mac).exists());
+
+    // While the program of the agent is replaced.
+    for point in [
+        "after the stop of the older program",
+        "after the change of the program",
+    ] {
+        let mac = Mac::installed();
+        Launchd::waits_for_the_daemon(&mac.root.join("tools"));
+        std::fs::write(&mac.source, format!("{STAND_IN}# newer\n")).unwrap();
+        mac.answers(ANYTHING);
+        mac.world.borrow_mut().stop_at = Some(point.into());
+        assert_eq!(mac.go(false), Ended::Stopped);
+        assert_eq!(status(&mac), Status::NotLoaded, "{point}");
+        std::fs::remove_file(mac.folders.state.join("setup.json")).unwrap();
+        assert_eq!(mac.go(true), Ended::Well);
+        mac.says(&[LEFT_OFF, STARTED]);
+        mac.assert_answers();
+        assert!(!note(&mac).exists());
+    }
+
+    // It can't be started: that is said, with the command.
+    let (mac, _) = with_an_older_agent();
+    stops_at(&mac, false, "before the change of config.json");
+    mac.arrange(&[("bootstrap-1", "exit 5")]);
+    assert_eq!(mac.go_with(true, with_folders(&mac)), Ended::Well);
+    mac.says(&[
+        LEFT_OFF,
+        "It could not be started again",
+        HOW,
+        " bootstrap ",
+    ]);
+    assert!(!mac
+        .said()
+        .contains("Nothing that the setup changed is left"));
+    mac.arrange(&[]);
+    assert_eq!(mac.go_with(true, with_folders(&mac)), Ended::Well);
+    mac.says(&[LEFT_OFF, STARTED]);
+    mac.assert_answers();
+}
+
+fn kept_plist(mac: &Mac) -> PathBuf {
+    mac.folders.state.join("setup-agent-1.plist")
+}
+
+#[test]
+fn setup_undo_starts_no_daemon_that_somebody_else_turned_off() {
+    let undo = |mac: &Mac| {
+        mac.answers(WITH_THE_FOLDERS);
+        assert_eq!(mac.go_with(true, with_folders(mac)), Ended::Well);
+    };
+    // The undo says that it is off and how to start it, and starts nothing.
+    let stays_off = |mac: &Mac, why: &str| {
+        let starts = mac.starts().len();
+        undo(mac);
+        mac.says(&[IS_OFF, why, HOW, " bootstrap "]);
+        let said = mac.said();
+        assert!(!said.contains(STARTED), "{why}: {said}");
+        assert_eq!(status(mac), Status::NotLoaded, "{why}");
+        assert_eq!(mac.starts().len(), starts, "{why}");
+        assert_all_undone(mac);
+    };
+    let stopped = || {
+        let (mac, _) = with_an_older_agent();
+        stops_at(&mac, false, "before the change of config.json");
+        mac
+    };
+
+    // The setup never stopped it.
+    let (mac, _) = with_an_older_agent();
+    mac.agent().stop().unwrap();
+    for _ in 0..2 {
+        stays_off(&mac, "and the setup does not know why");
+    }
+
+    // The note is of another start of the Mac.
+    let mac = stopped();
+    mac.world.borrow_mut().boot = "0000AAAA-0000-0000-0000-000000000002\n";
+    stays_off(&mac, "but this Mac was started again after that");
+    assert!(!note(&mac).exists());
+
+    // The daemon ran again, and then somebody turned it off.
+    let mac = stopped();
+    mac.agent().start().unwrap();
+    mac.assert_answers();
+    mac.agent().stop().unwrap();
+    stays_off(&mac, "but the daemon ran again after that");
+    assert!(!note(&mac).exists());
+
+    // The setup was stopped before it had turned it off.
+    let (mac, _) = with_an_older_agent();
+    mac.answers(WITH_THE_FOLDERS);
+    let written = format!("after the sync of {}", note(&mac).display());
+    mac.world.borrow_mut().stop_at = Some(written);
+    assert_eq!(mac.go_with(false, with_folders(&mac)), Ended::Stopped);
+    mac.assert_answers();
+    mac.agent().stop().unwrap();
+    for _ in 0..2 {
+        stays_off(&mac, "it was stopped before the daemon had ended");
+        assert!(!mac
+            .said()
+            .contains("Nothing that the setup changed is left"));
+    }
+
+    // The Mac doesn't say which start it is, before or now.
+    let mac = stopped();
+    mac.world.borrow_mut().boot = "";
+    stays_off(&mac, "this Mac does not say whether it was started again");
+
+    // A note that nobody can read keeps the undo from nothing.
+    let mac = stopped();
+    std::fs::write(note(&mac), "{").unwrap();
+    stays_off(&mac, "the note about it can't be used");
+
+    // Beside a daemon that runs, the note only goes.
+    let mac = stopped();
+    mac.agent().start().unwrap();
+    mac.assert_answers();
+    std::fs::remove_file(mac.folders.state.join("setup.json")).unwrap();
+    let starts = mac.starts().len();
+    undo(&mac);
+    assert!(!mac.said().contains("daemon"), "{}", mac.said());
+    assert_eq!(mac.starts().len(), starts);
+    assert!(matches!(status(&mac), Status::Running { .. }));
+    assert!(!note(&mac).exists());
+
+    // And with an agent that the undo removes.
+    let mac = Mac::installed();
+    Launchd::waits_for_the_daemon(&mac.root.join("tools"));
+    stops_at(&mac, false, "before the change of config.json");
+    let starts = mac.starts().len();
+    undo(&mac);
+    assert_eq!(status(&mac), Status::NotInstalled);
+    assert_eq!(mac.starts().len(), starts);
+    assert!(!note(&mac).exists());
+    assert!(!mac.said().contains(LEFT_OFF), "{}", mac.said());
 }

@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::fs::Permissions;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -47,18 +48,25 @@ pub const ENDS: &str = "#!/bin/sh\nexit 1\n";
 pub const HANGS: &str = "#!/bin/sh\nexec /bin/sleep 600\n";
 /// The pretend `launchctl`. What it knows is in files beside it, and [`Launchd`] runs the process.
 pub const LAUNCHCTL: &str = r#"#!/bin/sh
-cd "$(/usr/bin/dirname "$0")" || exit 99
+cd "${0%/*}" || exit 99
 echo "$1" >>calls
 /usr/bin/env >>env
 echo "$@" >>env
-n=$(/usr/bin/grep -c "^$1\$" calls)
 # What the test wants to happen at the n-th call.
-[ -e "at-$1-$n" ] && . "./at-$1-$n"
+for at in "at-$1-"*; do
+  [ -e "$at" ] || break
+  n=$(/usr/bin/grep -c "^$1\$" calls)
+  [ "$at" = "at-$1-$n" ] && . "./$at" && break
+done
 case $1 in
 print)
-  [ "$(/bin/cat loaded 2>/dev/null)" = "$2" ] || exit 113
+  { read -r has <loaded; } 2>/dev/null
+  [ "$has" = "$2" ] || exit 113
   [ -e answer ] && exec /bin/cat answer
-  if pid=$(/bin/cat pid 2>/dev/null); then
+  pid=
+  # Its file has no end of line.
+  { read -r pid <pid; } 2>/dev/null
+  if [ -n "$pid" ]; then
     printf '\tstate = running\n\tpid = %s\n' "$pid"
   else
     printf '\tstate = spawn scheduled\n'
@@ -66,10 +74,19 @@ print)
 bootstrap)
   [ -e loaded ] && exit 5
   echo "$3" >plist
-  echo "$2/$(/usr/bin/basename "$3" .plist)" >loaded
+  name=${3##*/}
+  echo "$2/${name%.plist}" >loaded
   : >start ;;
 kickstart) [ -e pid ] || : >start ;;
 bootout) /bin/rm -f start loaded ;;
+esac
+# See `Launchd::waits_for_the_daemon`.
+case $1 in bootstrap | kickstart)
+  n=0
+  while [ -e waits ] && [ ! -e answers ] && [ $n -lt 1000 ]; do
+    /bin/sleep 0.01
+    n=$((n + 1))
+  done ;;
 esac
 "#;
 pub fn mode(path: &Path, mode: u32) {
@@ -122,6 +139,24 @@ pub fn start_to_stay(command: &mut Command) -> std::io::Result<Running> {
     command.spawn().map(Running)
 }
 
+/// A script by the program in its first line, as the system does it too. But then macOS doesn't check the file
+/// first, which takes longer than most tests.
+fn as_the_system_starts(program: &str) -> Command {
+    let bytes = std::fs::read(program).unwrap_or_default();
+    let may_run =
+        std::fs::metadata(program).is_ok_and(|meta| meta.permissions().mode() & 0o100 != 0);
+    let first = bytes.split(|byte| *byte == b'\n').next().unwrap();
+    let by = first.strip_prefix(b"#!").filter(|_| may_run);
+    match by.and_then(|by| std::str::from_utf8(by).ok()) {
+        Some(by) if !by.contains(' ') => {
+            let mut command = Command::new(by);
+            command.arg(program);
+            command
+        }
+        _ => Command::new(program),
+    }
+}
+
 /// What launchd was told to start with the files in `dir`. `None` if the plist names no arguments.
 ///
 /// The program really runs. So the test fails if it is not in the folder of the test, which is the one around
@@ -153,7 +188,7 @@ fn told_to_start(dir: &Path) -> Option<Command> {
         "a test may not start {program} with the home folder {}",
         home.display()
     );
-    let mut command = Command::new(program);
+    let mut command = as_the_system_starts(program);
     command.args(arguments).env("HOME", home);
     Some(command)
 }
@@ -163,18 +198,23 @@ pub fn pretend_launchd(dir: &Path, done: &AtomicBool) {
     let there = |name: &str| dir.join(name).exists();
     let gone = |name: &str| drop(std::fs::remove_file(dir.join(name)));
     let mut runs: Option<Running> = None;
+    let mut socket = PathBuf::new();
     while !done.load(Ordering::SeqCst) {
         let ended = runs
             .as_mut()
             .is_some_and(|child| child.0.try_wait().unwrap().is_some());
         if ended || !there("loaded") {
-            // Nobody may read the number of a process that has ended.
+            // Nobody may read the number of a process that has ended, or that it answers.
+            gone("answers");
             gone("pid");
             runs = None;
         }
         if runs.is_none() && there("start") {
             gone("start");
             if let Some(mut command) = told_to_start(dir) {
+                let state = command.get_args().skip_while(|arg| *arg != "--state");
+                let state = state.map(PathBuf::from).nth(1).unwrap_or_default();
+                socket = state.join("admin.sock");
                 command
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -185,6 +225,13 @@ pub fn pretend_launchd(dir: &Path, done: &AtomicBool) {
                     runs = Some(child);
                 }
             }
+        }
+        if runs.is_some()
+            && there("waits")
+            && !there("answers")
+            && UnixStream::connect(&socket).is_ok()
+        {
+            std::fs::write(dir.join("answers"), "").unwrap();
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -204,6 +251,18 @@ impl Launchd {
     /// `dir` gets the pretend `launchctl`.
     pub fn start(dir: &Path) -> Self {
         program(&dir.join("launchctl"), Some(LAUNCHCTL));
+        Self::beside(dir)
+    }
+
+    /// From now on, `launchctl` returns from each start in `dir` only when the daemon answers, and so has the lock of
+    /// its state folder. Without that, the setup sometimes takes the folder of a daemon that was just started, and
+    /// then it doesn't stop it. Not for a program that never answers.
+    pub fn waits_for_the_daemon(dir: &Path) {
+        std::fs::write(dir.join("waits"), "").unwrap();
+    }
+
+    /// `dir` has the pretend `launchctl` already.
+    pub fn beside(dir: &Path) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let thread = {
             let (dir, done) = (dir.to_path_buf(), done.clone());
@@ -263,7 +322,7 @@ while True:
     client.close()
 "#;
 /// Notes what is in the folder when it is asked, and sets the mark as the real one does.
-const TMUTIL: &str = r#"#!/bin/sh
+pub const TMUTIL: &str = r#"#!/bin/sh
 here=${0%/*}
 echo "$@" >>"$here/tmutil-asked"
 /bin/ls -A "$2" >>"$here/tmutil-saw"
@@ -310,6 +369,8 @@ pub struct World {
     /// Whether the others are really asked.
     pub connects: bool,
     pub firewall: &'static str,
+    /// In which run of the system this Mac is. Empty if it doesn't say so.
+    pub boot: &'static str,
     /// What happens at the first point with this name.
     pub meanwhile: Option<(String, Hook)>,
     /// Pairs a device with the daemon of the test. Without it nothing may ask for that.
@@ -360,6 +421,11 @@ impl Outside for Terminal {
             "sw_vers" => "26.1\n",
             "fdesetup" => "FileVault is On.\n",
             "socketfilterfw" => self.0.borrow().firewall,
+            "sysctl" => {
+                let args: Vec<_> = command.get_args().collect();
+                assert_eq!(args, ["-n", "kern.bootsessionuuid"]);
+                self.0.borrow().boot
+            }
             other => panic!("{other}"),
         };
         Ok(Output {
@@ -467,7 +533,10 @@ impl Wizard {
             source,
             tmutil,
             env: Vec::new(),
-            world: Rc::default(),
+            world: Rc::new(RefCell::new(World {
+                boot: "0000AAAA-0000-0000-0000-000000000001\n",
+                ..World::default()
+            })),
         }
     }
 

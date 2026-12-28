@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 
+use super::place::state_option;
+use super::stopped::Stopped;
 use super::{service, tell, Place};
 use crate::admin;
 use crate::service::launchd::{process_behind, Agent, Status};
@@ -70,6 +72,7 @@ struct Told {
     agent: Agent,
     /// Whether it did. After an error it may have stopped or not.
     stopped: bool,
+    note: Stopped,
 }
 
 /// Changes `config.json` with `edit`, if the result is valid, as [`while_stopped`] does it.
@@ -97,11 +100,18 @@ pub(super) fn while_stopped(
     let mut told = None;
     let changed = take(place, &mut told).and_then(|state| change(place, state));
     // The folder is not locked any more.
-    let Some(Told { agent, stopped }) = told else {
+    let Some(Told {
+        agent,
+        stopped,
+        note,
+    }) = told
+    else {
         return changed;
     };
     // Also if it may not have stopped: it does nothing to one that runs.
-    match (changed, place.start_agent(&agent)) {
+    let started = place.start_agent(&agent);
+    note.over(place);
+    match (changed, started) {
         (changed, Ok(())) => {
             let said = tell(
                 place,
@@ -141,17 +151,31 @@ fn take(place: &mut Place, told: &mut Option<Told>) -> Result<State> {
         }
         match agent_here(place)? {
             Some((agent, Status::Running { .. } | Status::Unknown)) if told.is_none() => {
+                let options = state_option(&place.folders);
+                // With the command, because an undo comes here too, and running that again may start nothing.
                 tell(
                     place,
-                    "Stopping the daemon. If you end the setup before it says that the daemon was started \
-                     again, the daemon stays off until you log in again or run the setup again.",
+                    &format!(
+                        "Stopping the daemon. If you end the setup before it says that the daemon was started \
+                         again, the daemon stays off until you log in again. If you run \
+                         `jack-pilot setup{options}` again, it starts the daemon, or says how you can."
+                    ),
                 )?;
+                let named = !agent.state.as_os_str().is_empty();
+                let state = if named {
+                    &agent.state
+                } else {
+                    &place.folders.state
+                };
+                let note = Stopped::note(place, Some(&state.clone()))?;
                 let told = told.insert(Told {
                     agent,
                     stopped: false,
+                    note,
                 });
                 place.stop_agent(&told.agent)?;
                 told.stopped = true;
+                told.note.has_ended(place);
             }
             None if looks < LOOKS_FOR_ANSWER && may_be_starting(place) => {
                 looks += 1;

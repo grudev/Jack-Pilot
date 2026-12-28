@@ -236,6 +236,11 @@ impl Agent {
     /// Writes the plist and starts the agent. An agent that is there is stopped first. If the new one cannot
     /// be started, the old plist comes back, and the old agent too if launchd had it.
     pub fn install(&self) -> Result<()> {
+        self.install_with(&mut |_| ())
+    }
+
+    /// [`Self::install`], and calls `off` whenever the daemon is off for a moment, with what has just been done.
+    pub(crate) fn install_with(&self, off: &mut dyn FnMut(&str)) -> Result<()> {
         // Everything that can be refused is checked while an older daemon still runs.
         check_program(&self.program)?;
         refuse_bad_place(&self.program, &home()?)?;
@@ -246,8 +251,10 @@ impl Agent {
 
         let taken = (|| {
             self.stop()?;
+            off("after the stop of the older agent");
             prepare_state(&self.state)?;
             write_plist(&self.folder, &path, plist.as_bytes())?;
+            off("after the write of the new plist");
             self.start()
         })();
         let Err(why) = taken else {
@@ -256,6 +263,7 @@ impl Agent {
         // Each step also if the one before it failed: without a start there is no daemon at all.
         let stopped = self.stop();
         let restored = self.restore_plist(old.as_deref());
+        off("after the return of the old plist");
         let started = match before {
             None => Ok(()),
             Some(Process::Runs(_)) => self.start().and_then(|()| self.has_process(AGAIN_TIME)),
@@ -424,8 +432,17 @@ impl Agent {
         self.replace_program_within(new, REPLACE_TIME)
     }
 
+    /// [`Self::replace_program`] with `off` as for [`Self::install_with`].
+    pub(crate) fn replace_program_with(&self, new: &Path, off: &mut dyn FnMut(&str)) -> Result<()> {
+        self.replace(new, REPLACE_TIME, off)
+    }
+
     /// [`Self::replace_program`] with another time for the new program to answer.
     pub fn replace_program_within(&self, new: &Path, limit: Duration) -> Result<()> {
+        self.replace(new, limit, &mut |_| ())
+    }
+
+    fn replace(&self, new: &Path, limit: Duration, off: &mut dyn FnMut(&str)) -> Result<()> {
         let installed = self.installed_and_named()?;
         ensure!(
             installed.program == self.program && installed.state == self.state,
@@ -468,6 +485,7 @@ impl Agent {
         let mut changed = false;
         let taken = (|| {
             self.stop()?;
+            off("after the stop of the older program");
             // It would answer in place of the new one.
             ensure!(
                 !admin::daemon_answers(&self.state, Duration::from_secs(2)),
@@ -480,6 +498,7 @@ impl Agent {
                 .context("cannot put the new program in place")?;
             changed = true;
             sync_folder(&self.program)?;
+            off("after the change of the program");
             self.start()?;
             self.check(limit)
         })();
@@ -502,6 +521,7 @@ impl Agent {
         } else {
             Ok(())
         };
+        off("after the return of the old program");
         let answers = self.start().and_then(|()| self.check(REPLACE_TIME));
         // Without the first two it can be the new one that answers.
         let Err(e) = all_of([stopped, restored, answers]) else {
@@ -615,6 +635,27 @@ impl Agent {
     /// The `PATH` in the plist that is there now.
     pub(crate) fn path_now(&self) -> Result<Option<String>> {
         self.extract(&self.plist_path()?, "EnvironmentVariables.PATH")
+    }
+
+    /// Whether all that the installed agent prints goes to its log in this state folder, as in each plist of this
+    /// file. The daemon prints a line at each start.
+    pub(crate) fn logs_in(&self, state: &Path) -> Result<bool> {
+        let (plist, log) = (self.plist_path()?, state.join(LOG));
+        for key in ["StandardOutPath", "StandardErrorPath"] {
+            if self.extract(&plist, key)?.map(PathBuf::from).as_ref() != Some(&log) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The command with which a person can load the installed agent.
+    pub(crate) fn command_to_start(&self) -> Result<Command> {
+        let plist = self.plist_path()?;
+        let mut command = Command::new(&self.launchctl);
+        command.args(["bootstrap", &domain(self.session_of(&plist)?)]);
+        command.arg(plist);
+        Ok(command)
     }
 
     pub(crate) fn plist_path(&self) -> Result<PathBuf> {

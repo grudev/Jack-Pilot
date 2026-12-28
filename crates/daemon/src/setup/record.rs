@@ -15,6 +15,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::place::Place;
+use super::stopped;
 use crate::admin::printable;
 use crate::state;
 
@@ -219,8 +220,9 @@ impl Record {
             return Ok(None);
         };
         let path = folder.join(FILE);
-        // A record counts also if somebody deleted the lock beside it.
-        let create = create || path.symlink_metadata().is_ok();
+        // What a wizard wrote counts also if somebody deleted the lock beside it.
+        let wrote = |name| folder.join(name).symlink_metadata().is_ok();
+        let create = create || wrote(FILE) || wrote(stopped::FILE);
         let Some(lock) = Lock::take(&folder, create)? else {
             return Ok(None);
         };
@@ -303,8 +305,13 @@ fn remove_leftovers(place: &mut Place, folder: &Path) -> Result<()> {
         let entry = entry.with_context(read)?;
         // As `write_private` names them.
         let ours = entry.file_name().to_str().is_some_and(|name| {
-            let pid = name.strip_prefix("setup.tmp");
-            pid.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            let (stem, pid) = name.split_once(".tmp").unzip();
+            let ours = stem.is_some_and(|stem| {
+                let mut files = [FILE, stopped::FILE].into_iter();
+                files.any(|file| file.strip_suffix(".json") == Some(stem))
+            });
+            ours && pid
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
         });
         if ours && entry.file_type()?.is_file() {
             place.remove_file(&entry.path())?;

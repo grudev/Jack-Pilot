@@ -15,6 +15,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use super::files::{exists, put, read, sync, Rights};
 use super::LIMIT;
+use crate::setup::place::shown;
 use crate::setup::{tell, Folders, Place};
 
 const LABEL: &str = "dev.jackpilot.ssh-way-back";
@@ -392,6 +393,91 @@ pub fn take_out(place: &mut Place) -> Result<()> {
     place.sudo(&rm, &args.collect::<Vec<_>>())?;
     ensure!(!is_installed(place)?, "the way back is still there");
     Ok(())
+}
+
+/// Tells the person which files of a way back are there after an undo, and how to delete them. Returns what to call
+/// them, or nothing if there are none.
+///
+/// Each way back has the same names. So a command that somebody keeps for later could take the next one away while
+/// its change waits. It is only shown if nothing can wait now, and nothing here runs it.
+pub fn name_what_is_left(place: &mut Place, conf: PathBuf) -> Result<Vec<String>> {
+    let files = Files::of(&place.folders);
+    let mut there = Vec::new();
+    for path in files.all() {
+        if exists(path)? {
+            there.push(path.clone());
+        }
+    }
+    // With something else in it, it isn't only ours.
+    let only_ours = std::fs::read_dir(&files.folder).map(|mut entries| {
+        entries.all(|entry| entry.is_ok_and(|entry| there.contains(&entry.path())))
+    });
+    if exists(&files.folder)? && only_ours.unwrap_or(true) {
+        there.push(files.folder.clone());
+    }
+    if there.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let loaded = is_loaded(place);
+    if matches!(loaded, Ok(true)) {
+        tell(
+            place,
+            "\nThe way back of SSH is still there, and it removes itself when macOS runs it.",
+        )?;
+        return Ok(vec!["way back of SSH, which removes itself".into()]);
+    }
+    tell(
+        place,
+        "\nThese files are left of a way back of SSH, and only an administrator can delete them:",
+    )?;
+    for path in &there {
+        place.say(&format!("  {}", path.display()))?;
+    }
+    let left = Ok(vec!["files of the way back of SSH".into()]);
+    if let Err(e) = loaded {
+        tell(
+            place,
+            &format!("The setup shows no command for that, because a change to SSH may still wait: {e:#}."),
+        )?;
+        return left;
+    }
+    let goes_by_itself = removes_itself(place)?;
+    // Without these two, nothing can wait. And then there may be no old file to compare with.
+    let is_old = read(&conf).and_then(|now| Ok(now == old(place)?));
+    if is_installed(place)? && !is_old.is_ok_and(|is_old| is_old) {
+        let what = if goes_by_itself {
+            "A restart of the Mac brings the old one back and removes these files."
+        } else {
+            "Look at that file first."
+        };
+        tell(
+            place,
+            &format!(
+                "The setup shows no command for that, because {} is not known to be the one from before the \
+                 change. {what}",
+                conf.display()
+            ),
+        )?;
+        return left;
+    }
+    tell(
+        place,
+        "Run this now, and not after another start of the setup: the files of a new way back have the same names, \
+         and without them a change to SSH would stay that nobody confirmed.",
+    )?;
+    let words = ["-d", "-f"].map(PathBuf::from).into_iter();
+    let words = words.chain(files.all().map(Clone::clone));
+    let words: Vec<_> = words.chain([files.folder.clone()]).collect();
+    let command = place.as_administrator(&place.programs.rm, &words);
+    place.say(&format!("  {}", shown(&command)))?;
+    if goes_by_itself {
+        tell(
+            place,
+            "Or restart the Mac: then macOS runs the way back, and it removes itself.",
+        )?;
+    }
+    left
 }
 
 fn is_loaded(place: &mut Place) -> Result<bool> {
