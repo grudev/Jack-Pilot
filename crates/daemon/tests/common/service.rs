@@ -290,11 +290,21 @@ impl Drop for Launchd {
 /// addresses that it names are in `listening` beside the state folder. In `starts` there, it notes for each
 /// start whether there were model settings.
 pub const STAND_IN: &str = r#"#!/usr/bin/python3
-import fcntl, json, os, socket, sys
+import fcntl, json, os, socket, sys, time
 state = sys.argv[3]
 beside = os.path.dirname(state)
 folder = os.open(state, os.O_RDONLY)
-fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+# It tries for as long as the real one: the setup can have the folder locked just now, and without KeepAlive
+# nothing starts this program again.
+until = time.monotonic() + 2
+while True:
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= until:
+            raise
+        time.sleep(0.05)
 path = os.path.join(state, "admin.sock")
 if os.path.exists(path):
     os.unlink(path)
