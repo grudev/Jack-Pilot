@@ -4,23 +4,12 @@
 
 mod common;
 
-use std::sync::Arc;
-
+use common::phone::{accepted, Phone};
 use common::*;
-use futures_util::{SinkExt, StreamExt};
-use jack_pilot_proto::tls::client_config;
-use jack_pilot_proto::Identity;
-use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::TlsConnector;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{client_async, WebSocketStream};
 
-/// What a session has in the log of the daemon, without what the daemon itself added: the text of Jack's
-/// answers, what it wanted to do, what became of that, and the ends of its turns.
+/// What a session has in the log of the daemon, without what the daemon itself added and without the requests:
+/// the text of Jack's answers, what it wanted to do, what became of that, and the ends of its turns.
 fn told(setup: &Setup, session: &str) -> Vec<String> {
     let tell = |frame: Value| {
         let msg = &frame["msg"];
@@ -36,7 +25,10 @@ fn told(setup: &Setup, session: &str) -> Vec<String> {
             other => panic!("{other}: {msg}"),
         }
     };
-    setup.log(session).into_iter().filter_map(tell).collect()
+    let log = setup.log(session).into_iter();
+    log.filter(|frame| frame["type"] == "frame")
+        .filter_map(tell)
+        .collect()
 }
 
 /// Gives Jack prompts, one after the other, and waits for the end of each turn.
@@ -63,7 +55,8 @@ fn args(jack: &Value) -> Vec<&str> {
 }
 
 const ENDED: &str = "the private line to the Jack of session ";
-const DENIED: &str = "denied by @daemon";
+/// By the device.
+const DENIED: &str = "denied by device Test terminal";
 const UNANSWERED: &str = "the permission prompt went unanswered";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -84,7 +77,15 @@ async fn bridge_each_message_is_in_the_log_once_and_in_order() {
     let mut setup = Setup::new(script).await;
     setup.pair();
     let session = setup.start_session("login-fix");
-    turns(&setup, &session, 2);
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    let command = phone.request(1).await;
+    assert_eq!(phone.decides(&command, "deny").await, accepted());
+    let question = phone.request(2).await;
+    assert_eq!(phone.chooses(&question, None).await, accepted());
+    phone.until_turns(1).await;
+    phone.says("Go on").await;
+    phone.until_turns(2).await;
 
     let mut expected: Vec<String> = vec!["init".into(), "one".into()];
     expected.extend((0..200).map(|n| format!("part {n}")));
@@ -225,7 +226,15 @@ async fn bridge_the_end_of_the_line_denies_and_the_session_goes_on() {
         let mut setup = Setup::new(script).await;
         setup.pair();
         let session = setup.start_session("login-fix");
-        turns(&setup, &session, 3);
+        let mut phone = Phone::follow(&setup, &session).await;
+        phone.says("Go on 0").await;
+        let request = phone.request(1).await;
+        assert_eq!(phone.decides(&request, "deny").await, accepted());
+        for turn in 1..3 {
+            phone.until_turns(turn).await;
+            phone.says(&format!("Go on {turn}")).await;
+        }
+        phone.until_turns(3).await;
         let expected = [
             "init",
             "wants Bash",
@@ -252,115 +261,6 @@ async fn bridge_the_end_of_the_line_denies_and_the_session_goes_on() {
         });
         assert_eq!(log.matches(ENDED).count(), 1, "{log}");
     }
-}
-
-/// A connection of the paired device, because the terminal client cannot interrupt.
-struct Phone {
-    socket: WebSocketStream<TlsStream<TcpStream>>,
-    /// All messages of the session that came.
-    frames: Vec<Value>,
-    asked: usize,
-}
-
-impl Phone {
-    /// Follows a session from its beginning.
-    async fn follow(setup: &Setup, session: &str) -> Self {
-        let key = Arc::new(Identity::load_or_create(&setup.client_dir()).unwrap());
-        let daemon = setup.daemon_identity().fingerprint;
-        let connect = async {
-            let config = client_config(&key, daemon).unwrap();
-            let tcp = TcpStream::connect(setup.daemon_addr()).await.unwrap();
-            let name = ServerName::try_from("jack-pilot").unwrap();
-            let tls = TlsConnector::from(config).connect(name, tcp).await.unwrap();
-            let request = format!("ws://jack-pilot/session/{session}");
-            client_async(request, tls).await.unwrap().0
-        };
-        let mut phone = Self {
-            socket: timeout(PATIENCE, connect).await.unwrap(),
-            frames: Vec::new(),
-            asked: 0,
-        };
-        let hello = json!({ "type": "hello", "proto": 1, "client": DEVICE });
-        phone.send(&hello).await;
-        assert_eq!(phone.next().await["type"], "ready");
-        phone
-    }
-
-    /// What a client gets that comes only now.
-    async fn follow_all(setup: &Setup, session: &str) -> Vec<Value> {
-        let mut late = Self::follow(setup, session).await;
-        let count = setup.log(session).len();
-        late.until(count, |_| true).await;
-        late.frames
-    }
-
-    async fn send(&mut self, message: &Value) {
-        let message = Message::text(message.to_string());
-        self.socket.send(message).await.unwrap();
-    }
-
-    async fn next(&mut self) -> Value {
-        let next = async {
-            loop {
-                match self.socket.next().await {
-                    Some(Ok(Message::Text(text))) => return serde_json::from_str(&text).unwrap(),
-                    Some(Ok(Message::Ping(_))) => {}
-                    other => panic!("expected a message, got {other:?}"),
-                }
-            }
-        };
-        timeout(PATIENCE, next).await.expect("no message came")
-    }
-
-    /// Sends a message with an id of its own, and returns the answer.
-    async fn ask(&mut self, mut message: Value) -> Value {
-        self.asked += 1;
-        let id = format!("m-{}", self.asked);
-        message["id"] = id.clone().into();
-        self.send(&message).await;
-        loop {
-            let mut answer = self.next().await;
-            if answer["type"] == "frame" {
-                self.frames.push(answer);
-                continue;
-            }
-            assert_eq!(answer["ref"], id, "{answer}");
-            answer.as_object_mut().unwrap().remove("ref");
-            return answer;
-        }
-    }
-
-    async fn says(&mut self, text: &str) {
-        let answer = self.ask(json!({ "type": "say", "text": text })).await;
-        assert_eq!(answer, accepted());
-    }
-
-    async fn interrupts(&mut self) -> Value {
-        self.ask(json!({ "type": "interrupt" })).await
-    }
-
-    /// Waits until so many messages of the session are like this.
-    async fn until(&mut self, count: usize, is: impl Fn(&Value) -> bool) {
-        while self.frames.iter().filter(|m| is(&m["msg"])).count() < count {
-            let frame = self.next().await;
-            assert_eq!(frame["type"], "frame", "{frame}");
-            self.frames.push(frame);
-        }
-    }
-
-    /// Waits for the text, which Jack says in the middle of a turn.
-    async fn until_said(&mut self, text: &str) {
-        self.until(1, |msg| msg["message"]["content"][0]["text"] == text)
-            .await;
-    }
-
-    async fn until_turns(&mut self, count: usize) {
-        self.until(count, |msg| msg["type"] == "result").await;
-    }
-}
-
-fn accepted() -> Value {
-    json!({ "type": "accepted" })
 }
 
 fn cannot(why: &str) -> Value {
@@ -419,7 +319,7 @@ async fn bridge_interrupt_stops_a_turn() {
 
     assert_eq!(phone.interrupts().await, accepted());
     // Only one came to Jack.
-    let stopped = json!({ "author": DEVICE, "stopped": true });
+    let stopped = json!({ "author": format!("device {DEVICE}"), "stopped": true });
     assert_eq!(interrupts(&setup, 1), [stopped]);
     setup.let_go("go");
     phone.until_turns(1).await;
@@ -468,7 +368,7 @@ async fn bridge_interrupt_without_a_turn_is_accepted() {
     phone.says("Two").await;
     phone.until_said("begun").await;
     assert_eq!(phone.interrupts().await, accepted());
-    let stopped = json!({ "author": DEVICE, "stopped": true });
+    let stopped = json!({ "author": format!("device {DEVICE}"), "stopped": true });
     assert_eq!(interrupts(&setup, 1), [stopped]);
     assert_eq!(audited(&setup).len(), 1);
     setup.let_go("go");
@@ -494,7 +394,7 @@ async fn bridge_a_busy_answer_to_an_interrupt_is_no_interruption() {
     phone.says("One").await;
     phone.until_said("over").await;
     assert_eq!(phone.interrupts().await, accepted());
-    let too_late = json!({ "author": DEVICE, "stopped": false });
+    let too_late = json!({ "author": format!("device {DEVICE}"), "stopped": false });
     assert_eq!(interrupts(&setup, 1), [too_late]);
     setup.let_go("go");
     phone.until_turns(1).await;

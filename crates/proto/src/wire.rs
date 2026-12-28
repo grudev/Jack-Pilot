@@ -63,6 +63,7 @@
 //! - `id` numbers, `seq`, `bytes`, `timeout_ms`, `ts` and all other times stay below 2^53, so that
 //!   every JSON reader can hold them exactly.
 //! - Senders never repeat a key in an object. A receiver takes the last one or refuses the message.
+//!   [`Incoming`] refuses it if any key at its top level is there twice.
 //! - The size limits, [`crate::MAX_CLIENT_FRAME`] and [`crate::MAX_DAEMON_FRAME`], apply to the raw
 //!   message, before it is decoded.
 
@@ -70,7 +71,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 
-use serde::de::{DeserializeOwned, Error as _};
+use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -209,9 +210,31 @@ impl<T: Tagged> Incoming<T> {
     }
 }
 
+/// Reads the fields of a message. With one that is there twice, two readers could take different values: a
+/// reply that says both `deny` and `allow` must not count as either.
+struct Fields;
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> Result<Self::Value, A::Error> {
+        let mut fields = Map::new();
+        while let Some((name, value)) = from.next_entry::<String, Value>()? {
+            if fields.insert(name, value).is_some() {
+                return Err(A::Error::custom("a field is there twice"));
+            }
+        }
+        Ok(fields)
+    }
+}
+
 impl<'de, T: Tagged> Deserialize<'de> for Incoming<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Map::deserialize(deserializer)?;
+        let raw = deserializer.deserialize_map(Fields)?;
         let (_, name, known) = tag::<T>(&raw).ok_or_else(|| D::Error::custom("no type"))?;
         if !known.contains(&name) {
             return Ok(Self::Unknown(raw));
@@ -505,7 +528,8 @@ pub struct AuditEntry {
     /// The device that was revoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<AuditDevice>,
-    /// The prompt. Line breaks and tabs stay in it.
+    /// The prompt. Or the command that was approved or denied, or the questions with their answers, as a text
+    /// for people. Line breaks and tabs stay in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

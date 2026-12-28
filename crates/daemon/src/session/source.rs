@@ -12,18 +12,16 @@
 //! ends before it has written them to the line.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
-use jack_pilot_proto::wire::{error_code, PendingRequest};
+use jack_pilot_proto::wire::PendingRequest;
 use serde::de::IgnoredAny;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::process::ChildStdout;
 use tokio::sync::watch;
 
-use super::log::{note, Effect};
+use super::log::Effect;
 use super::process::{parse, Dropped, Line, Lines, Raw, LINE_LIMIT};
-use crate::admin::printable;
-use crate::jack::bridge::{self, Frame, PROTO};
+use crate::jack::bridge::{self, Answer, Author, Closed, Frame, PROTO};
 
 /// What the line may have around a message, in bytes. The limit for the message itself is the same as on
 /// standard output.
@@ -32,8 +30,20 @@ const AROUND: usize = 64 * 1024;
 /// kept.
 const SPARE: usize = 2 * LINE_LIMIT;
 
-/// Called for each request of Jack's, in their order among the messages. It must not wait.
-pub(in crate::session) type Asked = Arc<dyn Fn(&bridge::Line, &PendingRequest) + Send + Sync>;
+/// What comes from Jack, in its order.
+pub(super) enum Event {
+    Message(Line, Effect),
+    /// Jack waits for an answer, and the request has its own id.
+    Asks(PendingRequest),
+    Closed(Closed),
+    /// Jack did not do what the daemon asked for: see [`Frame::Refused`].
+    Refused {
+        code: String,
+        reference: Option<String>,
+    },
+    /// Jack denies everything from now on.
+    LineEnded,
+}
 
 pub(super) struct Source {
     stdout: Lines<ChildStdout>,
@@ -52,7 +62,6 @@ pub(super) struct Source {
 struct Listener {
     from: Lines<OwnedReadHalf>,
     to: bridge::Line,
-    asked: Asked,
     /// Whether Jack has said that it speaks the same version.
     ready: bool,
 }
@@ -75,12 +84,11 @@ impl Source {
         }
     }
 
-    pub fn listen(&mut self, to: bridge::Line, from: OwnedReadHalf, asked: Asked) {
+    pub fn listen(&mut self, to: bridge::Line, from: OwnedReadHalf) {
         self.line = Some(Listener {
             // In a message of the line, everything is one level deeper.
             from: Lines::new(from, LINE_LIMIT + AROUND, 2),
             to,
-            asked,
             ready: false,
         });
     }
@@ -90,9 +98,20 @@ impl Source {
         self.ended.subscribe()
     }
 
-    /// The next message, or `None` at the end. Nothing is lost if the caller stops waiting. An error means that
+    /// Jack's first message, or `None` if there is none. As [`Source::next`].
+    pub async fn first(&mut self) -> Result<Option<(Line, Effect)>, String> {
+        loop {
+            match self.next().await? {
+                Some(Event::Message(line, effect)) => return Ok(Some((line, effect))),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// What comes next, or `None` at the end. Nothing is lost if the caller stops waiting. An error means that
     /// the daemon does not speak this Jack's language, and comes only before the first message.
-    pub async fn next(&mut self) -> Result<Option<(Line, Effect)>, String> {
+    pub async fn next(&mut self) -> Result<Option<Event>, String> {
         loop {
             let came = match &mut self.line {
                 Some(line) => tokio::select! {
@@ -100,9 +119,9 @@ impl Source {
                     raw = self.stdout.next(), if !self.stdout_ended => Came::Stdout(raw),
                 },
                 None => {
-                    if let Some(message) = self.spare.pop_front() {
+                    if let Some((line, effect)) = self.spare.pop_front() {
                         self.begun = true;
-                        return Ok(Some(message));
+                        return Ok(Some(Event::Message(line, effect)));
                     }
                     if self.stdout_ended {
                         return Ok(None);
@@ -110,26 +129,29 @@ impl Source {
                     Came::Stdout(self.stdout.next().await)
                 }
             };
-            let message = match came {
+            let event = match came {
                 Came::Line(None) => {
                     self.line_ends("Jack has ended it");
-                    None
+                    Some(Event::LineEnded)
                 }
                 Came::Line(Some(raw)) => self.line_said(&raw)?,
                 Came::Stdout(None) => {
                     self.stdout_ended = true;
                     None
                 }
-                Came::Stdout(Some(raw)) => self.stdout_said(&raw),
+                Came::Stdout(Some(raw)) => {
+                    let message = self.stdout_said(&raw);
+                    message.map(|(line, effect)| Event::Message(line, effect))
+                }
             };
-            if message.is_some() {
-                self.begun = true;
-                return Ok(message);
+            if let Some(event) = event {
+                self.begun |= matches!(event, Event::Message(..));
+                return Ok(Some(event));
             }
         }
     }
 
-    fn line_said(&mut self, raw: &Raw) -> Result<Option<(Line, Effect)>, String> {
+    fn line_said(&mut self, raw: &Raw) -> Result<Option<Event>, String> {
         let Some(line) = &mut self.line else {
             return Ok(None);
         };
@@ -142,7 +164,7 @@ impl Source {
         };
         let Some(frame) = frame else {
             self.line_ends("a line in it was damaged");
-            return Ok(None);
+            return Ok(Some(Event::LineEnded));
         };
         if !line.ready {
             let proto = match frame {
@@ -158,7 +180,7 @@ impl Source {
             line.ready = true;
             return Ok(None);
         }
-        let message = match frame {
+        let (message, effect) = match frame {
             Ok(Frame::Message(text)) => {
                 let (message, effect) = parse(&Raw::whole(text));
                 if text.len() > LINE_LIMIT {
@@ -169,34 +191,28 @@ impl Source {
             }
             Err(bytes) => (too_long(bytes), raw.effect()),
             Ok(Frame::Asks(request)) => {
-                line.to.asked(request.clone());
-                (line.asked)(&line.to, &request);
-                return Ok(None);
+                line.to.asked(&request);
+                if !self.begun {
+                    // There is no session yet in which somebody could see it.
+                    let id = bridge::id_of(&request);
+                    line.to.answer(id, Answer::Deny, Author::Daemon);
+                    return Ok(None);
+                }
+                return Ok(Some(Event::Asks(request)));
             }
-            Ok(Frame::Closed { id }) => {
-                line.to.closed(&id);
-                return Ok(None);
+            Ok(Frame::Closed(closed)) => {
+                line.to.closed(&closed.id);
+                return Ok(Some(Event::Closed(closed)));
             }
-            // An answer that came after the end of its request, or an interrupt after the end of its turn: too
-            // late, and nothing is wrong.
-            Ok(Frame::Refused { code })
-                if [error_code::NOT_PENDING, error_code::BUSY].contains(&code.as_str()) =>
-            {
-                return Ok(None);
-            }
-            Ok(Frame::Refused { code }) => {
-                let code = printable(&code);
-                note(&format!(
-                    "Jack refused something on its private line: {code}"
-                ));
-                return Ok(None);
+            Ok(Frame::Refused { code, reference }) => {
+                return Ok(Some(Event::Refused { code, reference }));
             }
             Ok(Frame::Ready { .. } | Frame::Other) => return Ok(None),
         };
         if self.spare.pop_front().is_none() {
             self.early += 1;
         }
-        Ok(Some(message))
+        Ok(Some(Event::Message(message, effect)))
     }
 
     /// What to take from standard output, if anything.
@@ -237,7 +253,7 @@ impl Source {
     }
 
     /// Jack denies everything from now on. The next message comes from standard output.
-    fn line_ends(&mut self, why: &str) {
+    pub fn line_ends(&mut self, why: &str) {
         if let Some(line) = self.line.take() {
             line.to.end();
             self.ended.send_replace(Some(why.into()));

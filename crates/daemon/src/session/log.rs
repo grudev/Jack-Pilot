@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::identity::{check_private, write_private};
-use jack_pilot_proto::wire::{dropped_type, PilotMessage};
+use jack_pilot_proto::wire::{
+    dropped_type, resolved_by, AgentFrame, Decision, PendingRequest, PilotMessage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -29,6 +31,7 @@ use tokio::time::{sleep, timeout};
 use super::{Error, ErrorKind, Prompt};
 use crate::audit::Audit;
 use crate::devices::now;
+use crate::jack::bridge::id_of;
 
 /// Format of the files. Any other version is refused.
 const VERSION: u32 = 1;
@@ -149,9 +152,11 @@ fn hash(text: &str) -> [u8; 32] {
 pub(super) struct Entry {
     ts: u64,
     author: Option<String>,
-    /// JSON, on one line.
+    /// JSON, on one line. Empty with a `frame`.
     msg: String,
     effect: Effect,
+    /// In place of a frame around `msg`: a request, or its end. The number in it does not count.
+    frame: Option<Box<AgentFrame>>,
 }
 
 impl Entry {
@@ -161,7 +166,48 @@ impl Entry {
             author: None,
             msg,
             effect,
+            frame: None,
         }
+    }
+
+    /// Jack asks this. It has the daemon's own id by now.
+    pub fn request(request: &PendingRequest) -> Self {
+        Self::whole(match request.clone() {
+            PendingRequest::PermissionRequest(request) => AgentFrame::PermissionRequest(request),
+            PendingRequest::QuestionRequest(request) => AgentFrame::QuestionRequest(request),
+        })
+    }
+
+    /// The request is closed. `yes` means that Jack may do it, or has answers.
+    pub fn closed(request: &PendingRequest, yes: bool, by: &str) -> Self {
+        let (request_id, by, seq) = (id_of(request).into(), by.into(), 0);
+        Self::whole(match request {
+            PendingRequest::PermissionRequest(_) => AgentFrame::PermissionResolved {
+                request_id,
+                decision: if yes { Decision::Allow } else { Decision::Deny },
+                by,
+                seq,
+            },
+            PendingRequest::QuestionRequest(_) => AgentFrame::QuestionResolved {
+                request_id,
+                by,
+                declined: !yes,
+                seq,
+            },
+        })
+    }
+
+    fn whole(frame: AgentFrame) -> Self {
+        Self {
+            frame: Some(frame.into()),
+            ..Self::jack(String::new(), Effect::None)
+        }
+    }
+
+    /// Of the text, about.
+    fn bytes(&self) -> usize {
+        let whole = self.frame.as_ref().map(serde_json::to_string);
+        whole.map_or(self.msg.len(), |text| text.map_or(0, |text| text.len()))
     }
 
     pub fn pilot(message: &PilotMessage) -> Self {
@@ -181,8 +227,23 @@ impl Entry {
         }
     }
 
-    /// The same as an `AgentFrame::Frame`, but Jack's message stays exactly as Jack wrote it.
-    fn write(&self, seq: u64, out: &mut Vec<u8>) -> io::Result<()> {
+    /// The same as an `AgentFrame::Frame`, but Jack's message stays exactly as Jack wrote it. Returns what this
+    /// says about a request.
+    fn write(&self, seq: u64, out: &mut Vec<u8>) -> io::Result<Option<AgentFrame>> {
+        if let Some(frame) = &self.frame {
+            let mut frame = AgentFrame::clone(frame);
+            match &mut frame {
+                AgentFrame::PermissionRequest(request) => request.seq = seq,
+                AgentFrame::QuestionRequest(request) => request.seq = seq,
+                AgentFrame::PermissionResolved { seq: number, .. }
+                | AgentFrame::QuestionResolved { seq: number, .. } => *number = seq,
+                _ => {}
+            }
+            write!(out, "{seq} ")?;
+            serde_json::to_writer(&mut *out, &frame)?;
+            writeln!(out)?;
+            return Ok(Some(frame));
+        }
         write!(
             out,
             r#"{seq} {{"type":"frame","seq":{seq},"ts":{}"#,
@@ -191,7 +252,23 @@ impl Entry {
         if let Some(author) = &self.author {
             write!(out, r#","author":{}"#, Value::from(author.as_str()))?;
         }
-        writeln!(out, r#","msg":{}}}"#, self.msg)
+        writeln!(out, r#","msg":{}}}"#, self.msg)?;
+        Ok(None)
+    }
+}
+
+/// Keeps the list of open requests as the log has it.
+fn follow_requests(open: &mut Vec<PendingRequest>, frame: AgentFrame) {
+    match frame {
+        AgentFrame::PermissionRequest(request) => {
+            open.push(PendingRequest::PermissionRequest(request))
+        }
+        AgentFrame::QuestionRequest(request) => open.push(PendingRequest::QuestionRequest(request)),
+        AgentFrame::PermissionResolved { request_id, .. }
+        | AgentFrame::QuestionResolved { request_id, .. } => {
+            open.retain(|request| id_of(request) != request_id)
+        }
+        _ => {}
     }
 }
 
@@ -210,6 +287,9 @@ struct Header {
     turns: Turns,
     /// The oldest first.
     ids: Vec<String>,
+    /// The requests that are open here, from the files before this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    open: Vec<PendingRequest>,
 }
 
 /// The ids of the last [`IDS`] prompts.
@@ -266,6 +346,8 @@ struct Held {
     newest: u64,
     turns: Turns,
     ids: Ids,
+    /// Requests that have no end in the log, the oldest first.
+    open: Vec<PendingRequest>,
     /// Jack does not run, or not any more.
     ended: bool,
     /// The disk does not take what Jack writes.
@@ -273,13 +355,15 @@ struct Held {
 }
 
 /// Where a session is at one moment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Position {
     /// 0 if there is no message yet.
     pub newest: u64,
     /// The oldest message that is still held.
     pub oldest: u64,
     pub in_turn: bool,
+    /// The requests that are open at `newest`, the oldest first.
+    pub open: Vec<PendingRequest>,
 }
 
 /// The messages of one session, for everyone who reads them.
@@ -396,6 +480,7 @@ impl History {
             newest: held.newest,
             oldest: held.parts[0].first,
             in_turn: *self.in_turn.borrow(),
+            open: held.open.clone(),
         };
         drop(held);
         let next = from.min(position.newest) + 1;
@@ -516,6 +601,7 @@ impl Writer {
             newest: 0,
             turns: Turns::default(),
             ids: Ids::default(),
+            open: Vec::new(),
             ended: false,
             failing: false,
         };
@@ -574,6 +660,7 @@ impl Writer {
             newest: header.first - 1,
             turns: header.turns,
             ids: Ids::default(),
+            open: header.open,
             ended: true,
             failing: false,
             parts,
@@ -596,9 +683,14 @@ impl Writer {
                 let message = message.and_then(|(_, m)| serde_json::from_slice::<Value>(m).ok());
                 // A crash does not leave this, and later numbers may have been seen. So better no
                 // history than a number that stands for two messages.
-                let message = message
-                    .with_context(|| format!("{} is damaged at message {seq}", path.display()))?;
+                let damaged = || format!("{} is damaged at message {seq}", path.display());
+                let message = message.with_context(damaged)?;
                 let effect = Effect::of(&message["msg"]);
+                if message["type"] != "frame" {
+                    // As above: serde_json's own message could quote the file.
+                    let frame = serde_json::from_value(message).ok();
+                    follow_requests(&mut held.open, frame.with_context(damaged)?);
+                }
                 held.turns.add(&effect);
                 if let Effect::Prompt { id, .. } = effect {
                     held.ids.add(id);
@@ -610,7 +702,7 @@ impl Writer {
         // Whether Jack got them is not known, so they count as sent.
         held.turns.unsent = 0;
 
-        let turns = held.turns;
+        let (turns, open) = (held.turns, held.open.clone());
         let history = Arc::new(History {
             dir: dir.into(),
             newest: watch::Sender::new(held.newest),
@@ -625,7 +717,7 @@ impl Writer {
             _locked: state,
         };
         if !turns.stopped {
-            writer.commit(&end_of_session(turns.owes(), false))?;
+            writer.commit(&end_of_session(&open, turns.owes(), false))?;
         }
         Ok(writer)
     }
@@ -658,9 +750,9 @@ impl Writer {
         self.make_ready()?;
         let first = self.history.held().newest + 1;
         let entries: Vec<_> = entries.into_iter().collect();
-        let mut lines = Vec::new();
+        let (mut lines, mut requests) = (Vec::new(), Vec::new());
         for (seq, entry) in (first..).zip(&entries) {
-            entry.write(seq, &mut lines)?;
+            requests.extend(entry.write(seq, &mut lines)?);
         }
         let written = self.file.write_all(&lines);
         written
@@ -672,6 +764,9 @@ impl Writer {
             part.len += lines.len() as u64;
         }
         held.newest += entries.len() as u64;
+        for frame in requests {
+            follow_requests(&mut held.open, frame);
+        }
         for entry in entries {
             held.turns.add(&entry.effect);
             match &entry.effect {
@@ -759,6 +854,7 @@ fn begin(history: &History) -> Result<(Part, File)> {
             first: held.newest + 1,
             turns: held.turns,
             ids: held.ids.order.iter().map(|id| id.to_string()).collect(),
+            open: held.open.clone(),
         }
     };
     let mut line = serde_json::to_vec(&header)?;
@@ -816,11 +912,15 @@ pub(super) fn has_ended(dir: &Path) -> Result<bool> {
     Ok(last.is_some_and(|m| Effect::of(&m["msg"]) == Effect::Stopped))
 }
 
-fn end_of_session(lost: bool, requested: bool) -> Vec<Entry> {
+/// `open` are the requests that nobody can answer any more.
+fn end_of_session(open: &[PendingRequest], lost: bool, requested: bool) -> Vec<Entry> {
+    let closed = open
+        .iter()
+        .map(|request| Entry::closed(request, false, resolved_by::DAEMON));
     let lost = lost.then_some(PilotMessage::TurnLost);
     let stopped = PilotMessage::SessionStopped { requested };
     let messages = lost.into_iter().chain([stopped]);
-    messages.map(|m| Entry::pilot(&m)).collect()
+    closed.chain(messages.map(|m| Entry::pilot(&m))).collect()
 }
 
 /// Opens a file of ours, which must not be a symlink or open to others.
@@ -925,8 +1025,13 @@ impl Recorder {
 
     /// Adds a message of the daemon's own, without waiting.
     pub fn pilot(&self, message: &PilotMessage) {
+        self.add(Entry::pilot(message));
+    }
+
+    /// Adds an entry without waiting.
+    pub fn add(&self, entry: Entry) {
         let item = Item {
-            entry: Entry::pilot(message),
+            entry,
             tell: None,
             _room: None,
         };
@@ -983,7 +1088,7 @@ async fn record(mut writer: Writer, mut queue: mpsc::UnboundedReceiver<Queued>) 
         while let Some(queued) = next.take() {
             match queued {
                 Queued::Item(item) => {
-                    size += item.entry.msg.len();
+                    size += item.entry.bytes();
                     batch.push(item);
                 }
                 Queued::End { requested, tell } => end = Some((requested, tell)),
@@ -1007,7 +1112,8 @@ async fn record(mut writer: Writer, mut queue: mpsc::UnboundedReceiver<Queued>) 
         tell: None,
         _room: None,
     };
-    let last = end_of_session(lost, requested);
+    let open = writer.history.held().open.clone();
+    let last = end_of_session(&open, lost, requested);
     save(writer, last.into_iter().map(item).collect()).await;
     let _ = tell.send(lost);
 }
@@ -1054,8 +1160,6 @@ async fn save(mut writer: Writer, mut batch: Vec<Item>) -> Option<Writer> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
-
-    use jack_pilot_proto::wire::AgentFrame;
 
     use super::*;
     use crate::state::tests::{child_dir, open, private_tempdir, refusal, Process};
@@ -1199,7 +1303,7 @@ mod tests {
             assert_eq!(refused.unwrap_err().kind, ErrorKind::NotRunning);
         };
         refused("p-1");
-        log.commit(&end_of_session(true, false)).unwrap();
+        log.commit(&end_of_session(&[], true, false)).unwrap();
         log.commit(&[started()]).unwrap();
         refused("p-1");
         assert!(!*history.in_turn().borrow());
@@ -1296,6 +1400,49 @@ mod tests {
         let log = place.open(SMALL).unwrap();
         assert!(!half.exists());
         assert_eq!(read(&log, 0).len(), 17);
+    }
+
+    /// A request can be so old that its message is gone. Then only the start of a file has it.
+    #[test]
+    fn approvals_an_open_request_stays_when_its_message_is_gone() {
+        let place = Place::new();
+        let mut log = place.create(SMALL);
+        let request = |id: &str| {
+            let request = serde_json::json!({
+                "type": "permission_request", "request_id": id, "tool": "Bash", "input": {},
+                "reason": "It has to ask.", "timeout_ms": 120_000, "seq": 0, "ts": 1,
+            });
+            serde_json::from_value::<PendingRequest>(request).unwrap()
+        };
+        let (kept, over) = (request("r-1"), request("r-2"));
+        log.commit(&[started(), Entry::request(&kept), Entry::request(&over)])
+            .unwrap();
+        log.commit(&[Entry::closed(&over, false, resolved_by::DAEMON)])
+            .unwrap();
+        for n in 0..100 {
+            log.commit(&[text(&n.to_string())]).unwrap();
+        }
+        let (position, _) = log.history().follow(0);
+        assert!(position.oldest > 3);
+        let ids: Vec<_> = position.open.iter().map(id_of).collect();
+        assert_eq!(ids, ["r-1"]);
+        drop(log);
+
+        // As after a crash: whoever starts next closes it, before anybody reads.
+        let log = place.open(SMALL).unwrap();
+        assert_eq!(log.history().follow(0).0.open, []);
+        let last = log.history().follow(position.newest).1.read().unwrap();
+        let end: AgentFrame = serde_json::from_str(&last[0]).unwrap();
+        let expected = AgentFrame::PermissionResolved {
+            request_id: "r-1".into(),
+            decision: Decision::Deny,
+            by: resolved_by::DAEMON.into(),
+            seq: position.newest + 1,
+        };
+        assert_eq!(end, expected);
+        drop(log);
+        let log = place.open(SMALL).unwrap();
+        assert_eq!(read(&log, position.newest).len(), last.len());
     }
 
     #[test]

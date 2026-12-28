@@ -23,10 +23,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, timeout, timeout_at, Instant, MissedTickBehavior};
 use uuid::Uuid;
 
+use super::approvals::{Approvals, Damaged};
 use super::children::{Family, Leftover};
 use super::folder::Identity;
 use super::log::{note, Effect, Entry, History, Recorder, Writer};
-use super::source::{Asked, Source};
+use super::source::{Event, Source};
 use super::{recover, Error, ErrorKind};
 use crate::admin::printable;
 use crate::jack::{bridge, launch, version};
@@ -162,6 +163,7 @@ struct Shared {
     recorder: Recorder,
     /// Jack's private line. `None` if this Jack never had one.
     line: Option<bridge::Line>,
+    approvals: Arc<Approvals>,
     stderr: Tail,
     stop: watch::Sender<bool>,
     end: watch::Sender<Option<Arc<End>>>,
@@ -169,6 +171,24 @@ struct Shared {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    /// Fails if the private line has to end, with the reason.
+    async fn take(&self, event: Event) -> Result<(), Damaged> {
+        match event {
+            Event::Message(line, effect) => {
+                self.recorder.jack(line.into_msg(&effect), effect).await;
+            }
+            Event::Asks(request) => self.approvals.asked(request).await?,
+            Event::Closed(closed) => self.approvals.closed(&closed)?,
+            Event::Refused { code, reference } => {
+                self.approvals.refused(&code, reference.as_deref())?;
+            }
+            Event::LineEnded => self.approvals.end(),
+        }
+        Ok(())
+    }
 }
 
 /// Why there is no new Jack.
@@ -222,7 +242,6 @@ pub(super) struct Start<'a> {
     pub command: &'a dyn Fn() -> std::process::Command,
     /// Whether this Jack has said that it takes a private line.
     pub bridge: bool,
-    pub asked: Asked,
 }
 
 /// A Jack that has begun.
@@ -302,10 +321,12 @@ impl Process {
         } = begun;
 
         let (prompts, queue) = mpsc::channel(QUEUE);
+        let recorder = Recorder::new(log);
         let shared = Arc::new(Shared {
             // One that has ended already takes none.
             prompts: Mutex::new(ready.then_some(prompts)),
-            recorder: Recorder::new(log),
+            approvals: Arc::new(Approvals::new(line.clone(), recorder.clone())),
+            recorder,
             line,
             stderr: tail,
             stop: watch::Sender::new(false),
@@ -320,8 +341,11 @@ impl Process {
             line_ended: source.ended(),
             stdin: tokio::spawn(write(stdin, queue)),
             messages: tokio::spawn(async move {
-                while let Ok(Some((line, effect))) = source.next().await {
-                    reader.recorder.jack(line.into_msg(&effect), effect).await;
+                while let Ok(Some(event)) = source.next().await {
+                    if let Err(why) = reader.take(event).await {
+                        source.line_ends(why);
+                        reader.approvals.end();
+                    }
                 }
             }),
             stderr,
@@ -367,6 +391,10 @@ impl Process {
     /// Jack's private line, which can have ended. `None` if this Jack never had one.
     pub fn line(&self) -> Option<&bridge::Line> {
         self.shared.line.as_ref()
+    }
+
+    pub fn approvals(&self) -> &Arc<Approvals> {
+        &self.shared.approvals
     }
 
     pub fn recorder(&self) -> &Recorder {
@@ -450,7 +478,7 @@ fn begin(
     let line = line.map(|((to, from), jacks)| {
         // With a copy of Jack's end left here, the line would not end with Jack.
         drop(jacks);
-        source.listen(to.clone(), from, start.asked.clone());
+        source.listen(to.clone(), from);
         to
     });
     let runtime = Handle::current();
@@ -742,7 +770,7 @@ impl<'de> Visitor<'de> for Readable {
     }
 }
 
-fn is_readable(text: &str) -> bool {
+pub(super) fn is_readable(text: &str) -> bool {
     let mut json = serde_json::Deserializer::from_str(text);
     Readable(DEPTH).deserialize(&mut json).is_ok()
 }
@@ -799,7 +827,7 @@ async fn first_message(
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let first = async {
         let line = {
-            let line = source.next();
+            let line = source.first();
             tokio::pin!(line);
             loop {
                 tokio::select! {
@@ -956,10 +984,8 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
             let _ = pipe.await;
         }
     }
-    // Whoever still has the session would keep it open.
-    if let Some(line) = &shared.line {
-        line.end();
-    }
+    // Whoever still has the session would keep the line open. And nobody can answer any more.
+    shared.approvals.end();
     let mut leftovers = family.left();
     while !leftovers.is_empty() && Instant::now() < deadline {
         sleep(LOOK_WHILE_ENDING.min(times.settle)).await;

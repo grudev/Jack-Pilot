@@ -31,6 +31,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
 
 pub mod folders;
+pub mod phone;
 pub mod service;
 pub mod ssh;
 

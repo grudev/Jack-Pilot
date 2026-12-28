@@ -5,6 +5,9 @@
 //! What happens in a session is numbered and on disk before anyone sees it, see `log.rs`. [`serve()`] shows
 //! it to a client and takes its messages. `old_logs.rs` deletes what is old or too much.
 
+mod approvals;
+#[cfg(test)]
+mod approvals_tests;
 mod at;
 #[cfg(test)]
 mod bridge_tests;
@@ -127,8 +130,14 @@ pub enum ErrorKind {
     /// The id of a prompt is empty, too long or has control characters. Or another prompt has it, which
     /// Jack did not get.
     BadPromptId,
-    /// The session's log or the audit log cannot be written. Jack did not get the prompt.
+    /// The session's log or the audit log cannot be written. Jack did not get the prompt or the answer.
     NotRecorded,
+    /// Nobody waits for this answer: the request was answered or is over, or there never was one.
+    NotPending,
+    /// Jack would not take an answer of this length. The request is still open.
+    AnswerTooLong,
+    /// Jack did not take the answer. The request is still open.
+    AnswerRefused,
     /// The session's log cannot be read.
     Unreadable,
 }
@@ -142,12 +151,15 @@ impl ErrorKind {
             }
             Self::NoSuchSession => error_code::NO_SUCH_SESSION,
             Self::NotRunning => error_code::NOT_RUNNING,
+            Self::NotPending => error_code::NOT_PENDING,
             // There is no code of their own for these. After `busy` a client tries again by itself, and each
             // time a Jack would start that cannot be used.
             Self::JackNotSupported | Self::JackSilent => error_code::NOT_RUNNING,
             // Not over before the daemon is started again.
             Self::ModelSettings => error_code::NOT_RUNNING,
-            Self::EmptyPrompt | Self::BadPromptId | Self::BadName(_) => error_code::BAD_FRAME,
+            Self::EmptyPrompt | Self::BadPromptId | Self::BadName(_) | Self::AnswerTooLong => {
+                error_code::BAD_FRAME
+            }
             // There is no code of their own for these. All of them can be over at the next try.
             Self::FolderReplaced
             | Self::CannotStart
@@ -158,6 +170,7 @@ impl ErrorKind {
             | Self::Busy
             | Self::CannotInterrupt(_)
             | Self::NotRecorded
+            | Self::AnswerRefused
             | Self::Unreadable => error_code::BUSY,
         }
     }
@@ -230,6 +243,13 @@ impl fmt::Display for Error {
             ErrorKind::EmptyPrompt => "the prompt is empty",
             ErrorKind::BadPromptId => "the prompt cannot have this id",
             ErrorKind::NotRecorded => "the Mac cannot record this now, so it was not done",
+            ErrorKind::NotPending => {
+                "this request is not open: it was already answered, or its turn or session is over"
+            }
+            ErrorKind::AnswerTooLong => {
+                "this answer is too long for Jack; the request is still open, so send a shorter one"
+            }
+            ErrorKind::AnswerRefused => "Jack did not take this answer; the request is still open",
             ErrorKind::Unreadable => "the history of this session cannot be read",
         })
     }

@@ -32,6 +32,7 @@
 //!
 //! It is never rotated or shortened, so it grows for as long as the daemon is used.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
@@ -40,7 +41,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{ensure, Context, Result};
-use jack_pilot_proto::wire::{AuditDevice, AuditEntry, AuditSession};
+use jack_pilot_proto::wire::{AuditDevice, AuditEntry, AuditSession, Question};
 use jack_pilot_proto::{Fingerprint, MAX_DAEMON_FRAME};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -53,8 +54,11 @@ pub(crate) const FILE: &str = "audit.log";
 
 /// A page ends before its entries pass this together, but has at least one.
 const PAGE_BYTES: usize = 256 << 10;
-/// A longer line was not written by a daemon: a prompt has at most 1 MiB, and escaped six times that.
+/// A longer line cannot be read again, so none is written. A prompt has at most 1 MiB, and escaped six times
+/// that. A command of Jack's can be longer: see [`fits`].
 const MAX_LINE: u64 = 8 << 20;
+/// For the names in an entry and what is around them.
+const AROUND: usize = 64 << 10;
 /// How much is read at a time while looking backwards for the start of a line.
 const BLOCK: u64 = 64 << 10;
 
@@ -107,7 +111,7 @@ pub struct Session<'a> {
 }
 
 /// What is about to happen. The names in the log are these in snake case; never change one, because
-/// old entries stay. Answers to Jack's questions will be more variants here.
+/// old entries stay.
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action<'a> {
@@ -157,6 +161,48 @@ pub enum Action<'a> {
     Revoked {
         device: Device<'a>,
     },
+    /// Jack may use this tool, this one time.
+    Approved {
+        session: Session<'a>,
+        /// The daemon's own id of the request.
+        request: &'a str,
+        tool: &'a str,
+        /// What the tool gets, whole.
+        input: &'a Value,
+    },
+    Denied {
+        session: Session<'a>,
+        request: &'a str,
+        tool: &'a str,
+        input: &'a Value,
+    },
+    /// Jack's questions, and what was chosen.
+    Answered {
+        session: Session<'a>,
+        request: &'a str,
+        questions: &'a [Question],
+        /// The person did not want to answer. Then `answers` is empty.
+        declined: bool,
+        /// From the id of a question.
+        answers: &'a BTreeMap<String, Vec<String>>,
+    },
+    /// The answer that an earlier entry has for this request did not count, or nobody knows whether it did.
+    AnswerFailed {
+        session: Session<'a>,
+        request: &'a str,
+        reason: &'a str,
+    },
+}
+
+/// Whether an entry like this can be written whole and read again, with room for so many bytes more. For what
+/// a person has not seen yet: nobody may approve what the log cannot hold.
+pub(crate) fn fits(action: Action<'_>, more: usize) -> bool {
+    let Ok(line) = encode(0, Who::ThisMachine, action) else {
+        return false;
+    };
+    let is_short = line.len() + AROUND + more <= MAX_LINE as usize;
+    // The home folder's name only gets shorter.
+    is_short && parse(0, line.as_bytes(), &[]).is_some_and(|entry| !too_large(&entry))
 }
 
 fn short<S: Serializer>(key: &Fingerprint, out: S) -> Result<S::Ok, S::Error> {
@@ -316,12 +362,14 @@ fn read_entry(file: &File, start: u64, end: u64, home: &[String]) -> Result<Audi
         file.read_exact_at(&mut line, start)?;
         entry = parse(start, &line, home);
     }
-    // Only a log that somebody else wrote has such an entry: the reply must fit in one message.
-    let too_large = |e: &AuditEntry| {
-        serde_json::to_string(e).map_or(true, |json| json.len() > MAX_DAEMON_FRAME - (64 << 10))
-    };
+    // Only a log that somebody else wrote has such an entry.
     let entry = entry.filter(|e| !too_large(e));
     Ok(entry.unwrap_or_else(|| bare(start, 0, "unreadable".into())))
+}
+
+/// The reply must fit in one message.
+fn too_large(entry: &AuditEntry) -> bool {
+    serde_json::to_string(entry).map_or(true, |json| json.len() > MAX_DAEMON_FRAME - AROUND)
 }
 
 fn bare(id: u64, ts: u64, action: String) -> AuditEntry {
@@ -375,12 +423,49 @@ fn parse(id: u64, line: &[u8], home: &[String]) -> Option<AuditEntry> {
         })
     });
     entry.device = line.get("device").and_then(device);
-    entry.text = line.get("text").and_then(Value::as_str).map(prompt_text);
+    let text = line.get("text").and_then(Value::as_str).map(String::from);
+    let text = text.or_else(|| command(&line)).or_else(|| answers(&line));
+    entry.text = text.as_deref().map(prompt_text);
     entry.new_name = field("new_name");
     entry.reason = field("reason");
     entry.count = line.get("count").and_then(number);
     entry.last = field("last");
     Some(entry)
+}
+
+/// A line for the tool and one for each thing that it gets. A line that goes on begins with a tab, so that no
+/// command looks like one of the others.
+fn command(line: &Value) -> Option<String> {
+    let mut text = line.get("tool")?.as_str()?.replace('\n', "\n\t");
+    let input = line.get("input")?;
+    let Some(fields) = input.as_object() else {
+        return Some(format!("{text}\n{input}"));
+    };
+    for (name, value) in fields {
+        let value = match value.as_str() {
+            Some(value) => value.replace('\n', "\n\t"),
+            None => value.to_string(),
+        };
+        let _ = write!(text, "\n{}: {value}", name.replace('\n', "\n\t"));
+    }
+    Some(text)
+}
+
+/// Each question, and what was chosen on a line of its own.
+fn answers(line: &Value) -> Option<String> {
+    let mut text = Vec::new();
+    for question in line.get("questions")?.as_array()? {
+        text.push(question.get("question")?.as_str()?.replace('\n', "\n\t"));
+        let chosen = question.get("id")?.as_str();
+        let chosen = chosen.and_then(|id| line.get("answers")?.get(id)?.as_array());
+        for answer in chosen.into_iter().flatten().filter_map(Value::as_str) {
+            text.push(format!("= {}", answer.replace('\n', "\n\t")));
+        }
+    }
+    if line.get("declined") == Some(&Value::Bool(true)) {
+        text.push("(declined)".into());
+    }
+    Some(text.join("\n"))
 }
 
 /// A prompt as typed, except that what cannot be seen shows. Line breaks and tabs stay.
@@ -417,9 +502,13 @@ fn write_entry(file: &mut File, who: Who<'_>, action: Action<'_>) -> Result<()> 
     if !ends_a_line(file)? {
         line.push('\n');
     }
-    let ts = now();
-    let entry = serde_json::to_string(&Entry { ts, who, action })?;
-    escape_unseen(&entry, &mut line);
+    let entry = encode(now(), who, action)?;
+    ensure!(
+        entry.len() as u64 <= MAX_LINE,
+        "an entry of {} bytes could not be read again",
+        entry.len()
+    );
+    line.push_str(&entry);
     line.push('\n');
 
     // One call and not `write_all`, so that an entry is never put together from pieces.
@@ -431,6 +520,16 @@ fn write_entry(file: &mut File, who: Who<'_>, action: Action<'_>) -> Result<()> 
     );
     file.sync_data()?;
     Ok(())
+}
+
+/// The line of an entry, without its end.
+fn encode(ts: u64, who: Who<'_>, action: Action<'_>) -> Result<String> {
+    let mut line = String::new();
+    escape_unseen(
+        &serde_json::to_string(&Entry { ts, who, action })?,
+        &mut line,
+    );
+    Ok(line)
 }
 
 /// False if a crash or a full disk cut off the last entry.
@@ -533,6 +632,12 @@ mod tests {
         }
     }
 
+    fn questions() -> Vec<Question> {
+        let question = json!({"id": "q0", "header": "Branch", "question": "Which one?",
+            "multiSelect": false, "options": []});
+        vec![serde_json::from_value(question).unwrap()]
+    }
+
     fn read(dir: &Path) -> String {
         std::fs::read_to_string(dir.join(FILE)).unwrap()
     }
@@ -593,6 +698,10 @@ mod tests {
         let reason = "wrong code";
         let new_name = "login";
         let last = stranger.fingerprint;
+        let (request, tool) = ("r-1", "Bash");
+        let input = json!({"command": "cargo test --workspace", "timeout": 5});
+        let questions = questions();
+        let chosen = BTreeMap::from([("q0".to_string(), vec!["login-fix".to_string()])]);
         let cases = [
             (Action::LogCreated, json!({"action": "log_created"})),
             (
@@ -637,6 +746,43 @@ mod tests {
                 Action::Revoked { device: stranger },
                 json!({"action": "revoked", "device": device}),
             ),
+            (
+                Action::Approved {
+                    session,
+                    request,
+                    tool,
+                    input: &input,
+                },
+                json!({"action": "approved", "session": in_session, "request": "r-1", "tool": "Bash", "input": input}),
+            ),
+            (
+                Action::Denied {
+                    session,
+                    request,
+                    tool,
+                    input: &input,
+                },
+                json!({"action": "denied", "session": in_session, "request": "r-1", "tool": "Bash", "input": input}),
+            ),
+            (
+                Action::Answered {
+                    session,
+                    request,
+                    questions: &questions,
+                    declined: false,
+                    answers: &chosen,
+                },
+                json!({"action": "answered", "session": in_session, "request": "r-1",
+                    "questions": questions, "declined": false, "answers": {"q0": ["login-fix"]}}),
+            ),
+            (
+                Action::AnswerFailed {
+                    session,
+                    request,
+                    reason,
+                },
+                json!({"action": "answer_failed", "session": in_session, "request": "r-1", "reason": "wrong code"}),
+            ),
         ];
         for (action, _) in &cases {
             let _ = audit.record(Who::ThisMachine, *action).unwrap();
@@ -654,6 +800,78 @@ mod tests {
                 expected["ts"] = entry["ts"].clone();
                 expected["who"] = who;
                 assert_eq!(*entry, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn audit_shows_the_whole_command_and_no_line_poses_as_another() {
+        let session = SESSION;
+        let request = "r-1";
+        let shown = |action| {
+            let line = encode(1, Who::ThisMachine, action).unwrap();
+            parse(0, line.as_bytes(), &[]).unwrap().text.unwrap()
+        };
+        let input = json!({"command": "echo a\ntimeout: 1\u{202e}", "timeout": 5});
+        let tool = "Bash";
+        let input = &input;
+        let text = shown(Action::Approved {
+            session,
+            request,
+            tool,
+            input,
+        });
+        assert_eq!(
+            text,
+            "Bash\ncommand: echo a\n\ttimeout: 1\\u202e\ntimeout: 5"
+        );
+
+        let none = BTreeMap::new();
+        let questions = &questions();
+        let declined = Action::Answered {
+            session,
+            request,
+            questions,
+            declined: true,
+            answers: &none,
+        };
+        assert_eq!(shown(declined), "Which one?\n(declined)");
+        let chosen = vec!["login-fix".into(), "a\n= b".into()];
+        let answers = BTreeMap::from([("q0".to_string(), chosen)]);
+        let answered = Action::Answered {
+            session,
+            request,
+            questions,
+            declined: false,
+            answers: &answers,
+        };
+        assert_eq!(shown(answered), "Which one?\n= login-fix\n= a\n\t= b");
+    }
+
+    /// Escaped it takes six times the room, and a line break takes twice as much of it on its way to a phone.
+    #[test]
+    fn audit_an_entry_that_fits_can_be_read_again() {
+        let tmp = private_tempdir();
+        let audit = open(tmp.path()).unwrap().audit();
+        for (piece, each) in [("x", 1), ("\u{7f}", 6), ("\n", 2)] {
+            let whole = MAX_LINE as usize / each;
+            for (count, expected) in [(whole - (100 << 10), true), (whole, false)] {
+                let input = json!({"command": piece.repeat(count)});
+                let action = Action::Approved {
+                    session: SESSION,
+                    request: "r-1",
+                    tool: "Bash",
+                    input: &input,
+                };
+                assert_eq!(fits(action, 0), expected, "{count} times {piece:?}");
+                let recorded = audit.record(phone("Phone 1"), action);
+                if count == whole {
+                    assert!(refusal(recorded).contains("could not be read again"));
+                } else if expected {
+                    let _ = recorded.unwrap();
+                    let page = audit.page(None, 1).unwrap().unwrap();
+                    assert_eq!(page.entries[0].action, "approved");
+                }
             }
         }
     }

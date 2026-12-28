@@ -33,10 +33,17 @@ on the line. The steps:
   {"unsaved": 0.5}        only as the first: this many seconds before the prompt is in the conversation
   {"background": "text"}  one more `result` after the turn's own, as for work in the background
   {"ask": "command"}      a request to run this command, and what became of it. Nothing runs
+  {"write": "path"}       a request to write this file, and what became of it. Nothing is written
   {"question": "text"}    a question with this text, and what became of it
   {"hang_up": true}       the end of the line, as when Jack cannot write to it
   {"line": "text"}        text for the line alone, as it is
   {"over": true}          from now on no turn runs for an interrupt, as when one comes just after the end
+  {"ignore": 1}           this many of the next answers get nothing at all, as if Jack still had them to read
+  {"refuse": 1}           this many of the next answers, after those to ignore, get an error in place of what
+                          they ask for
+  {"slow": "go"}          each answer and interrupt from now on waits for this, like a step `wait`, before Jack
+                          does what it says
+  {"look": "path"}        each answer from now on is noted with the last line that this file has right then
 
 Like Jack, it keeps each conversation from its first prompt on, in a file in Jack's settings folder. It goes
 on only with one that is there, and begins only one that is not.
@@ -45,7 +52,7 @@ Every prompt that arrives is added to `received` beside the script, one JSON str
 that runs a session is added to `started`, with its number and whether it goes on with one, its arguments and
 the tools for which it has to ask. One that refuses the line is added to `refused` in the same way. Every
 interrupt is added to `interrupts` once Jack has done what it does with it: who it came from, and whether it
-stopped a turn.
+stopped a turn. Every answer to a request is added to `answers` as it came, before anything is done with it.
 """
 
 import argparse
@@ -93,6 +100,8 @@ class Line:
         self.frames = []
         self.greeted = self.closed = self.busy = self.interrupted = False
         self.requests = 0
+        # What the script does with answers.
+        self.ignores, self.refuses, self.slow, self.look = 0, 0, None, None
         # From the id of each open request to its answer.
         self.open = {}
         threading.Thread(target=self.listen, daemon=True).start()
@@ -115,9 +124,13 @@ class Line:
         now = int(time.time() * 1000)
         self.frame(lambda seq: {"type": "frame", "seq": seq, "ts": now, "msg": message})
 
-    def refuse(self, code, message):
+    def refuse(self, code, message, frame):
+        error = {"type": "error", "code": code, "message": message}
+        # What Jack cannot read has no id for it.
+        if "id" in frame and code != "bad_frame":
+            error["ref"] = frame["id"]
         with self.changed:
-            self.write(compact({"type": "error", "code": code, "message": message}))
+            self.write(compact(error))
 
     def listen(self):
         try:
@@ -139,20 +152,36 @@ class Line:
                     self.write(old)
                 self.greeted = True
         elif kind == "interrupt":
+            if self.slow is not None:
+                time.sleep(self.slow)
             stops = self.busy
             if stops:
                 self.interrupted = True
                 self.cancel()
             else:
-                self.refuse("busy", "no turn in flight to interrupt")
+                self.refuse("busy", "no turn in flight to interrupt", frame)
             with open(os.path.join(HERE, "interrupts"), "a") as file:
                 file.write(json.dumps({"author": frame["author"], "stopped": stops}) + "\n")
         elif kind in ("permission_reply", "question_reply"):
             what = "permission" if kind == "permission_reply" else "question"
+            seen = {}
+            if self.look:
+                with open(os.path.join(HERE, self.look), "rb") as file:
+                    seen = {"seen": file.read().decode().splitlines()[-1]}
+            with open(os.path.join(HERE, "answers"), "a") as file:
+                file.write(json.dumps({**frame, **seen}) + "\n")
+            if self.slow is not None:
+                time.sleep(self.slow)
+            if self.ignores:
+                self.ignores -= 1
+                return
+            if self.refuses:
+                self.refuses -= 1
+                return self.refuse("bad_frame", "malformed frame", frame)
             with self.changed:
                 known = self.open.get(frame["request_id"], frame) is None
             if not known:
-                return self.refuse("not_pending", f"the {what} prompt is no longer pending")
+                return self.refuse("not_pending", f"the {what} prompt is no longer pending", frame)
             self.resolve(frame["request_id"], what, frame)
 
     def resolve(self, id, what, answer):
@@ -175,8 +204,7 @@ class Line:
             ids = [id for id, answer in self.open.items() if answer is None]
         for id in ids:
             what = "permission" if id[0] == "p" else "question"
-            cancelled = {"decision": "cancelled", "author": "cancelled", "declined": True}
-            self.resolve(id, what, cancelled)
+            self.resolve(id, what, CANCELLED)
 
     def close(self):
         with self.changed:
@@ -199,11 +227,14 @@ class Line:
         with self.changed:
             self.changed.wait_for(lambda: self.open[id] is not None)
             answer = self.open[id]
-        return None if answer["author"] == "cancelled" else answer
+        # Not by its author: a device can have that name.
+        return None if answer is CANCELLED else answer
 
 
 # Only with `--bridge-fd`.
 LINE = None
+# In place of an answer when nobody gave one.
+CANCELLED = {"decision": "cancelled", "author": "cancelled", "declined": True}
 
 
 def tool(number, name, given, output, is_error):
@@ -216,16 +247,14 @@ def tool(number, name, given, output, is_error):
     })
 
 
-def ask(command, number):
-    given = {"command": command, "description": "Run it"}
-
+def ask(number, name, given):
     def output():
         if not LINE:
             return "the permission prompt has no viewer attached; denied"
         now = int(time.time() * 1000)
         answer = LINE.ask("p", lambda id, seq: {
-            "type": "permission_request", "request_id": id, "tool": "Bash", "input": given,
-            "reason": "Permission to use Bash requires confirmation (JACK_PERM_ASK).",
+            "type": "permission_request", "request_id": id, "tool": name, "input": given,
+            "reason": f"Permission to use {name} requires confirmation (JACK_PERM_ASK).",
             "timeout_ms": 120000, "seq": seq, "ts": now,
         })
         if answer is None:
@@ -234,7 +263,7 @@ def ask(command, number):
             return "allowed"
         return f"denied by {answer['author']}"
 
-    tool(number, "Bash", given, output, lambda text: text != "allowed")
+    tool(number, name, given, output, lambda text: text != "allowed")
 
 
 def question(text, number):
@@ -323,7 +352,9 @@ def play(steps):
         elif what == "background":
             later.append(value)
         elif what == "ask":
-            ask(value, number)
+            ask(number, "Bash", {"command": value, "description": "Run it"})
+        elif what == "write":
+            ask(number, "Write", {"file_path": value, "content": "new"})
         elif what == "question":
             question(value, number)
         elif what == "hang_up":
@@ -333,6 +364,14 @@ def play(steps):
                 LINE.write(value)
         elif what == "over":
             LINE.busy = False
+        elif what == "ignore":
+            LINE.ignores = value
+        elif what == "refuse":
+            LINE.refuses = value
+        elif what == "slow":
+            LINE.slow = value
+        elif what == "look":
+            LINE.look = value
         else:
             sys.exit(f"unknown step {what}")
     return later

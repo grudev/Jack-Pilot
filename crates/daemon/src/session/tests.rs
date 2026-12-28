@@ -149,7 +149,7 @@ impl Setup {
         started.unwrap_or_else(|e| panic!("{e}: {}", e.detail()))
     }
 
-    async fn prompt(&self, session: &Arc<Session>, text: &str) -> Result<(), Error> {
+    pub async fn prompt(&self, session: &Arc<Session>, text: &str) -> Result<(), Error> {
         let prompt = Prompt {
             id: uuid::Uuid::new_v4().to_string(),
             text: text.into(),

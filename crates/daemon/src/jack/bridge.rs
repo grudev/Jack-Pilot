@@ -12,11 +12,12 @@
 //! A line of this format is a JSON object with a `type`, in both directions.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::io;
 use std::os::unix::net::UnixStream as StdStream;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use jack_pilot_proto::wire::PendingRequest;
+use jack_pilot_proto::wire::{resolved_by, PendingRequest};
 use serde::de::IgnoredAny;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
@@ -26,6 +27,8 @@ use tokio::sync::mpsc;
 
 use crate::audit::Recorded;
 
+/// What Jack calls an interrupt in an error about it. No request has this id.
+pub const INTERRUPT: &str = "interrupt";
 /// The only version of this format that the daemon speaks.
 pub const PROTO: u64 = 1;
 /// What JSON allows between two values.
@@ -49,16 +52,56 @@ pub enum Frame<'a> {
     /// One of the messages that Jack writes to its standard output too, as it stands in the line.
     Message(&'a str),
     Asks(PendingRequest),
-    /// The request with this id is closed, whoever closed it.
-    Closed {
-        id: String,
-    },
+    Closed(Closed),
     /// Jack did not do what the daemon asked for.
     Refused {
         code: String,
+        /// The `id` of the message that it was, if Jack could read one.
+        reference: Option<String>,
     },
     /// A kind that nobody here needs.
     Other,
+}
+
+/// A request that Jack does not wait for any more, whoever closed it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Closed {
+    /// Jack's own.
+    pub id: String,
+    /// Jack does it, or has answers.
+    pub yes: bool,
+    /// Nobody answered: its turn was interrupted or is over.
+    pub cancelled: bool,
+}
+
+/// What Jack says in place of a decision and of a name when nobody answered.
+const CANCELLED: &str = "cancelled";
+
+/// Who answers or interrupts. Jack gives the text of it back as who closed a request, and tells it to its model.
+#[derive(Clone, Copy, Debug)]
+pub enum Author<'a> {
+    Daemon,
+    /// With the name of the device.
+    Device(&'a str),
+}
+
+impl fmt::Display for Author<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Daemon => f.write_str(resolved_by::DAEMON),
+            // A device can have any name, also one of Jack's own words. With this in front it never is one.
+            Self::Device(name) => write!(f, "device {name}"),
+        }
+    }
+}
+
+impl Closed {
+    /// Of a request to use a tool. Jack takes more words for a yes than the daemon ever sends.
+    fn decided(id: String, decision: &str) -> Self {
+        let yes = ["allow", "always"].contains(&decision.to_ascii_lowercase().as_str());
+        let cancelled = decision == CANCELLED;
+        Self { id, yes, cancelled }
+    }
 }
 
 impl<'a> Frame<'a> {
@@ -75,11 +118,20 @@ impl<'a> Frame<'a> {
             "permission_request" | "question_request" => {
                 Self::Asks(serde_json::from_str(line).ok()?)
             }
-            "permission_resolved" | "question_resolved" => Self::Closed {
+            "permission_resolved" => {
+                Self::Closed(Closed::decided(text("request_id")?, &text("decision")?))
+            }
+            "question_resolved" => Self::Closed(Closed {
                 id: text("request_id")?,
-            },
+                yes: raw("declined")?
+                    .parse::<bool>()
+                    .ok()
+                    .map(|declined| !declined)?,
+                cancelled: text("by")? == CANCELLED,
+            }),
             "error" => Self::Refused {
                 code: text("code")?,
+                reference: text("ref"),
             },
             _ => Self::Other,
         })
@@ -143,10 +195,18 @@ pub struct Line {
     open: Arc<Mutex<Open>>,
 }
 
-/// What Jack waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Permission,
+    Question,
+}
+
+/// What Jack waits for, by its own ids.
 #[derive(Default)]
 struct Open {
-    requests: HashMap<String, PendingRequest>,
+    requests: HashMap<String, Kind>,
+    /// Those whose answer is on its way.
+    answered: HashMap<String, Kind>,
     ended: bool,
 }
 
@@ -179,16 +239,35 @@ impl Line {
     }
 
     /// Jack asks this now.
-    pub fn asked(&self, request: PendingRequest) {
+    pub fn asked(&self, request: &PendingRequest) {
+        let kind = match request {
+            PendingRequest::PermissionRequest(_) => Kind::Permission,
+            PendingRequest::QuestionRequest(_) => Kind::Question,
+        };
         let mut open = self.requests();
         if !open.ended {
-            open.requests.insert(id_of(&request).into(), request);
+            open.requests.insert(id_of(request).into(), kind);
         }
     }
 
     /// Jack does not wait for an answer to this any more.
     pub fn closed(&self, id: &str) {
-        self.requests().requests.remove(id);
+        let mut open = self.requests();
+        open.requests.remove(id);
+        open.answered.remove(id);
+    }
+
+    /// How many answers Jack has not confirmed yet.
+    pub fn unconfirmed(&self) -> usize {
+        self.requests().answered.len()
+    }
+
+    /// Jack did not take the answer to this and still waits, so it can get another one.
+    pub fn not_taken(&self, id: &str) {
+        let mut open = self.requests();
+        if let Some(kind) = open.answered.remove(id) {
+            open.requests.insert(id.into(), kind);
+        }
     }
 
     /// Jack's own id of a request counts from 1 again in each Jack.
@@ -200,24 +279,16 @@ impl Line {
     ///
     /// Only the first answer counts. False if nothing was sent: the request is not open, or this is no answer
     /// to one of its kind. It is still open in the second case.
-    pub fn answer(&self, id: &str, answer: Answer, by: &str) -> bool {
+    pub fn answer(&self, id: &str, answer: Answer, by: Author<'_>) -> bool {
         let mut open = self.requests();
-        let reply = match (open.requests.get(id), answer) {
-            (Some(PendingRequest::PermissionRequest(_)), Answer::Allow) => {
-                permission(id, "allow", by)
-            }
-            (Some(PendingRequest::PermissionRequest(_)), Answer::Deny) => {
-                permission(id, "deny", by)
-            }
-            (Some(PendingRequest::QuestionRequest(_)), Answer::Chosen(chosen)) => {
-                question(id, false, &chosen, by)
-            }
-            (Some(PendingRequest::QuestionRequest(_)), Answer::Deny) => {
-                question(id, true, &BTreeMap::new(), by)
-            }
-            _ => return false,
+        let Some(kind) = open.requests.get(id).copied() else {
+            return false;
+        };
+        let Some(reply) = reply(kind, id, answer, by) else {
+            return false;
         };
         open.requests.remove(id);
+        open.answered.insert(id.into(), kind);
         self.send(reply);
         true
     }
@@ -226,11 +297,12 @@ impl Line {
     ///
     /// False if nothing was sent, because the line has ended. Jack does not confirm it, and says `busy` if no
     /// turn runs any more.
-    pub fn interrupt(&self, _: Recorded, by: &str) -> bool {
+    pub fn interrupt(&self, _: Recorded, by: Author<'_>) -> bool {
         // Held, so that the line cannot end in between.
         let open = self.requests();
         if !open.ended {
-            self.send(json!({ "type": "interrupt", "author": by }));
+            // With an id, so that nobody takes Jack's `busy` for the refusal of an answer.
+            self.send(json!({ "type": "interrupt", "author": by.to_string(), "id": INTERRUPT }));
         }
         !open.ended
     }
@@ -244,6 +316,7 @@ impl Line {
         let mut open = self.requests();
         open.ended = true;
         open.requests.clear();
+        open.answered.clear();
         let _ = self.out.send(None);
     }
 }
@@ -256,15 +329,39 @@ pub fn id_of(request: &PendingRequest) -> &str {
     }
 }
 
-/// Jack also takes other words for a yes. These two are the only ones it ever gets.
-fn permission(id: &str, decision: &'static str, by: &str) -> Value {
-    json!({ "type": "permission_reply", "request_id": id, "decision": decision, "author": by })
+/// `None` if this is no answer to a request of this kind. Jack names the `id` if it refuses the reply.
+fn reply(kind: Kind, id: &str, answer: Answer, by: Author<'_>) -> Option<Value> {
+    Some(match (kind, answer) {
+        (Kind::Permission, Answer::Allow) => permission(id, "allow", by),
+        (Kind::Permission, Answer::Deny) => permission(id, "deny", by),
+        (Kind::Question, Answer::Chosen(chosen)) => question(id, false, &chosen, by),
+        (Kind::Question, Answer::Deny) => question(id, true, &BTreeMap::new(), by),
+        _ => return None,
+    })
 }
 
-fn question(id: &str, declined: bool, chosen: &BTreeMap<String, Vec<String>>, by: &str) -> Value {
+/// Jack also takes other words for a yes. These two are the only ones it ever gets.
+fn permission(id: &str, decision: &'static str, by: Author<'_>) -> Value {
     json!({
-        "type": "question_reply", "request_id": id, "declined": declined, "answers": chosen, "author": by,
+        "type": "permission_reply", "request_id": id, "decision": decision, "author": by.to_string(), "id": id,
     })
+}
+
+fn question(
+    id: &str,
+    declined: bool,
+    chosen: &BTreeMap<String, Vec<String>>,
+    by: Author<'_>,
+) -> Value {
+    json!({
+        "type": "question_reply", "request_id": id, "declined": declined, "answers": chosen, "author": by.to_string(),
+        "id": id,
+    })
+}
+
+/// How long the line with these answers is. Jack refuses one above 1 MiB.
+pub fn length(id: &str, chosen: &BTreeMap<String, Vec<String>>, by: Author<'_>) -> usize {
+    question(id, false, chosen, by).to_string().len()
 }
 
 /// Jack sees the end of the line when this returns, because it drops the daemon's half.
@@ -282,11 +379,11 @@ async fn send(mut to: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver<Option<
 
 #[cfg(test)]
 mod tests {
-    use jack_pilot_proto::wire::resolved_by::DAEMON;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     use super::*;
 
+    const ALEX: Author<'_> = Author::Device("alex");
     const ASKS: &str = r#"{"type":"permission_request","request_id":"p1","tool":"Bash","input":{"command":"cargo test --workspace"},"reason":"Needs a yes.","timeout_ms":120000,"seq":7,"ts":1}"#;
     const QUESTION: &str = r#"{"type":"question_request","request_id":"q2","timeout_ms":120000,"seq":8,"questions":[{"id":"q0","header":"Branch","question":"Which one?","multiSelect":false,"options":[{"label":"login-fix","description":"The new one","preview":null}]}]}"#;
 
@@ -332,6 +429,9 @@ mod tests {
             r#"{"type":["frame"],"msg":{}}"#,
             r#"{"type":"permission_request","request_id":"p1"}"#,
             r#"{"type":"permission_resolved"}"#,
+            r#"{"type":"permission_resolved","request_id":"p1","by":"alex"}"#,
+            r#"{"type":"question_resolved","request_id":"q1","by":"alex"}"#,
+            r#"{"type":"question_resolved","request_id":"q1","by":"alex","declined":"no"}"#,
         ] {
             assert_eq!(Frame::read(damaged), None, "{damaged}");
         }
@@ -340,6 +440,18 @@ mod tests {
         assert_eq!(Frame::read(r#"{"type":"ready","proto":"1"}"#), ready(None));
         assert_eq!(Frame::read(r#"{"type":"ready"}"#), ready(None));
         assert_eq!(Frame::read(r#"{"type":"pong"}"#), Some(Frame::Other));
+        for (decision, yes, cancelled) in [
+            ("allow", true, false),
+            ("Always", true, false),
+            ("deny", false, false),
+            ("cancelled", false, true),
+        ] {
+            let line = json!({ "type": "permission_resolved", "request_id": "p1",
+                "decision": decision, "by": "alex", "seq": 9 });
+            let id = "p1".into();
+            let closed = Closed { id, yes, cancelled };
+            assert_eq!(Frame::read(&line.to_string()), Some(Frame::Closed(closed)));
+        }
     }
 
     #[tokio::test]
@@ -356,32 +468,33 @@ mod tests {
         assert_eq!(next().await, Some(hello));
 
         let chosen = BTreeMap::from([("q0".to_string(), vec!["login-fix".to_string()])]);
-        assert!(!line.answer("p1", Answer::Allow, "alex"));
-        line.asked(request(ASKS));
-        assert!(!line.answer("p1", Answer::Chosen(chosen.clone()), "alex"));
-        assert!(line.answer("p1", Answer::Deny, "alex"));
-        assert!(!line.answer("p1", Answer::Allow, "alex"));
-        line.asked(request(QUESTION));
-        assert!(!line.answer("q2", Answer::Allow, "alex"));
-        assert!(line.answer("q2", Answer::Chosen(chosen), "alex"));
-        line.asked(request(QUESTION));
-        assert!(line.answer("q2", Answer::Deny, DAEMON));
-        line.asked(request(ASKS));
+        assert!(!line.answer("p1", Answer::Allow, ALEX));
+        line.asked(&request(ASKS));
+        assert!(!line.answer("p1", Answer::Chosen(chosen.clone()), ALEX));
+        assert!(line.answer("p1", Answer::Deny, ALEX));
+        assert!(!line.answer("p1", Answer::Allow, ALEX));
+        line.asked(&request(QUESTION));
+        assert!(!line.answer("q2", Answer::Allow, ALEX));
+        assert!(line.answer("q2", Answer::Chosen(chosen), ALEX));
+        line.asked(&request(QUESTION));
+        assert!(line.answer("q2", Answer::Deny, Author::Daemon));
+        line.asked(&request(ASKS));
         line.closed("p1");
-        assert!(!line.answer("p1", Answer::Allow, "alex"));
-        line.asked(request(ASKS));
-        assert!(line.answer("p1", Answer::Allow, "alex"));
+        assert!(!line.answer("p1", Answer::Allow, ALEX));
+        line.asked(&request(ASKS));
+        assert!(line.answer("p1", Answer::Allow, ALEX));
 
         // Nothing is open once the line has ended, and nothing opens again.
-        line.asked(request(ASKS));
+        line.asked(&request(ASKS));
         line.end();
-        assert!(!line.answer("p1", Answer::Allow, "alex"));
-        line.asked(request(ASKS));
+        assert!(!line.answer("p1", Answer::Allow, ALEX));
+        line.asked(&request(ASKS));
         assert!(!line.is_open("p1"));
 
         let reply = |decision| {
             Some(json!({
-                "type": "permission_reply", "request_id": "p1", "decision": decision, "author": "alex",
+                "type": "permission_reply", "request_id": "p1", "decision": decision, "author": "device alex",
+                "id": "p1",
             }))
         };
         assert_eq!(next().await, reply("deny"));
@@ -389,14 +502,14 @@ mod tests {
             next().await,
             Some(json!({
                 "type": "question_reply", "request_id": "q2", "declined": false,
-                "answers": { "q0": ["login-fix"] }, "author": "alex",
+                "answers": { "q0": ["login-fix"] }, "author": "device alex", "id": "q2",
             }))
         );
         assert_eq!(
             next().await,
             Some(json!({
                 "type": "question_reply", "request_id": "q2", "declined": true, "answers": {},
-                "author": "@daemon",
+                "author": "@daemon", "id": "q2",
             }))
         );
         assert_eq!(next().await, reply("allow"));

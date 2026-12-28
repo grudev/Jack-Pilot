@@ -11,21 +11,21 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use jack_pilot_proto::wire::resolved_by::DAEMON;
-use jack_pilot_proto::wire::PendingRequest;
+use jack_pilot_proto::wire::Decision;
 use serde_json::{json, Value};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
 use tokio::task::block_in_place;
 use uuid::Uuid;
 
+use super::approvals::{By, Reply};
 use super::folder::Identity;
 use super::log::Writer;
 use super::process::{Failed, Process, Start};
-use super::source::Asked;
 use super::tests::{again, within, Setup, CHILD_DIR, TIMES};
-use super::{End, Follower, Times};
-use crate::audit::Action;
-use crate::jack::bridge::{self, Answer};
+use super::{End, Error, ErrorKind, Follower, Times};
+use crate::audit::{Action, Audit};
+use crate::devices::Device;
+use crate::jack::bridge::Author;
 use crate::jack::launch;
 use crate::state::tests::{assert_only_its_own, private_tempdir, unmarked_ends};
 
@@ -37,6 +37,7 @@ struct Jack {
     process: Process,
     follower: Follower,
     came: VecDeque<Value>,
+    audit: Audit,
 }
 
 impl Jack {
@@ -45,7 +46,6 @@ impl Jack {
         setup: &Setup,
         command: impl Fn(Uuid) -> Command,
         times: Times,
-        asked: Asked,
     ) -> Result<Self, Failed> {
         let id = Uuid::new_v4();
         let dir = setup.root.join("state/sessions").join(id.to_string());
@@ -54,7 +54,6 @@ impl Jack {
         let start = Start {
             command: &|| command(id),
             bridge: true,
-            asked,
         };
         let process = Process::spawn(&start, folder, times, log, false, &dir, id)?;
         let (_, follower) = process.history().clone().follow(0);
@@ -62,6 +61,7 @@ impl Jack {
             process,
             follower,
             came: VecDeque::new(),
+            audit: setup.state.audit(),
         })
     }
 
@@ -71,20 +71,46 @@ impl Jack {
 
     /// The next message of this type. Those before it are gone.
     async fn next(&mut self, kind: &str) -> Value {
+        let is_it = |frame: &Value| frame["msg"]["type"] == kind;
+        self.until(is_it).await["msg"].take()
+    }
+
+    /// The next request, as every client sees it.
+    async fn asks(&mut self) -> Value {
+        self.until(|frame| frame["type"] == "permission_request")
+            .await
+    }
+
+    async fn until(&mut self, is_it: impl Fn(&Value) -> bool) -> Value {
         within(async {
             loop {
-                while let Some(message) = self.came.pop_front() {
-                    if message["type"] == kind {
-                        return message;
+                while let Some(frame) = self.came.pop_front() {
+                    if is_it(&frame) {
+                        return frame;
                     }
                 }
                 assert!(self.follower.wait().await);
                 let frames = self.follower.read().unwrap();
                 let frames = frames.iter().map(|f| serde_json::from_str::<Value>(f));
-                self.came.extend(frames.map(|f| f.unwrap()["msg"].take()));
+                self.came.extend(frames.map(Result::unwrap));
             }
         })
         .await
+    }
+
+    /// As a paired device with this name.
+    async fn answer(&self, request: &Value, yes: bool, name: &str) -> Result<(), Error> {
+        let reply = if yes { Decision::Allow } else { Decision::Deny };
+        let key = jack_pilot_proto::Identity::generate().unwrap();
+        let by = By {
+            device: Device::new(key.fingerprint, name.into(), "alex".into()),
+            session: ("a session".into(), "login-fix".into()),
+            audit: self.audit.clone(),
+            is_paired: Box::new(|| true),
+        };
+        let id = request["request_id"].as_str().unwrap().to_string();
+        let approvals = self.process.approvals();
+        within(approvals.answer(id, Reply::Decision(reply), by)).await
     }
 
     async fn stop(self) -> Arc<End> {
@@ -111,17 +137,6 @@ fn program(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-type Requests = mpsc::UnboundedReceiver<(bridge::Line, PendingRequest)>;
-
-/// Leaves each request to the test.
-fn ask_the_test() -> (Asked, Requests) {
-    let (to, from) = mpsc::unbounded_channel();
-    let asked = move |line: &bridge::Line, request: &PendingRequest| {
-        let _ = to.send((line.clone(), request.clone()));
-    };
-    (Arc::new(asked), from)
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "only a part of the test after this one"]
 async fn bridge_fifty_sessions_for_the_next_test() {
@@ -136,12 +151,11 @@ async fn bridge_fifty_sessions_for_the_next_test() {
         settle: NEVER,
         ..TIMES
     };
-    let (asked, mut requests) = ask_the_test();
     let (runtime, together) = (Handle::current(), Barrier::new(FIFTY));
     let start = || {
         let _runtime = runtime.enter();
         together.wait();
-        let jack = Jack::start(&setup, stand_in(&setup), times, asked.clone());
+        let jack = Jack::start(&setup, stand_in(&setup), times);
         jack.unwrap_or_else(|_| panic!("one did not start"))
     };
     let mut jacks: Vec<Jack> = block_in_place(|| {
@@ -159,11 +173,11 @@ async fn bridge_fifty_sessions_for_the_next_test() {
     // Each line leads to its own Jack, also with an answer.
     for (number, jack) in jacks.iter_mut().enumerate() {
         jack.say("go");
-        let (line, request) = within(requests.recv()).await.unwrap();
+        let request = jack.asks().await;
         let by = format!("device-{number}");
-        assert!(line.answer(bridge::id_of(&request), Answer::Deny, &by));
+        jack.answer(&request, false, &by).await.unwrap();
         let result = jack.next("tool_result").await;
-        assert_eq!(result["output"], format!("denied by {by}"));
+        assert_eq!(result["output"], format!("denied by device {by}"));
         jack.next("result").await;
     }
     // With a copy of its end anywhere, one of them would not be over.
@@ -226,14 +240,11 @@ async fn bridge_short_programs_inherit_no_end() {
 async fn bridge_an_open_request_is_denied_when_the_line_ends() {
     let ask = json!([{ "ask": "touch new.txt" }, { "say": "after it" }]);
     let setup = Setup::new(json!([ask, ask]), TIMES);
-    let (asked, mut requests) = ask_the_test();
-    let jack = block_in_place(|| Jack::start(&setup, stand_in(&setup), TIMES, asked));
+    let jack = block_in_place(|| Jack::start(&setup, stand_in(&setup), TIMES));
     let mut jack = jack.unwrap_or_else(|_| panic!("it did not start"));
     jack.say("go");
-    let (line, request) = within(requests.recv()).await.unwrap();
-    let id = bridge::id_of(&request);
-    assert!(line.is_open(id));
-    line.end();
+    let request = jack.asks().await;
+    jack.process.approvals().end();
     // The second one asks when there is no line any more.
     for _ in 0..2 {
         let result = jack.next("tool_result").await;
@@ -241,10 +252,13 @@ async fn bridge_an_open_request_is_denied_when_the_line_ends() {
         assert_eq!(result["is_error"], true);
         jack.next("assistant").await;
         jack.next("result").await;
-        assert!(!line.answer(id, Answer::Allow, "alex"));
+        let late = jack.answer(&request, true, "alex").await;
+        assert_eq!(late.unwrap_err().kind, ErrorKind::NotPending);
         jack.say("go");
     }
-    assert!(requests.try_recv().is_err());
+    let (_, mut all) = jack.process.history().clone().follow(0);
+    let asked = |frame: &&String| frame.contains(r#""type":"permission_request""#);
+    assert_eq!(all.read().unwrap().iter().filter(asked).count(), 1);
     jack.stop().await;
 }
 
@@ -266,10 +280,7 @@ async fn bridge_both_starts_share_one_limit() {
         ..TIMES
     };
     let begin = Instant::now();
-    let refused = block_in_place(|| {
-        let asked = ask_the_test().0;
-        Jack::start(&setup, stand_in(&setup), times, asked)
-    });
+    let refused = block_in_place(|| Jack::start(&setup, stand_in(&setup), times));
     // On a slow machine the first start may already take all of the time, and then there is no second one.
     assert!(matches!(refused, Err(Failed::Silent { .. })));
     // With a time of its own, the second one would never be over sooner than this.
@@ -389,7 +400,6 @@ async fn bridge_real_session_for_the_next_test() {
     let model = scripted_model(answers);
     std::env::set_var("JACK_BASE_URL", model);
 
-    let (asked, mut requests) = ask_the_test();
     let command = |id| {
         let request = launch::Request {
             jack: jack.as_ref(),
@@ -403,7 +413,7 @@ async fn bridge_real_session_for_the_next_test() {
         assert!(launch.bridge, "{:?}", launch.warnings);
         launch.command()
     };
-    let jack = block_in_place(|| Jack::start(&setup, command, TIMES, asked));
+    let jack = block_in_place(|| Jack::start(&setup, command, TIMES));
     let mut jack = jack.unwrap_or_else(|_| panic!("it did not start"));
 
     // Of Jack itself, so that it is sure what must not be in the list of the shell.
@@ -424,12 +434,9 @@ async fn bridge_real_session_for_the_next_test() {
     assert!(!of_jack.contains(&format!("d{daemons}")), "{of_jack}");
 
     jack.say("List them");
-    let (line, request) = within(requests.recv()).await.unwrap();
-    let PendingRequest::PermissionRequest(asks) = &request else {
-        panic!("{request:?}");
-    };
-    assert_eq!(asks.input["command"], LIST);
-    assert!(line.answer(bridge::id_of(&request), Answer::Allow, "alex"));
+    let request = jack.asks().await;
+    assert_eq!(request["input"]["command"], LIST);
+    jack.answer(&request, true, "alex").await.unwrap();
     let result = jack.next("tool_result").await;
     let of_shell = result["output"].as_str().unwrap();
     assert!(
@@ -442,16 +449,16 @@ async fn bridge_real_session_for_the_next_test() {
     jack.next("result").await;
 
     jack.say("Now this");
-    let (line, request) = within(requests.recv()).await.unwrap();
-    assert!(line.answer(bridge::id_of(&request), Answer::Deny, DAEMON));
+    let request = jack.asks().await;
+    jack.answer(&request, false, DAEMON).await.unwrap();
     let result = jack.next("tool_result").await;
     assert_eq!(result["is_error"], true, "{result}");
     jack.next("result").await;
 
     // The second one comes when no turn runs. Jack says so, and the session goes on.
     jack.say("Now one that takes long");
-    let (line, request) = within(requests.recv()).await.unwrap();
-    assert!(line.answer(bridge::id_of(&request), Answer::Allow, "alex"));
+    let request = jack.asks().await;
+    jack.answer(&request, true, "alex").await.unwrap();
     within(async {
         while !setup.shop.join("begun.txt").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -462,7 +469,8 @@ async fn bridge_real_session_for_the_next_test() {
     let session = super::tests::named(&id);
     for turn_runs in [true, false] {
         let recorded = setup.record(Action::Interrupt { session });
-        assert!(line.interrupt(recorded, "alex"));
+        let line = jack.process.line().unwrap();
+        assert!(line.interrupt(recorded, Author::Device("alex")));
         if turn_runs {
             let result = jack.next("result").await;
             assert_eq!(result["stop_reason"], "interrupted", "{result}");
@@ -471,8 +479,8 @@ async fn bridge_real_session_for_the_next_test() {
 
     // Without an answer it is a no, and the session goes on.
     jack.say("And this");
-    let (line, _) = within(requests.recv()).await.unwrap();
-    line.end();
+    jack.asks().await;
+    jack.process.approvals().end();
     let result = jack.next("tool_result").await;
     assert_eq!(result["is_error"], true, "{result}");
     jack.next("result").await;

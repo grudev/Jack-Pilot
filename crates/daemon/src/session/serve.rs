@@ -8,12 +8,16 @@ use jack_pilot_proto::PROTO;
 use serde_json::Value;
 use tokio::task::JoinSet;
 
+use super::approvals::Reply;
 use super::log::note;
 use super::manager::{blocking, session_id};
 use super::{Error, ErrorKind, Follower, Manager, Prompt, Session};
 use crate::audit::{self, Action, Who};
 use crate::devices::Device;
 use crate::net::{check_hello, Connection, Outgoing, Path, Refusal, SendError, NO_HELLO};
+
+/// How many answers of one client may wait for the disk and for Jack at a time. The next one is refused.
+const MAX_ANSWERS: usize = 64;
 
 /// Serves a session connection until it is over. Other connections are not for this function, and it
 /// closes them.
@@ -44,6 +48,9 @@ pub async fn serve(mut connection: Connection, manager: Manager) {
     // it when this function returns.
     let mut messages = JoinSet::new();
     messages.spawn(pass_on(follower, to_client.clone()));
+    // Beside the others too: an answer waits until Jack has confirmed it, and an interrupt must not wait for
+    // that. One that has not begun ends with the connection, and then nobody has answered.
+    let mut answers = JoinSet::new();
     loop {
         let message = tokio::select! {
             message = connection.incoming.next() => message,
@@ -57,10 +64,27 @@ pub async fn serve(mut connection: Connection, manager: Manager) {
         };
         // Its Jack can be another one by now. What the client follows stays the same.
         let session = manager.current(&session).await;
-        if let Some(reply) = answer(&message, &session, &manager, device).await {
-            if send(to_client, &reply).await.is_err() {
-                return;
+        let reply = match read(&message) {
+            Ok(None) => continue,
+            Ok(Some(
+                ClientFrame::PermissionReply { id, .. } | ClientFrame::QuestionReply { id, .. },
+            )) if is_full(&mut answers) => {
+                let what = "too many answers of this connection wait; this one changed nothing";
+                error(Some(id), error_code::BUSY, what)
             }
+            Ok(Some(message)) if is_answer(&message) => {
+                let (manager, to_client) = (manager.clone(), to_client.clone());
+                answers.spawn(async move {
+                    let reply = carry_out(message, &session, &manager, device).await;
+                    let _ = send(&to_client, &reply).await;
+                });
+                continue;
+            }
+            Ok(Some(message)) => carry_out(message, &session, &manager, device).await,
+            Err(id) => error(id, error_code::BAD_FRAME, "the message is not valid"),
+        };
+        if send(to_client, &reply).await.is_err() {
+            return;
         }
     }
 }
@@ -90,7 +114,7 @@ async fn open(
         seq: position.newest,
         oldest_seq: position.oldest,
         running: position.in_turn,
-        pending: Vec::new(),
+        pending: position.open.into_iter().map(Incoming::Known).collect(),
     };
     Ok((session, ready, follower))
 }
@@ -125,24 +149,40 @@ async fn pass_on(mut follower: Follower, to_client: Outgoing) {
     }
 }
 
-/// `None` for a type that this daemon does not know.
-async fn answer(
-    message: &str,
+/// `None` for a type that this daemon does not know. The error is the id of a message that is not valid, if
+/// it has one.
+fn read(message: &str) -> Result<Option<ClientFrame>, Option<String>> {
+    match serde_json::from_str(message) {
+        Ok(Incoming::Known(message)) => Ok(Some(message)),
+        Ok(Incoming::Unknown(_)) => Ok(None),
+        Err(_) => {
+            let id = serde_json::from_str::<Value>(message).ok();
+            Err(id.and_then(|m| Some(m.get("id")?.as_str()?.to_string())))
+        }
+    }
+}
+
+/// Without a wait: the client could not interrupt meanwhile.
+fn is_full(answers: &mut JoinSet<()>) -> bool {
+    while answers.try_join_next().is_some() {}
+    answers.len() >= MAX_ANSWERS
+}
+
+fn is_answer(message: &ClientFrame) -> bool {
+    matches!(
+        message,
+        ClientFrame::PermissionReply { .. } | ClientFrame::QuestionReply { .. }
+    )
+}
+
+/// Returns what the client gets.
+async fn carry_out(
+    message: ClientFrame,
     session: &Arc<Session>,
     manager: &Manager,
     device: Device,
-) -> Option<AgentFrame> {
-    let message = match serde_json::from_str(message) {
-        Ok(Incoming::Known(message)) => message,
-        Ok(Incoming::Unknown(_)) => return None,
-        Err(_) => {
-            let id = serde_json::from_str::<Value>(message).ok();
-            let id = id.and_then(|m| Some(m.get("id")?.as_str()?.to_string()));
-            let what = "the message is not valid";
-            return Some(error(id, error_code::BAD_FRAME, what));
-        }
-    };
-    Some(match message {
+) -> AgentFrame {
+    match message {
         ClientFrame::Hello { .. } => {
             error(None, error_code::BAD_FRAME, "there was a hello already")
         }
@@ -154,12 +194,30 @@ async fn answer(
             let done = interrupt(session, manager, device).await;
             outcome(id, "an interrupt", done)
         }
-        // Nobody is asked anything yet.
-        ClientFrame::PermissionReply { id, .. } | ClientFrame::QuestionReply { id, .. } => {
-            let what = "this request is not open";
-            error(Some(id), error_code::NOT_PENDING, what)
+        ClientFrame::PermissionReply {
+            request_id,
+            decision,
+            id,
+        } => {
+            let reply = Reply::Decision(decision);
+            let done = answer(session, manager, device, request_id, reply).await;
+            outcome(id, "an answer", done)
         }
-    })
+        ClientFrame::QuestionReply {
+            request_id,
+            declined,
+            answers,
+            id,
+        } => {
+            let reply = if declined {
+                Reply::Declined
+            } else {
+                Reply::Chosen(answers)
+            };
+            let done = answer(session, manager, device, request_id, reply).await;
+            outcome(id, "an answer", done)
+        }
+    }
 }
 
 /// Of what the message with this id asked for.
@@ -212,6 +270,18 @@ async fn interrupt(session: &Arc<Session>, manager: &Manager, device: Device) ->
         audit.record(Who::device(&device), Action::Interrupt { session })
     };
     session.interrupt(by, record).await
+}
+
+async fn answer(
+    session: &Session,
+    manager: &Manager,
+    device: Device,
+    request: String,
+    reply: Reply,
+) -> Result<(), Error> {
+    let (manager, key) = (manager.clone(), device.fingerprint);
+    let is_paired = move || manager.device(&key).is_some();
+    session.answer(request, reply, device, is_paired).await
 }
 
 fn error(reference: Option<String>, code: &str, message: &str) -> AgentFrame {

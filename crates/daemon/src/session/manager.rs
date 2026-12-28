@@ -19,12 +19,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use anyhow::Context;
 use futures_util::{stream, StreamExt};
 use jack_pilot_proto::identity::{create_private_dir, write_private};
-use jack_pilot_proto::wire::{resolved_by, PendingRequest};
 use jack_pilot_proto::Fingerprint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, OwnedMutexGuard};
 use uuid::Uuid;
 
+use super::approvals::{By, Reply};
 use super::log::{self, note, History, Known, Writer};
 use super::process::{Failed, Process, Start, REPLACED};
 use super::project::{self, Project};
@@ -36,7 +36,7 @@ use crate::admin::printable;
 use crate::audit::{self, Action, Audit, Recorded, Who};
 use crate::awake::Awake;
 use crate::devices::{now, Device, Devices};
-use crate::jack::bridge::{self, Answer};
+use crate::jack::bridge::Author;
 use crate::jack::launch::{self, Launch};
 use crate::jack::version::{NEWEST_TESTED, OLDEST_TESTED};
 use crate::model::ForJack;
@@ -503,7 +503,6 @@ impl Manager {
         let start = Start {
             command: &command,
             bridge: launch.bridge,
-            asked: Arc::new(deny_at_once),
         };
         let spawned = Process::spawn(&start, folder.identity, times, log, resumed, dir, id);
         spawned.map_err(|failed| match failed {
@@ -802,11 +801,6 @@ impl Manager {
         let lock = self.0.sessions.lock();
         lock.unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// Nobody can be asked yet. So a request gets the answer that a Jack without a private line gives itself.
-fn deny_at_once(line: &bridge::Line, request: &PendingRequest) {
-    line.answer(bridge::id_of(request), Answer::Deny, resolved_by::DAEMON);
 }
 
 fn no_such_session(id: Uuid) -> Error {
@@ -1138,11 +1132,31 @@ impl Session {
         let recorded = blocking(move || {
             record().map_err(|e| Error::new(ErrorKind::NotRecorded, format!("{e:#}")))
         });
-        if line.interrupt(recorded.await?, by) {
+        if line.interrupt(recorded.await?, Author::Device(by)) {
             Ok(())
         } else {
             Err(cannot(LINE_ENDED))
         }
+    }
+
+    /// Answers the request with this id for a device, see `approvals.rs`. `is_paired` says whether the device
+    /// is still trusted.
+    pub(super) async fn answer(
+        &self,
+        request: String,
+        reply: Reply,
+        device: Device,
+        is_paired: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        let ended = || Error::new(ErrorKind::NotPending, "Jack does not run");
+        let process = self.process.as_ref().ok_or_else(ended)?;
+        let by = By {
+            device,
+            session: (self.id.to_string(), self.name()),
+            audit: self.audit.clone(),
+            is_paired: Box::new(is_paired),
+        };
+        process.approvals().answer(request, reply, by).await
     }
 
     /// Closes Jack's input and waits for its end. A turn that takes longer than [`Times::close`] is cut
