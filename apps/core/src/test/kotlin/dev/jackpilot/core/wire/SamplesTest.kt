@@ -329,7 +329,11 @@ class SamplesTest {
     private val pilotMessages: Samples<PilotMessage> = mapOf(
         "pilot_message.prompt.json" to Known(PilotMessage.Prompt("p-0001", "Fix the login test.")),
         "pilot_message.turn_lost.json" to Known(PilotMessage.TurnLost),
-        "pilot_message.session_started.json" to Known(PilotMessage.SessionStarted(resumed = true)),
+        "pilot_message.session_started.json" to
+            Known(PilotMessage.SessionStarted(resumed = true, approvals = true)),
+        "pilot_message.session_started.no_approvals.json" to
+            Known(PilotMessage.SessionStarted(resumed = true, approvals = null)),
+        "pilot_message.approvals_lost.json" to Known(PilotMessage.ApprovalsLost),
         "pilot_message.session_stopped.json" to Known(PilotMessage.SessionStopped(requested = true)),
         "pilot_message.line_dropped.json" to Known(
             PilotMessage.LineDropped(DropReason.TOO_LONG, bytes = 20_000_000, was = DroppedType.RESULT),

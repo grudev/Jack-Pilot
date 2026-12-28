@@ -157,20 +157,31 @@ If you stopped the setup while it had the daemon off for a moment, the next `set
 - **Both sides prove their key** on every connection, with TLS 1.3. The phone knows the key of the Mac from the pairing code.
 - **Private addresses only.** The daemon refuses to listen on a public address or on all interfaces at once.
 - **No outside service.** Jack Pilot contacts none while it runs: no account, no relay, no telemetry. Jack itself still talks to the model that you gave it.
-- **Shell commands are refused in these sessions.** Jack asks before it runs one, and today nobody can answer from the phone.
-- **Files and MCP tools:** Jack changes files in the folder of the session without asking, and it uses the tools of its MCP servers without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.git` and `.jack`. It also keeps these tools out of `~/.jack-pilot`.
-- **Every paired device has the same rights.** Each can start and stop sessions, send prompts and remove any other device. So revoke a lost phone at once.
-- **The audit log** in `~/.jack-pilot` keeps each prompt from a device in full, with a password if you typed one into it. It is never shortened.
+- **Shell commands are refused in these sessions.** Jack asks before it runs one, and a released Jack can't pass that question on. That needs a Jack with the option `--bridge-fd`: see [below](#with-a-jack-that-has---bridge-fd).
+- **Files and MCP tools:** Jack changes files in the folder of the session without asking, and it uses the tools of its MCP servers without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.git` and `.jack`. It also keeps these tools out of `~/.jack-pilot`. The guard refuses before Jack asks anybody, so no answer lifts that.
+- **Every paired device has the same rights.** Each can start and stop sessions, send prompts, answer what Jack asks and remove any other device. So revoke a lost phone at once.
+- **The audit log** in `~/.jack-pilot` keeps each prompt from a device in full, with a password if you typed one into it. An answer of a device to a request is written there too, with the whole command or question, before Jack gets it. An answer that Jack did not get can be missing, for example one that came too late. Jack Pilot shortens neither prompts nor answers there.
 
 ### What trust means
 
 Sessions only start in folders that Jack trusts. Jack reads the settings, hooks, MCP servers, skills and `JACK.md` of a trusted project, and it can start the programs that they name. A link in such a project can also bring in files from outside it, Jack Pilot's own included. **So only trust a project whose contents you know.**
 
+### With a Jack that has `--bridge-fd`
+
+No released Jack has this option. With one that has it:
+
+- **Approvals:** Jack asks before it runs a shell command, and waits. A paired device answers with the terminal client, in `jack-pilot-client chat`. The first answer that Jack takes counts. It is in the audit log with the whole command.
+- **Interrupting:** Ctrl-C in that chat stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device.
+- **The phone app** can do none of this yet.
+- **Not fully tested yet:** the full check of approvals with the terminal client and a real Jack that has this option is still to come. So far, automatic tests cover single parts: such a Jack with the daemon, and the terminal client with a stand-in for Jack.
+
+**A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
+
 ## What doesn't work yet
 
-- **Approvals and questions:** you can't allow a shell command or answer a question from the phone.
+- **Approvals and questions:** you can't allow a shell command or answer a question. That needs a Jack with the option `--bridge-fd`, which no released one has, and even then it works only [with the terminal client](#with-a-jack-that-has---bridge-fd), not in the app.
 - **Notifications:** the phone doesn't tell you when Jack is done or needs you.
-- **Interrupting:** you can stop a session, but not a single answer.
+- **Interrupting:** you can stop a session, but not a single answer. The same holds here: it needs such a Jack and the terminal client.
 - **The test of the setup** isn't confirmed by the app, see [Pairing](#pairing).
 - **Away from home** you need a WireGuard that somebody else runs. Without one, phone and Mac have to be in the same network.
 - **After a restart** of the Mac nothing runs until you have logged in.

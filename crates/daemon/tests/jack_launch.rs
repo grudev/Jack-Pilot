@@ -3,6 +3,8 @@
 //! The ignored tests start the real Jack against a scripted model on this Mac. Each has a temporary
 //! folder with a home of its own, so that nothing is read from or written to the user's `~/.jack`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,6 +28,7 @@ const FAKE_JACK: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo 'jack 1.2.3' ;;
   --plugin-dir) cat "$2/hooks/hooks.json" ;;
+  --bridge-fd) echo "error: --bridge-fd: descriptor $2 is not open" >&2; exit 1 ;;
   --dump-mcp) echo '[{"name":"tickets","command":"no-such-program"},{"name":"files","command":"sh"},{"name":"remote","command":null}]' ;;
 esac
 "#;
@@ -141,6 +144,8 @@ fn launch_has_exactly_the_known_options() {
         assert_eq!(launch.program, setup.jack);
         assert_eq!(launch.folder, setup.folder);
         assert_eq!(launch.version, "jack 1.2.3");
+        // Its descriptor is known only at the start.
+        assert!(launch.bridge);
         assert_eq!(
             strings(&launch.args),
             [
@@ -1849,6 +1854,186 @@ fn guard_start_message_names_git() {
     std::fs::remove_file(&git).unwrap();
     symlink(".git", &git).unwrap();
     says_git("loop");
+}
+
+/// Puts a stand-in for git where a start with this `PATH` finds it. It writes down each question, and then
+/// `answers`.
+fn stand_in_git(root: &Path, answers: &str) -> String {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = known ] && exit\necho \"$*\" >> '{}'\n{answers}\n",
+        root.join("questions").display()
+    );
+    known_script(&bin.join("git"), &text);
+    format!("{}:/usr/bin:/bin", bin.display())
+}
+
+/// What the stand-in was asked, in this order.
+fn questions(root: &Path) -> Vec<String> {
+    let asked = std::fs::read_to_string(root.join("questions")).unwrap_or_default();
+    asked.lines().map(Into::into).collect()
+}
+
+/// Needs 5 s for the first question, and says at once that nothing is configured from the second one on.
+fn slow_once(root: &Path) -> String {
+    let asked = root.join("questions");
+    let first = format!("[ $(wc -l < '{}') -eq 1 ] && sleep 5", asked.display());
+    stand_in_git(root, &format!("{first}\nexit 0"))
+}
+
+#[test]
+fn launch_waits_for_a_git_that_is_slow_once() {
+    let setup = Setup::new();
+    let path = slow_once(&setup.root);
+    let session = Session::New(Uuid::new_v4());
+    let launch = setup.launch(GUARD.as_ref(), session, &[("PATH", &path)]);
+    launch.unwrap();
+    let asked = questions(&setup.root);
+    // The guard gave up on the first one. Then the daemon waited for git, and the guard asked again.
+    assert!(asked[0].contains("config --list"), "{asked:?}");
+    assert_eq!(asked[1], "--version", "{asked:?}");
+    assert!(asked.last().unwrap().contains("config --list"), "{asked:?}");
+}
+
+#[test]
+fn launch_refuses_a_git_that_never_answers_in_time_for_a_person() {
+    let setup = Setup::new();
+    let path = stand_in_git(&setup.root, "sleep 60");
+    let session = Session::New(Uuid::new_v4());
+    let start = Instant::now();
+    let refused = setup.launch(GUARD.as_ref(), session, &[("PATH", &path)]);
+    assert!(start.elapsed() < Duration::from_secs(30));
+    let refused = format!("{:#}", refused.unwrap_err());
+    // For the log: which git, and about what.
+    let git = setup.root.join("bin/git");
+    let which = format!("{} did not answer in time", git.display());
+    assert!(
+        refused.starts_with("git did not answer in time"),
+        "{refused}"
+    );
+    assert!(refused.contains(&which), "{refused}");
+    // It had more than one chance.
+    let asked = questions(&setup.root);
+    assert!(asked.iter().any(|q| q == "--version"), "{asked:?}");
+}
+
+#[test]
+fn launch_does_not_ask_again_after_a_wrong_answer_of_the_guard() {
+    let setup = Setup::new();
+    let path = stand_in_git(&setup.root, "exit 0");
+    let runs = setup.root.join("runs");
+    let slow = format!(
+        "echo 'Cannot check a.txt: git gives no answer about the settings: {} did not answer in time.' >&2",
+        setup.root.join("bin/git").display()
+    );
+    let allows = "echo 'jack-pilot-guard: allowed'";
+    let wrong = "the guard gives a wrong answer";
+    for (answer, right, expected) in [
+        // The first call is one that has to be refused.
+        (allows.to_string(), 0, wrong),
+        // Also if it speaks of a slow git at the same time.
+        (format!("{slow}\n{allows}"), 0, "Jack is not started"),
+        // The fourth is the first that has to be allowed.
+        ("exit 2".into(), 3, wrong),
+    ] {
+        let _ = std::fs::remove_file(&runs);
+        let text = format!("#!/bin/sh\necho run >> '{}'\n{answer}\n", runs.display());
+        let guard = script(&setup.root.join("guard"), &text);
+        let session = Session::New(Uuid::new_v4());
+        let refused = setup.launch(&guard, session, &[("PATH", &path)]);
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.starts_with(expected), "{answer}: {refused}");
+        let runs = std::fs::read_to_string(&runs).unwrap().lines().count();
+        assert_eq!(runs, right + 1, "{answer}");
+    }
+    assert_eq!(questions(&setup.root), [""; 0]);
+}
+
+#[test]
+fn launch_does_not_ask_a_damaged_repository_again() {
+    let setup = Setup::new();
+    // As git ends when it cannot read a repository or a configuration.
+    let path = stand_in_git(&setup.root, "exit 128");
+    let refusal = || {
+        let session = Session::New(Uuid::new_v4());
+        let refused = setup.launch(GUARD.as_ref(), session, &[("PATH", &path)]);
+        format!("{:#}", refused.unwrap_err())
+    };
+    let settings = refusal();
+    assert_eq!(questions(&setup.root).len(), 1);
+    std::fs::create_dir(setup.folder.join(".git")).unwrap();
+    let damaged = refusal();
+    assert_eq!(questions(&setup.root).len(), 2);
+    for (refused, about) in [
+        (settings, "about the user's settings"),
+        (damaged, "about the repository in"),
+    ] {
+        let expected = "Jack is not started, because git does not answer the guard here. ";
+        assert!(refused.starts_with(expected), "{refused}");
+        assert!(refused.contains(about), "{refused}");
+        assert!(!refused.contains("in time"), "{refused}");
+    }
+}
+
+/// Only the daemon waits for git, before a start. The guard that Jack calls refuses.
+#[test]
+fn guard_keeps_its_limits_during_a_session() {
+    let setup = Setup::new();
+    let path = stand_in_git(&setup.root, "exit 0");
+    let session = Session::New(Uuid::new_v4());
+    let launch = setup.launch(GUARD.as_ref(), session, &[("PATH", &path)]);
+    launch.unwrap();
+    let git = setup.root.join("bin/git");
+    let state = setup.state.display();
+    let command = format!(
+        "'{GUARD}' guard --git '{}' --state '{state}')",
+        git.display()
+    );
+    // Nothing in its command says that it may wait longer.
+    let hook = format!("{:?}", hook(&setup));
+    assert!(hook.contains(&command), "{hook}");
+
+    std::fs::remove_file(setup.root.join("questions")).unwrap();
+    slow_once(&setup.root);
+    let call = write_of(&setup, setup.folder.join("a.txt"));
+    let refused = verdict(&setup, &call).expect("the guard waited for git");
+    assert!(refused.contains("did not answer in time"), "{refused}");
+    assert_eq!(questions(&setup.root).len(), 1);
+    // With a git that answers, the next call may run.
+    assert_eq!(patient_verdict(|| self::hook(&setup), &call), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_reads_what_to_do_when_git_does_not_answer() {
+    let mut setup = common::Setup::new(json!([])).await;
+    setup.pair();
+    let start = |setup: &common::Setup| {
+        let mut client = setup.client(&["--json", "start", "shop-api"]);
+        assert_ne!(client.end(), 0);
+        client.messages().remove(0)
+    };
+    // The daemon looks for git at each start.
+    stand_in_git(&setup.root, "sleep 60");
+    let expected = "git on the Mac did not answer in time, so Jack was not started. Try again when the \
+                    Mac is less busy. If that doesn't help, run `git status` in the project's folder in a \
+                    terminal there and see whether it answers.";
+    let refused = json!({ "client": "error", "code": "busy", "message": expected });
+    assert_eq!(start(&setup), refused);
+    let log = setup.daemon_log();
+    let git = setup.root.join("bin/git");
+    let which = format!("{} did not answer in time", git.display());
+    assert!(log.contains(": git did not answer in time"), "{log}");
+    assert!(log.contains(&which), "{log}");
+
+    // Waiting does not mend a repository, so nobody is told to.
+    stand_in_git(&setup.root, "exit 128");
+    let refused =
+        json!({ "client": "error", "code": "busy", "message": "Jack could not be started" });
+    assert_eq!(start(&setup), refused);
+    assert!(setup
+        .daemon_log()
+        .contains("git does not answer the guard here"));
 }
 
 #[test]

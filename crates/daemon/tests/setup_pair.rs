@@ -525,6 +525,53 @@ async fn a_test_stays_open_while_the_device_has_a_connection() {
     assert_eq!(third.confirm(&test).await, "not_pending");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_test_of_another_device_stays_open_when_one_leaves() {
+    let mut setup = Setup::new(json!([])).await;
+    setup.pair();
+    let leaving_dir = setup.root.join("other-client");
+    pair_another(&mut setup, &leaving_dir);
+    let (dir, leaving_key) = (setup.client_dir(), device_key(&leaving_dir).fingerprint);
+    let mut stays = Device::connect(&setup, &dir).await;
+    let mut leaves = Device::connect(&setup, &leaving_dir).await;
+
+    let waits = send_test(&setup, &device_key(&dir).fingerprint, PATIENCE);
+    let test = stays.test().await;
+    // Its own test ends in the moment in which the daemon has noticed that it is gone.
+    let ends = send_test(&setup, &leaving_key, PATIENCE);
+    leaves.test().await;
+    drop(leaves);
+    assert_eq!(ends.join().unwrap()["tested"], "went_away");
+
+    assert_eq!(stays.confirm(&test).await, "confirmed");
+    assert_eq!(waits.join().unwrap()["tested"], "confirmed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_test_reaches_each_connection_of_the_device() {
+    let mut setup = Setup::new(json!([])).await;
+    setup.pair();
+    let dir = setup.client_dir();
+    let mut connections = Vec::new();
+    for _ in 0..3 {
+        let mut connection = Device::connect(&setup, &dir).await;
+        // The daemon answers only on a connection that already counts for the next test.
+        assert_eq!(connection.confirm("no-test").await, "not_pending");
+        connections.push(connection);
+    }
+
+    let waits = send_test(&setup, &device_key(&dir).fingerprint, PATIENCE);
+    let mut tests = Vec::new();
+    for connection in &mut connections {
+        tests.push(connection.test().await);
+    }
+    assert!(tests.iter().all(|test| *test == tests[0]), "{tests:?}");
+    // One confirmation is enough, on any of them.
+    assert_eq!(connections[2].confirm(&tests[0]).await, "confirmed");
+    assert_eq!(waits.join().unwrap()["tested"], "confirmed");
+    assert_eq!(connections[0].confirm(&tests[0]).await, "not_pending");
+}
+
 /// A paired client, and in place of the daemon somebody who says these messages after `ready` and one more
 /// after each confirmation but the last. What the client sends is kept.
 async fn with_events(events: Vec<Value>) -> (Setup, Arc<std::sync::Mutex<Vec<Value>>>) {

@@ -117,7 +117,8 @@ fn restart(
 fn jack_got(setup: &Setup, session: &str, count: usize) -> [Value; 3] {
     let of_session = |call: &Value| {
         let args = call["args"].as_array().unwrap();
-        args.contains(&"--print".into()) && args.contains(&session.into())
+        // The question whether it takes a private line has the same arguments, after its own.
+        args.first() == Some(&"--print".into()) && args.contains(&session.into())
     };
     let env = eventually("Jack was started", || {
         let got = std::fs::read_to_string(setup.root.join("bin/got")).unwrap();

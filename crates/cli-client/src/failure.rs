@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use jack_pilot_proto::wire::error_code;
+
 use crate::screen::printable;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,7 @@ impl Failure {
     /// 2 is for a wrong command line.
     pub fn exit_code(&self) -> u8 {
         match self {
+            Self::Refused { code, .. } if code == error_code::NOT_PENDING => 6,
             Self::Lost(_) | Self::Refused { .. } => 1,
             Self::Offline => 3,
             Self::NotPaired => 4,

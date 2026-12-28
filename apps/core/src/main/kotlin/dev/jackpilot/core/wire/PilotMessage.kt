@@ -21,12 +21,24 @@ sealed interface PilotMessage : WireMessage {
         override fun toJson() = buildJsonObject { put("type", "pilot_turn_lost") }
     }
 
-    /** Jack runs now. [resumed] is false only the first time. */
-    data class SessionStarted(val resumed: Boolean) : PilotMessage {
+    /**
+     * Jack runs now. [resumed] is false only the first time.
+     *
+     * @property approvals whether this Jack asks the daemon for approvals and its turns can be
+     * interrupted. The next one can be different. Null if that is not known: older daemons did not
+     * say it.
+     */
+    data class SessionStarted(val resumed: Boolean, val approvals: Boolean? = null) : PilotMessage {
         override fun toJson() = buildJsonObject {
             put("type", "pilot_session_started")
             put("resumed", resumed)
+            approvals?.let { put("approvals", it) }
         }
+    }
+
+    /** Jack goes on, but until the session is resumed, nothing can be approved or interrupted. */
+    data object ApprovalsLost : PilotMessage {
+        override fun toJson() = buildJsonObject { put("type", "pilot_approvals_lost") }
     }
 
     /** Jack no longer runs. [requested] is false when it ended by itself. */
@@ -68,7 +80,9 @@ sealed interface PilotMessage : WireMessage {
                 when (name) {
                     "pilot_prompt" -> Prompt(text("id"), text("text"))
                     "pilot_turn_lost" -> TurnLost
-                    "pilot_session_started" -> SessionStarted(flag("resumed"))
+                    "pilot_session_started" ->
+                        SessionStarted(flag("resumed"), optionalFlag("approvals"))
+                    "pilot_approvals_lost" -> ApprovalsLost
                     "pilot_session_stopped" -> SessionStopped(flag("requested"))
                     "pilot_line_dropped" ->
                         LineDropped(text("why"), number("bytes"), optionalText("was"))

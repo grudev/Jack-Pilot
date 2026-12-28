@@ -431,7 +431,7 @@ data class DeviceInfo(
  * @property action the list is open: show one you don't know with its name
  * @property by the device that did it. Null means at the Mac itself, except for `unreadable`
  * @property device the device that was revoked
- * @property text the prompt
+ * @property text the prompt, or a request of Jack's with its answer
  * @property last the short form of the key of the last device that is counted in [count]
  */
 data class AuditEntry(

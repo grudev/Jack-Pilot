@@ -128,6 +128,8 @@ class ChatLogTest {
             ChatRow.Prompt("43.0", ts(43), "Fix the login test.", null, "My Android", true),
         ),
         "pilot_message.session_started.json" to row(43, ts(43), Kind.Resumed),
+        "pilot_message.session_started.no_approvals.json" to row(43, ts(43), Kind.Resumed),
+        "pilot_message.approvals_lost.json" to row(43, ts(43), Kind.Unknown),
         "pilot_message.session_stopped.json" to row(43, ts(43), Kind.Stopped),
         "pilot_message.turn_lost.json" to Becomes.Row(
             // It comes alone here, without the 42 messages before it.

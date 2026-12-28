@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::Audit;
 use crate::devices::{self, Devices};
+use crate::jack::launch;
 use crate::model;
 use crate::own_log;
 
@@ -587,12 +588,10 @@ fn exclude_from_backups(tmutil: &Path, dir: &Path) -> Result<()> {
             tmutil.display()
         )
     };
-    let out = Command::new(tmutil)
-        .arg("addexclusion")
-        .arg(dir)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(failed)?;
+    let mut command = Command::new(tmutil);
+    command.arg("addexclusion").arg(dir).stdin(Stdio::null());
+    launch::keep_files_away(&mut command);
+    let out = command.output().with_context(failed)?;
     if !out.status.success() {
         bail!("{} ({})", failed(), out.status);
     }
@@ -603,6 +602,7 @@ fn exclude_from_backups(tmutil: &Path, dir: &Path) -> Result<()> {
 pub(crate) mod tests {
     use std::fs::Permissions;
     use std::io::{BufRead, BufReader};
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Child;
 
@@ -628,6 +628,29 @@ pub(crate) mod tests {
         let private = Permissions::from_mode(0o700);
         let mut builder = tempfile::Builder::new();
         builder.permissions(private).tempdir().unwrap()
+    }
+
+    /// Two ends of a line as another thread has them that did not mark them close-on-exec yet. Their numbers are
+    /// higher than any that a short program has by itself.
+    pub(crate) fn unmarked_ends() -> [OwnedFd; 2] {
+        let ends = std::os::unix::net::UnixStream::pair().unwrap();
+        [ends.0, ends.1].map(|end| {
+            // SAFETY: gives a new descriptor, which nobody else has, or an error.
+            let copy = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_DUPFD, 200) };
+            assert!(copy >= 200);
+            // SAFETY: as above.
+            unsafe { OwnedFd::from_raw_fd(copy) }
+        })
+    }
+
+    /// `open` is what `ls /dev/fd` said in a short program. `ls` opens a few files itself.
+    pub(crate) fn assert_only_its_own(open: &str) {
+        let numbers: Vec<u32> = open
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert!(numbers.starts_with(&[0, 1, 2]), "{open}");
+        assert!(numbers.iter().all(|number| *number < 10), "{open}");
     }
 
     pub(crate) fn refusal<T>(result: Result<T>) -> String {
@@ -1192,6 +1215,16 @@ pub(crate) mod tests {
         }
         xattr(&["-d", mark]);
         assert_eq!(asked(), once);
+    }
+
+    #[test]
+    fn tmutil_gets_no_open_files_of_the_daemon() {
+        let tmp = private_tempdir();
+        let _ends = unmarked_ends();
+        let tool = stand_in(tmp.path(), r#"echo $(/bin/ls /dev/fd) > "$0.open""#);
+        open_and_wait(&tmp.path().join("pilot"), &tool).unwrap();
+        let open = std::fs::read_to_string(tmp.path().join("tmutil.open"));
+        assert_only_its_own(&open.unwrap());
     }
 
     #[test]

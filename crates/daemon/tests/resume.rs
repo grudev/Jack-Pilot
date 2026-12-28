@@ -868,6 +868,31 @@ async fn resume_over_control_is_in_the_audit_log() {
     assert_eq!(entries[0], expected);
 }
 
+/// A Jack that runs keeps the name of its start.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_starts_jack_with_the_new_name() {
+    let setup = Setup::new(json!([]));
+    let mut phone = setup.control().await;
+    let id = phone.start("shop-api", "login-fix").await;
+    let mut client = setup.follow(&id, 0).await;
+    let first = client.until("system").await;
+    assert_eq!(first.last().unwrap()["msg"]["name"], "login-fix");
+    // With a conversation, so that the second Jack goes on with it.
+    client.say("p-1", "Fix the login").await;
+    client.until("result").await;
+
+    let rename = json!({ "op": "rename_session", "session": id, "name": "shop-login" });
+    let renamed = phone.ask(rename).await;
+    assert_eq!(renamed["result"], "renamed", "{renamed}");
+    phone.stop(&id).await;
+    assert_eq!(phone.resume(&id).await["name"], "shop-login");
+
+    client.until_resumed().await;
+    let second = client.until("system").await;
+    assert_eq!(second.last().unwrap()["msg"]["name"], "shop-login");
+    assert_eq!(setup.goes_on(&id), [false, true]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_after_jack_alone_died() {
     let script = json!({ "first": [[{ "say": "one" }, { "crash": 9 }]], "resumed": [] });

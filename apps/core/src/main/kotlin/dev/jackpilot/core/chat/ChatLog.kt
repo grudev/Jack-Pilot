@@ -175,7 +175,8 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
         if (read == null) return note(seq, ts, ChatRow.Kind.Unreadable)
         val message = (read as? Incoming.Known)?.message
         when (message) {
-            null -> note(seq, ts, ChatRow.Kind.Unknown)
+            // The app has no words for the second one yet.
+            null, PilotMessage.ApprovalsLost -> note(seq, ts, ChatRow.Kind.Unknown)
             // Has its row already.
             is PilotMessage.Prompt -> Unit
             PilotMessage.TurnLost -> append(seq) { key ->

@@ -723,7 +723,21 @@ fn pilot_messages() -> Samples<Incoming<PilotMessage>> {
         ),
         (
             "pilot_message.session_started.json",
-            Known(PilotMessage::SessionStarted { resumed: true }),
+            Known(PilotMessage::SessionStarted {
+                resumed: true,
+                approvals: Some(true),
+            }),
+        ),
+        (
+            "pilot_message.session_started.no_approvals.json",
+            Known(PilotMessage::SessionStarted {
+                resumed: true,
+                approvals: None,
+            }),
+        ),
+        (
+            "pilot_message.approvals_lost.json",
+            Known(PilotMessage::ApprovalsLost),
         ),
         (
             "pilot_message.session_stopped.json",
@@ -931,6 +945,7 @@ variants!(PilotMessage, pilot_message, PILOT_MESSAGES, {
     PilotMessage::Prompt { .. } => "pilot_prompt",
     PilotMessage::TurnLost => "pilot_turn_lost",
     PilotMessage::SessionStarted { .. } => "pilot_session_started",
+    PilotMessage::ApprovalsLost => "pilot_approvals_lost",
     PilotMessage::SessionStopped { .. } => "pilot_session_stopped",
     PilotMessage::LineDropped { .. } => "pilot_line_dropped",
 });

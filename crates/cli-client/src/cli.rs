@@ -2,22 +2,23 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use jack_pilot_proto::wire::{
-    error_code, path, ControlEvent, ControlOp, ControlResult, SessionInfo,
+    error_code, path, ControlEvent, ControlOp, ControlResult, Decision, SessionInfo,
 };
 use serde_json::{json, Value};
 
+use crate::answer::How;
 use crate::client::Client;
 use crate::control::Control;
 use crate::failure::Failure;
 use crate::folder::Folder;
 use crate::screen::{printable, Screen};
-use crate::{chat, pair};
+use crate::{answer, chat, pair};
 
 /// The daemon refuses a longer one.
 const MAX_SESSION_ID: usize = 64;
@@ -28,7 +29,7 @@ const MAX_SESSION_ID: usize = 64;
     version,
     about = "Follows and steers the Jack sessions on a paired Mac, as the phone does",
     after_help = "Exit codes: 0 good, 1 failed or refused, 2 wrong command line, 3 machine offline, \
-                  4 this device isn't paired, 5 wrong key"
+                  4 this device isn't paired, 5 wrong key, 6 already answered, so this changed nothing"
 )]
 struct Cli {
     #[command(flatten)]
@@ -85,8 +86,38 @@ enum Command {
     /// Follow a session. Each line of standard input is a prompt.
     ///
     /// It connects again by itself, and goes on after the last message that it has shown. When the
-    /// input ends, it waits for the answers and ends too. Ctrl-C ends it at once.
+    /// input ends, it waits for the answers and ends too.
+    ///
+    /// When Jack asks, the next line is the answer: y or n for a permission, numbers for a question. What was
+    /// typed before that is a prompt. Ctrl-C interrupts the turn. Answers and interrupts need a Jack with the
+    /// option `--bridge-fd`, which no released Jack has. With every Jack, a second Ctrl-C within three seconds
+    /// ends the chat, unless a line was typed in between.
     Chat { session: String },
+    /// Allow what Jack asks in this request. It prints the whole request.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
+    Approve {
+        session: String,
+        /// As `chat` shows it. Each request has its own
+        request: String,
+    },
+    /// Deny what Jack asks in this request. It prints the whole request.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
+    Deny { session: String, request: String },
+    /// Answer the questions in this request. It prints the whole request.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
+    Answer {
+        session: String,
+        request: String,
+        /// For each question the number of an option, or several as in 1,3 if the question allows it
+        #[arg(required_unless_present = "decline", conflicts_with = "decline")]
+        choices: Vec<String>,
+        /// Answer none of them
+        #[arg(long)]
+        decline: bool,
+    },
+    /// Stop the turn that runs now, if there is one.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
+    Interrupt { session: String },
 }
 
 pub fn main() -> ExitCode {
@@ -111,12 +142,17 @@ pub fn main() -> ExitCode {
         Err(e) => {
             let failure = e.downcast_ref::<Failure>();
             let code = failure.map_or("failed", Failure::code);
+            // Somebody else was faster, and nothing went wrong.
+            let (what, start) = match code {
+                error_code::NOT_PENDING => ("already_answered", ""),
+                _ => ("error", "error: "),
+            };
             if screen.json {
-                let json = json!({ "client": "error", "code": code, "message": format!("{e:#}") });
+                let json = json!({ "client": what, "code": code, "message": format!("{e:#}") });
                 let _ = screen.show_json(&json);
             }
             // Not `eprintln`, which panics when nobody reads it any more.
-            let _ = writeln!(io::stderr(), "error: {e:#}");
+            let _ = writeln!(io::stderr(), "{start}{e:#}");
             ExitCode::from(failure.map_or(1, Failure::exit_code))
         }
     }
@@ -143,6 +179,31 @@ fn run(cli: Cli, screen: Screen) -> Result<()> {
                 let session = session_id(session)?;
                 return chat::run(screen, &Client::open(&dir)?, session).await;
             }
+            Command::Approve { session, request } => {
+                let how = How::Decision(Decision::Allow);
+                return answer(screen, &dir, session, &request, how).await;
+            }
+            Command::Deny { session, request } => {
+                let how = How::Decision(Decision::Deny);
+                return answer(screen, &dir, session, &request, how).await;
+            }
+            Command::Answer {
+                session,
+                request,
+                choices,
+                decline,
+            } => {
+                let how = if decline {
+                    How::Decline
+                } else {
+                    How::Choose(choices)
+                };
+                return answer(screen, &dir, session, &request, how).await;
+            }
+            Command::Interrupt { session } => {
+                let session = session_id(session)?;
+                return answer::interrupt(screen, &Client::open(&dir)?, &session).await;
+            }
             Command::Listen => return listen(screen, &Client::open(&dir)?).await,
             Command::Projects => ControlOp::ListProjects,
             Command::Sessions => ControlOp::ListSessions,
@@ -164,6 +225,17 @@ fn run(cli: Cli, screen: Screen) -> Result<()> {
         control.close().await;
         print(screen, &result, &raw)
     })
+}
+
+async fn answer(
+    screen: Screen,
+    dir: &Path,
+    session: String,
+    request: &str,
+    how: How,
+) -> Result<()> {
+    let session = session_id(session)?;
+    answer::run(screen, &Client::open(dir)?, &session, request, how).await
 }
 
 async fn listen(screen: Screen, client: &Client) -> Result<()> {
