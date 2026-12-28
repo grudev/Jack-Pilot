@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use common::{until, Setup, PATIENCE};
+use common::{eventually, until, Setup, PATIENCE};
 use futures_util::{SinkExt, StreamExt};
 use jack_pilot::devices::Device;
 use jack_pilot::state::State;
@@ -372,12 +372,10 @@ async fn audit_no_operation_changes_the_log() {
     cannot(phone.refused(list("limit", 1.into()), "busy").await);
     assert!(!path.exists(), "it was created");
     assert!(std::fs::read(&kept).unwrap() == before, "the log changed");
-    // Why, is only for the log on the Mac.
-    assert!(
-        setup.daemon_log().contains("there is no "),
-        "{}",
-        setup.daemon_log()
-    );
+    // Why, is only for the log on the Mac. A thread collects it, and can be behind the reply.
+    eventually("the reason in the daemon's log", || {
+        setup.daemon_log().contains("there is no ").then_some(())
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]

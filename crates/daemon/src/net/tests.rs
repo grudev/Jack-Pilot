@@ -989,8 +989,17 @@ async fn a_message_without_an_end_does_not_hold_up_the_pings() {
     let start = raw_frame(0x01, b"");
     ws.get_mut().write_all(&start).await.unwrap();
     let endless = raw_frame(0x00, b"").repeat(10_000);
-    let flooding = timeout(Duration::from_secs(5), flood(ws, endless)).await;
-    assert!(flooding.is_ok(), "it still floods");
+    // Below the WebSocket library, which would answer the pings.
+    let (mut from, mut to) = tokio::io::split(ws.into_inner());
+    let flooding = async { while to.write_all(&endless).await.is_ok() {} };
+    let mut got = Vec::new();
+    let reading = async { while matches!(from.read_buf(&mut got).await, Ok(1..)) {} };
+    let both = async { tokio::join!(flooding, reading) };
+    assert!(timeout(PATIENCE, both).await.is_ok(), "it still floods");
+    // Two pings without an answer, and then the end without a goodbye. The system may drop the second one
+    // when the connection breaks off.
+    let ping = [0x89, 0];
+    assert!(got == ping || got == ping.repeat(2), "{got:x?}");
 }
 
 #[tokio::test]

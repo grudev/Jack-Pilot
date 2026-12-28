@@ -30,6 +30,9 @@ use crate::net::{Entrance, Options, Present};
 use crate::state::tests::private_tempdir;
 
 const DEVICE: &str = "My Android";
+const FAKE_JACK: &str = include_str!("../../tests/fake_jack/jack.py");
+/// The same, and it can also wait for a file.
+const PACED_JACK: &str = include_str!("../../tests/common/jack.py");
 /// For one message. Only reached when something is broken.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -305,35 +308,53 @@ impl Random {
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_after_100_random_cuts_is_the_same_list() {
     const STEPS: u64 = 400;
+    /// The start, Jack's first message and the prompt.
+    const BEFORE: u64 = 3;
+    /// So many connects Jack may be ahead of the client. Then there is something to replay, and more comes
+    /// meanwhile.
+    const AHEAD: usize = 10;
     let mut random = Random::new();
-    let steps = (0..STEPS).flat_map(|n| {
-        // Some are long, so that a cut can come in the middle of one.
-        let step = match random.below(20) {
-            0 => json!({ "long": 1 + random.below(2_000_000) }),
-            _ => json!({ "say": n.to_string() }),
-        };
-        let wait = json!({ "wait": random.below(20) as f64 / 1000.0 });
-        [step, wait]
-    });
-    let script = json!([steps.collect::<Vec<_>>()]);
-    let daemon = Daemon::new(script).await;
-    let session = daemon.setup.start().await;
-    let (mut steady, _) = daemon.phone.follow(&session, None).await;
-    let steady = tokio::spawn(async move { steady.frames_until("result").await });
-
-    // The start, Jack's first message and the prompt come before the steps, and the result after them.
-    let total = STEPS + 4;
+    // The result comes after the steps.
+    let total = BEFORE + STEPS + 1;
     let mut cuts = std::collections::BTreeSet::new();
     while cuts.len() < 100 {
         cuts.insert(random.below(total));
     }
+    // Jack goes at the pace of the connects, or a slow machine would make most of them after the turn.
+    let connected = |n: usize| format!("connect-{n}");
+    let mut steps = Vec::new();
+    for seq in BEFORE + 1..=total {
+        // The number of the connect that reads this frame.
+        let reads = cuts.range(..seq).count();
+        if let Some(n) = reads.checked_sub(AHEAD) {
+            steps.push(json!({ "wait": connected(n) }));
+        }
+        if seq == total {
+            break;
+        }
+        // Some are long, so that a cut can come in the middle of one.
+        steps.push(match random.below(20) {
+            0 => json!({ "long": 1 + random.below(2_000_000) }),
+            _ => json!({ "say": seq.to_string() }),
+        });
+        steps.push(json!({ "wait": random.below(20) as f64 / 1000.0 }));
+    }
+    let daemon = Daemon::new(json!([steps])).await;
+    let root = daemon.setup.root.clone();
+    std::fs::write(root.join("stand_in.py"), FAKE_JACK).unwrap();
+    std::fs::write(root.join("jack"), PACED_JACK).unwrap();
+    let session = daemon.setup.start().await;
+    let (mut steady, _) = daemon.phone.follow(&session, None).await;
+    let steady = tokio::spawn(async move { steady.frames_until("result").await });
+
     let mut got: Vec<Frame> = Vec::new();
     let mut during = 0;
-    for until in cuts.into_iter().chain([total]) {
+    for (n, until) in cuts.into_iter().chain([total]).enumerate() {
         let from = got.last().map(|f| f.seq);
         let (mut client, ready) = daemon.phone.follow(&session, from).await;
         assert_eq!(ready["oldest_seq"], 1);
         during += usize::from(ready["running"] == true);
+        std::fs::write(root.join(connected(n)), "").unwrap();
         // The answer can get lost with the connection, so it says the same each time.
         client.say("p-1", "go").await;
         while (got.len() as u64) < until {
@@ -346,7 +367,8 @@ async fn replay_after_100_random_cuts_is_the_same_list() {
     assert!(got == steady, "the two clients have different lists");
     same(&got, &on_disk(&session));
     assert_eq!(daemon.received(), ["go"]);
-    assert!(during > 50, "only {during} connects came during the turn");
+    // All but the last ones, for which Jack doesn't wait, and the few before the prompt.
+    assert!(during > 80, "only {during} connects came during the turn");
     daemon.setup.stop(&session).await.unwrap();
 }
 
