@@ -102,7 +102,16 @@ pub type Listing = BTreeMap<PathBuf, (u32, Vec<u8>)>;
 impl Mac {
     /// With Remote Login on, one account with one key, and a tunnel that the daemon listens on.
     pub fn new() -> Self {
-        let dir = Rc::new(tempfile::tempdir().unwrap());
+        Self::below(&std::env::temp_dir())
+    }
+
+    /// The same at its real path. The temporary folder of macOS is behind a link.
+    pub fn at_its_real_path() -> Self {
+        Self::below(&std::env::temp_dir().canonicalize().unwrap())
+    }
+
+    fn below(folder: &Path) -> Self {
+        let dir = Rc::new(tempfile::tempdir_in(folder).unwrap());
         let world = World {
             events: Vec::new(),
             moments: 0,

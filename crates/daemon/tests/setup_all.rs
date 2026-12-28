@@ -371,8 +371,9 @@ impl World {
     /// With an agent on the same state folder that somebody made by hand, or without one.
     fn new(older: bool) -> Self {
         let turn = Turn::wait();
-        let ssh = Mac::new();
+        let ssh = Mac::at_its_real_path();
         let root: PathBuf = ssh.path("").components().collect();
+        // The program takes some paths as they really are. So each path has only one name here, whoever says it.
         assert_eq!(root, root.canonicalize().unwrap());
         for folder in ["agents", "tools", "home/.jack", "home/shop-api", "older"] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
