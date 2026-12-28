@@ -264,6 +264,10 @@ impl Window {
         self.keys.write_all(keys.as_bytes()).unwrap();
     }
 
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
     pub fn end(mut self) -> (ExitStatus, String) {
         let status = wait_for(&mut self.child, PATIENCE);
         // What is still in the terminal arrives a moment later.
@@ -577,8 +581,13 @@ impl Setup {
     }
 
     pub fn client_command(&self, args: &[&str]) -> Command {
+        self.client_command_in(&self.client_dir(), args)
+    }
+
+    /// The command of a client that has its key in this folder.
+    pub fn client_command_in(&self, dir: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(client_program());
-        command.arg("--dir").arg(self.client_dir()).args(args);
+        command.arg("--dir").arg(dir).args(args);
         // So that a mistake here cannot reach the real folder either.
         command.env("HOME", self.root.join("alex"));
         command
@@ -590,8 +599,14 @@ impl Setup {
 
     /// Pairs the client, with a yes from the person at the Mac.
     pub fn pair(&mut self) {
+        self.pair_as(&self.client_dir(), DEVICE);
+    }
+
+    /// The same for a client with its key in this folder.
+    pub fn pair_as(&mut self, dir: &Path, name: &str) {
         let (mut window, code) = self.pairing();
-        let mut client = self.client(&["--json", "pair", "-", "--name", DEVICE]);
+        let command = self.client_command_in(dir, &["--json", "pair", "-", "--name", name]);
+        let mut client = Client::start(command);
         client.types(&code.to_uri());
         until(&window.said, "Allow this phone? [y/N] ");
         window.types("y\n");
@@ -642,8 +657,20 @@ impl Client {
     }
 
     pub fn types(&mut self, line: &str) {
+        self.types_only(&format!("{line}\n"));
+    }
+
+    /// Without Enter.
+    pub fn types_only(&mut self, keys: &str) {
         let input = self.input.as_mut().unwrap();
-        input.write_all(format!("{line}\n").as_bytes()).unwrap();
+        input.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// As Ctrl-C does it.
+    pub fn interrupt(&self) {
+        // SAFETY: it only takes numbers, and the process is not waited for yet, so the number is its own.
+        let sent = unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) };
+        assert_eq!(sent, 0);
     }
 
     pub fn close_input(&mut self) {

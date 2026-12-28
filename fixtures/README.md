@@ -108,7 +108,7 @@ The daemon answers every `say`, `interrupt`, `permission_reply` and `question_re
 
 ### Whether approvals and interrupts work
 
-They need a line between the daemon and Jack that not every version of Jack has.
+They need a line between the daemon and Jack. Only a Jack with the option `--bridge-fd` has one, and no released Jack has that option.
 
 - **`approvals` in `pilot_session_started`:** with `true`, Jack asks the daemon before it does something that needs a yes, and a turn can be interrupted. With `false`, neither works in this session: Jack denies by itself what it would have to ask. If the field is absent, it is not known, because an older daemon wrote the message. It counts until the next `pilot_session_started`: after a resume, Jack can be another one.
 - **`pilot_approvals_lost`:** the line has ended, and Jack goes on without it. Until the next `pilot_session_started`, nothing can be approved or interrupted, and Jack denies what it would have to ask. It comes at most once for each `pilot_session_started`, and only after one with `approvals` `true`. When Jack itself ends, `pilot_session_stopped` says that, and this message comes before it only if Jack closes the line first and then needs more than a second to end.

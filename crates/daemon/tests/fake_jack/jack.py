@@ -34,7 +34,10 @@ on the line. The steps:
   {"background": "text"}  one more `result` after the turn's own, as for work in the background
   {"ask": "command"}      a request to run this command, and what became of it. Nothing runs
   {"write": "path"}       a request to write this file, and what became of it. Nothing is written
+  {"tool": ["Name", {}]}  a request to use this tool with this input, and what became of it. Nothing runs
   {"question": "text"}    a question with this text, and what became of it
+  {"questions": [["text", true, ["Red"]]]}  the same for several at once: the text of each, whether it takes
+                          more than one option, and the labels of its options
   {"hang_up": true}       the end of the line, as when Jack cannot write to it
   {"line": "text"}        text for the line alone, as it is
   {"over": true}          from now on no turn runs for an interrupt, as when one comes just after the end
@@ -268,19 +271,31 @@ def ask(number, name, given):
 
 def question(text, number):
     options = [{"label": "Yes", "description": "Do it"}, {"label": "No", "description": "Leave it"}]
-    asked = {"header": "Choice", "multiSelect": False, "options": options, "question": text}
+    questions([{"header": "Choice", "multiSelect": False, "options": options, "question": text}], number)
+
+
+def several(questions):
+    for text, multi, labels in questions:
+        options = [{"label": label, "description": ""} for label in labels]
+        yield {"header": "Choice", "multiSelect": multi, "options": options, "question": text}
+
+
+def questions(asked, number):
+    def shown(at, one):
+        options = [{**option, "preview": None} for option in one["options"]]
+        return dict(sorted({**one, "id": f"q{at}", "options": options}.items()))
 
     def output():
-        shown = {**asked, "id": "q0", "options": [{**option, "preview": None} for option in options]}
         answer = LINE and LINE.ask("q", lambda id, seq: {
             "type": "question_request", "request_id": id, "timeout_ms": 120000, "seq": seq,
-            "questions": [dict(sorted(shown.items()))],
+            "questions": [shown(at, one) for at, one in enumerate(asked)],
         })
         if not answer or answer["declined"]:
             return "The user declined to answer the questions."
-        return "answered: " + ", ".join(answer["answers"].get("q0", []))
+        given = [", ".join(answer["answers"].get(f"q{at}", [])) for at in range(len(asked))]
+        return "answered: " + "; ".join(given)
 
-    tool(number, "AskUserQuestion", {"questions": [asked]}, output, lambda text: text[0] != "a")
+    tool(number, "AskUserQuestion", {"questions": asked}, output, lambda text: text[0] != "a")
 
 
 def say(text):
@@ -355,8 +370,12 @@ def play(steps):
             ask(number, "Bash", {"command": value, "description": "Run it"})
         elif what == "write":
             ask(number, "Write", {"file_path": value, "content": "new"})
+        elif what == "tool":
+            ask(number, *value)
         elif what == "question":
             question(value, number)
+        elif what == "questions":
+            questions(list(several(value)), number)
         elif what == "hang_up":
             LINE.close()
         elif what == "line":

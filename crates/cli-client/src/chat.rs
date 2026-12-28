@@ -8,9 +8,10 @@
 //!   time, so that they stay in their order.
 //! - **A session that does not run** because the daemon was started again is resumed when there is a
 //!   prompt for it. One that somebody stopped is not: that has to be asked for.
+//! - **While Jack asks,** a line is the answer: see `asking.rs`.
 
-use std::io::{self, BufRead, Read};
-use std::thread;
+use std::collections::VecDeque;
+use std::io;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -21,13 +22,14 @@ use jack_pilot_proto::{MAX_CLIENT_FRAME, PROTO};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::signal::unix::{signal, Signal, SignalKind};
-use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, Instant};
 
+use crate::asking::{id_of, Asking, Taken};
 use crate::client::{Client, NAME};
 use crate::control::Control;
 use crate::failure::Failure;
 use crate::folder::{Kept, Prompt};
+use crate::input::{Input, Line, Text};
 use crate::link::Link;
 use crate::render::{self, Step};
 use crate::screen::{printable, Screen};
@@ -38,6 +40,8 @@ const CONFIRM_TIME: Duration = Duration::from_secs(30);
 const SAVE_EVERY: Duration = Duration::from_millis(500);
 /// Prompts that wait. With more, nothing is read from standard input.
 const MAX_WAITING: usize = 16;
+/// A second Ctrl-C within this time leaves the chat.
+const LEAVE_TIME: Duration = Duration::from_secs(3);
 const LONGEST_WAIT: u64 = 60;
 
 /// 1, 2, 4 … 60 seconds.
@@ -75,10 +79,10 @@ enum Break {
     NotRunning,
 }
 
-/// One line of standard input.
-enum Line {
-    Text(Vec<u8>),
-    TooLong,
+enum Asked {
+    /// Ctrl-C.
+    Interrupt,
+    Leave,
 }
 
 struct Signals([Signal; 3]);
@@ -94,12 +98,12 @@ impl Signals {
         Ok(Self([a?, b?, c?]))
     }
 
-    async fn next(&mut self) {
+    async fn next(&mut self) -> Asked {
         let [a, b, c] = &mut self.0;
         tokio::select! {
-            _ = a.recv() => {}
-            _ = b.recv() => {}
-            _ = c.recv() => {}
+            _ = a.recv() => Asked::Interrupt,
+            _ = b.recv() => Asked::Leave,
+            _ = c.recv() => Asked::Leave,
         }
     }
 }
@@ -112,8 +116,16 @@ struct Chat<'a> {
     /// When to save the number of the last message, if it has changed.
     save_at: Option<Instant>,
     signals: Signals,
-    input: mpsc::Receiver<Line>,
+    /// When the last Ctrl-C came, if nothing was typed since.
+    interrupted: Option<Instant>,
+    input: Input,
     input_over: bool,
+    asking: Asking,
+    connected: bool,
+    /// Answers and interrupts to send now. They never wait for a new connection.
+    to_send: VecDeque<ClientFrame>,
+    /// The ids of the interrupts that the daemon has not confirmed.
+    interrupts: Vec<String>,
     /// Prompts of this client that are not in the session yet, as far as it was shown.
     typed: Vec<String>,
     /// Whether anybody waits for the end of the turns: this run has a prompt, or was shown one. Without
@@ -136,8 +148,13 @@ pub(crate) async fn run(screen: Screen, client: &Client, session: String) -> Res
         save_at: None,
         // Before anything is shown, so that a signal never loses what was.
         signals: Signals::new().context("cannot wait for signals")?,
-        input: read_input(),
+        interrupted: None,
+        input: Input::open().context("cannot read the input")?,
         input_over: false,
+        asking: Asking::default(),
+        connected: false,
+        to_send: VecDeque::new(),
+        interrupts: Vec::new(),
         typed,
         waits,
     };
@@ -152,30 +169,6 @@ pub(crate) async fn run(screen: Screen, client: &Client, session: String) -> Res
         Stop::Done => saved,
         Stop::Failed(e) => Err(e),
     }
-}
-
-/// In a thread of its own, because nothing can interrupt a read. It ends with the process.
-fn read_input() -> mpsc::Receiver<Line> {
-    let (tell, input) = mpsc::channel(1);
-    thread::spawn(move || {
-        let mut from = io::stdin().lock();
-        loop {
-            let mut line = Vec::new();
-            let mut start = (&mut from).take(MAX_CLIENT_FRAME as u64);
-            let Ok(1..) = start.read_until(b'\n', &mut line) else {
-                return;
-            };
-            let cut = line.len() == MAX_CLIENT_FRAME && !line.ends_with(b"\n");
-            if cut && from.skip_until(b'\n').is_err() {
-                return;
-            }
-            let line = if cut { Line::TooLong } else { Line::Text(line) };
-            if tell.blocking_send(line).is_err() {
-                return;
-            }
-        }
-    });
-    input
 }
 
 impl Chat<'_> {
@@ -202,7 +195,9 @@ impl Chat<'_> {
                     }
                     worked = true;
                     waits = Waits::new();
-                    self.talk(link, &ready, &mut tries, &mut resumed).await?
+                    let end = self.talk(link, &ready, &mut tries, &mut resumed).await?;
+                    self.disconnected()?;
+                    end
                 }
                 Err(failure) => Break::Failed(failure),
             };
@@ -267,8 +262,11 @@ impl Chat<'_> {
         let save_at = self.save_at;
         tokio::select! {
             done = work => return Ok(Some(done)),
-            () = self.signals.next() => return Err(Stop::Done),
-            line = self.input.recv(), if room => self.take(line)?,
+            asked = self.signals.next() => match asked {
+                Asked::Interrupt => self.interrupt()?,
+                Asked::Leave => return Err(Stop::Done),
+            },
+            line = self.input.next(), if room => self.take(line)?,
             () = until(save_at) => self.save()?,
         }
         Ok(None)
@@ -281,18 +279,64 @@ impl Chat<'_> {
         Ok(())
     }
 
-    /// Keeps a line as a prompt. It is on disk before anything else happens with it.
+    /// Ctrl-C: the first one stops the turn, a second one soon after it leaves.
+    fn interrupt(&mut self) -> Result<(), Stop> {
+        let last = self.interrupted.replace(Instant::now());
+        if last.is_some_and(|last| last.elapsed() < LEAVE_TIME) {
+            return Err(Stop::Done);
+        }
+        // Also when no turn seems to run: the daemon knows it better, and then nothing happens.
+        let (json, text) = if self.connected {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.interrupts.push(id.clone());
+            self.to_send
+                .push_back(ClientFrame::Interrupt { id: id.clone() });
+            let text = "[asking Jack to stop this turn. Ctrl-C again leaves the chat]";
+            (json!({ "client": "interrupting", "id": id }), text)
+        } else {
+            let text = "[no connection, so nothing was interrupted. Ctrl-C again leaves the chat]";
+            (
+                json!({ "client": "not_interrupted", "code": "offline" }),
+                text,
+            )
+        };
+        Ok(self.screen.note(&json, text)?)
+    }
+
+    fn disconnected(&mut self) -> Result<()> {
+        self.connected = false;
+        self.asking.lost();
+        self.to_send.clear();
+        if !std::mem::take(&mut self.interrupts).is_empty() {
+            let json = json!({ "client": "not_interrupted", "code": "lost" });
+            let text = "[the connection ended, so the turn may not be interrupted]";
+            self.screen.note(&json, text)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps a line as a prompt, if it is no answer. It is on disk before anything else happens with it.
     fn take(&mut self, line: Option<Line>) -> Result<()> {
         let Some(line) = line else {
             self.input_over = true;
             return Ok(());
+        };
+        // Two Ctrl-C with something typed in between are not one double one.
+        self.interrupted = None;
+        let line = match self.asking.take(line, self.screen)? {
+            Taken::Prompt(line) => line,
+            Taken::Answer(answer) => {
+                self.to_send.push_back(answer);
+                return Ok(());
+            }
+            Taken::Done => return Ok(()),
         };
         let refused = |why: &str| {
             let json = json!({ "client": "not_sent", "code": "bad_prompt", "message": why });
             self.screen.note(&json, &format!("not sent: {why}"))
         };
         const TOO_LONG: &str = "the prompt is too long";
-        let Line::Text(line) = line else {
+        let (Text::Whole(line) | Text::Unfinished(line)) = line.text else {
             return refused(TOO_LONG);
         };
         let Ok(text) = String::from_utf8(line) else {
@@ -321,7 +365,8 @@ impl Chat<'_> {
     fn is_done(&self) -> bool {
         let sent = self.input_over && self.kept.notes.prompts.is_empty();
         let answered = self.kept.notes.turns == 0 || !self.waits;
-        sent && self.typed.is_empty() && answered
+        let confirmed = self.asking.until().is_none() && self.interrupts.is_empty();
+        sent && self.typed.is_empty() && answered && confirmed
     }
 
     /// Before the next try.
@@ -378,11 +423,21 @@ impl Chat<'_> {
         resumed: &mut bool,
     ) -> Result<Break, Stop> {
         let newest = self.begin(ready)?;
+        self.connected = true;
         // The prompt that waits for an answer, and until when.
         let mut sent: Option<(String, Instant)> = None;
         // Until when none is sent.
         let mut hold: Option<Instant> = None;
         loop {
+            // First, so that nothing else gets in front of an interrupt.
+            while let Some(message) = self.to_send.pop_front() {
+                if let Err(failure) = link.send(&message).await {
+                    return Ok(Break::Failed(failure));
+                }
+            }
+            if self.kept.notes.seen >= newest {
+                self.asking.ask(self.screen, &self.input)?;
+            }
             if sent.is_none() && hold.is_none() {
                 if let Some(prompt) = self.kept.notes.prompts.front() {
                     let json = json!({ "client": "sending", "id": prompt.id });
@@ -399,6 +454,8 @@ impl Chat<'_> {
             }
 
             let limit = sent.as_ref().map(|(_, until)| *until).or(hold);
+            let answer_limit = self.asking.until();
+            let limit = limit.into_iter().chain(answer_limit).min();
             let next = async {
                 tokio::select! {
                     message = link.next() => Some(message),
@@ -407,6 +464,10 @@ impl Chat<'_> {
             };
             let text = match self.step(next).await? {
                 None => continue,
+                Some(None) if answer_limit.is_some_and(|limit| limit <= Instant::now()) => {
+                    let what = "the daemon does not say what became of the answer";
+                    return Ok(Break::Failed(Failure::Lost(what)));
+                }
                 Some(None) if sent.is_some() => {
                     let what = "the daemon does not answer the prompt";
                     return Ok(Break::Failed(Failure::Lost(what)));
@@ -432,13 +493,31 @@ impl Chat<'_> {
                         *tries = Waits::new();
                         *resumed = false;
                     }
+                    self.interrupts.retain(|id| *id != reference);
                     self.screen.show_json(&raw)?;
+                    self.asking
+                        .outcome(&reference, None, self.screen, &self.input)?;
                 }
                 AgentFrame::Error {
                     code,
                     reference,
                     message,
                 } => {
+                    if let Some(reference) = &reference {
+                        let error = Some((code.as_str(), message.as_str()));
+                        if self.interrupts.contains(reference) {
+                            self.interrupts.retain(|id| id != reference);
+                            let text =
+                                format!("[nothing was interrupted: {}]", printable(&message));
+                            self.screen.note(&raw, &text)?;
+                            continue;
+                        }
+                        let (screen, input) = (self.screen, &self.input);
+                        if self.asking.outcome(reference, error, screen, input)? {
+                            self.screen.show_json(&raw)?;
+                            continue;
+                        }
+                    }
                     // Without a `ref` there is still one message that can be too large.
                     let ours = match &reference {
                         Some(reference) => sent_id == Some(reference),
@@ -510,20 +589,11 @@ impl Chat<'_> {
             )?;
             self.saw(oldest_seq - 1);
         }
-        // The others come again with the history.
-        let old = |request: &PendingRequest| match request {
-            PendingRequest::PermissionRequest(request) => request.seq <= seen,
-            PendingRequest::QuestionRequest(request) => request.seq <= seen,
-        };
-        let open = pending
-            .iter()
-            .filter(|p| matches!(p, Incoming::Known(p) if old(p)));
-        let open = open.count();
-        if open > 0 && !self.screen.json {
-            let text =
-                format!("[Jack still waits for {open} answers. Give them on another device]");
-            self.screen.note(ready, &text)?;
-        }
+        let open = pending.into_iter().filter_map(|request| match request {
+            Incoming::Known(request) => Some(request),
+            Incoming::Unknown(_) => None,
+        });
+        self.asking.begin(open.collect(), seq, &self.input);
         Ok(seq)
     }
 
@@ -563,9 +633,37 @@ impl Chat<'_> {
 
     fn show(&mut self, raw: &Value, frame: &AgentFrame) -> Result<()> {
         let pilot = render::pilot(frame);
+        // An open request is shown when it is asked, so that its question comes right after it.
+        let open = match frame {
+            AgentFrame::PermissionRequest(request) => {
+                Some(PendingRequest::PermissionRequest(request.clone()))
+            }
+            AgentFrame::QuestionRequest(request) => {
+                Some(PendingRequest::QuestionRequest(request.clone()))
+            }
+            _ => None,
+        };
+        let open = open.filter(|request| self.asking.came(request.clone()));
+        if let Some((id, how)) = render::end(frame) {
+            // Before it is shown: what is typed after that is a prompt.
+            self.asking.closed(id, how, &self.input);
+        }
         match render::text(frame, pilot.as_ref()) {
-            Some(text) => self.screen.show(raw, &text)?,
-            None => self.screen.show_json(raw)?,
+            _ if self.screen.json => self.screen.show_json(raw)?,
+            Some(_)
+                if open
+                    .as_ref()
+                    .is_some_and(|r| !self.asking.is_behind(id_of(r))) => {}
+            Some(_) if open.is_some() => {
+                self.asking.scrolled();
+                let text = "[Jack asks for one more thing, which comes after this one]";
+                self.screen.note(raw, text)?;
+            }
+            Some(text) => {
+                self.asking.scrolled();
+                self.screen.show(raw, &text)?;
+            }
+            None => {}
         }
         let notes = &mut self.kept.notes;
         match render::step(frame, pilot.as_ref()) {
@@ -612,7 +710,7 @@ async fn until(moment: Option<Instant>) {
 }
 
 /// Returns `ready` as it came. An error in its place is a [`Failure::Refused`].
-fn open<'a>(
+pub(crate) fn open<'a>(
     client: &'a Client,
     session: &str,
     seen: u64,

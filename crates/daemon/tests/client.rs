@@ -915,6 +915,635 @@ async fn client_counts_unknown_messages_and_shows_a_gap() {
     assert_eq!(json!(asked), json!([null, 5, 6, 10, 9]));
 }
 
+/// What Jack got as answers, as it came.
+fn answers(setup: &Setup) -> Vec<Value> {
+    let text = std::fs::read_to_string(setup.root.join("bin/answers")).unwrap_or_default();
+    let answers = text.lines().map(|line| serde_json::from_str(line).unwrap());
+    answers.collect()
+}
+
+/// What became of what Jack wanted to do, in its order.
+fn outputs(setup: &Setup, session: &str) -> Vec<String> {
+    let log = setup.log(session).into_iter();
+    let results = log.filter(is_msg("tool_result"));
+    let outputs = results.map(|m| m["msg"]["output"].as_str().unwrap().to_string());
+    outputs.collect()
+}
+
+/// Waits until Jack has asked so many times, and returns the id of the last request.
+fn request(setup: &Setup, session: &str, number: usize) -> String {
+    eventually(&format!("request {number}"), || {
+        let mut log = setup.log(session).into_iter().filter(phone::is_request);
+        let request = log.nth(number - 1)?;
+        Some(request["request_id"].as_str().unwrap().to_string())
+    })
+}
+
+fn is_resolved(m: &Value) -> bool {
+    m["type"].as_str().is_some_and(|t| t.ends_with("_resolved"))
+}
+
+const MAY: &str = "May Jack use Bash for this? Type y or n, then Enter.";
+
+/// Types a line once the client has asked so many times.
+fn replies(chat: &mut Client, asked: usize, line: &str) -> Value {
+    let asking = chat.until(asked, "a question to the person", is_own("asking"));
+    chat.types(line);
+    asking
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_approves_denies_answers_declines_and_interrupts() {
+    let colors = json!([
+        ["Which one?", false, ["Red", "Green"]],
+        ["Which ones?", true, ["One", "Two", "Three"]]
+    ]);
+    let turn = json!([
+        { "ask": "touch new.txt" }, { "ask": "touch denied.txt" }, { "questions": colors },
+        { "question": "Go on?" }, { "ask": "touch late.txt" }, { "say": "never" },
+    ]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.chat(&session);
+    chat.types("Go on");
+    let first = replies(&mut chat, 1, "y");
+    assert_eq!(first["request_id"], request(&setup, &session, 1).as_str());
+    replies(&mut chat, 2, "n");
+    // One line for each question, and only what the question allows.
+    replies(&mut chat, 3, "1,2");
+    let again = chat.until(1, "the question again", is_own("asking_again"));
+    assert_eq!(again["question"], 1);
+    chat.types("2");
+    assert_eq!(replies(&mut chat, 4, "3,1")["question"], 2);
+    replies(&mut chat, 5, "d");
+    chat.until(6, "a question to the person", is_own("asking"));
+    chat.interrupt();
+    let ended = chat.until(1, "the end of the turn", is_msg("result"));
+    assert_eq!(ended["msg"]["stop_reason"], "interrupted");
+
+    let results = [
+        "allowed".to_string(),
+        format!("denied by device {DEVICE}"),
+        "answered: Green; Three, One".into(),
+        "The user declined to answer the questions.".into(),
+        "the permission prompt went unanswered".into(),
+    ];
+    assert_eq!(outputs(&setup, &session), results);
+    let ends: Vec<_> = chat.messages().into_iter().filter(is_resolved).collect();
+    let by: Vec<_> = ends.iter().map(|end| end["by"].as_str().unwrap()).collect();
+    assert_eq!(by, [DEVICE, DEVICE, DEVICE, DEVICE, "@daemon"]);
+    assert_eq!(answers(&setup).len(), 4);
+
+    // From here on, a line is a prompt again.
+    chat.types("And again");
+    chat.until(1, "an answer", is_said("You said: And again"));
+    chat.close_input();
+    assert_eq!(chat.end(), 0);
+    assert_eq!(setup.received(), ["Go on", "And again"]);
+    assert_eq!(chat.count(is_said("never")), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_a_request_answered_elsewhere_goes_within_a_second() {
+    const ROUNDS: usize = 3;
+    let ask = json!({ "ask": "touch new.txt" });
+    let mut turn = vec![ask.clone(); ROUNDS];
+    turn.extend([json!({ "slow": "go" }), ask, json!({ "wait": "end" })]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let other = setup.root.join("other");
+    setup.pair_as(&other, "My Android");
+    let session = setup.start_session("login-fix");
+    let mut here = setup.chat(&session);
+    let there = ["--json", "chat", &session];
+    let mut there = Client::start(setup.client_command_in(&other, &there));
+
+    here.types("Go on");
+    let mut fastest = PATIENCE;
+    for round in 1..=ROUNDS {
+        there.until(round, "a question to the person", is_own("asking"));
+        here.until(round, "a question to the person", is_own("asking"));
+        let start = std::time::Instant::now();
+        here.types("y");
+        let end = there.until(round, "the end of a request", is_resolved);
+        fastest = fastest.min(start.elapsed());
+        assert_eq!(
+            (&end["by"], &end["decision"]),
+            (&json!(DEVICE), &json!("allow"))
+        );
+    }
+    // Of several, because the machine can be busy with something else for a moment.
+    assert!(fastest < std::time::Duration::from_secs(1), "{fastest:?}");
+
+    // Both say something, and the answer from here is at Jack already.
+    replies(&mut here, ROUNDS + 1, "n");
+    eventually("the answer at Jack", || {
+        (answers(&setup).len() > ROUNDS).then_some(())
+    });
+    // The first line could still be for the round before.
+    replies(&mut there, ROUNDS + 1, "y");
+    there.until(1, "that it was not used", is_own("not_used"));
+    replies(&mut there, ROUNDS + 2, "y");
+    there.until(1, "that it answers", is_own("answering"));
+    setup.let_go("go");
+    let late = there.until(1, "that it was too late", is_own("already_answered"));
+    // Who it was can come a moment later.
+    let how = format!("denied by {DEVICE}");
+    assert!(late["how"].is_null() || late["how"] == how, "{late}");
+    let end = there.until(ROUNDS + 1, "the end of a request", is_resolved);
+    assert_eq!(
+        (&end["by"], &end["decision"]),
+        (&json!(DEVICE), &json!("deny"))
+    );
+    let log = setup.log(&session);
+    assert_eq!(log.iter().filter(|m| is_resolved(m)).count(), ROUNDS + 1);
+    assert_eq!(answers(&setup).len(), ROUNDS + 1);
+
+    // The prompt is gone: what comes now is for Jack.
+    there.types("Fix the login");
+    there.until(1, "a confirmation", |m| m["type"] == "accepted");
+    setup.let_go("end");
+    setup.until_received(2);
+    assert_eq!(setup.received(), ["Go on", "Fix the login"]);
+    assert_eq!(there.count(is_own("asking_again")), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_a_late_yes_never_becomes_a_prompt() {
+    let ask = json!({ "ask": "touch new.txt" });
+    let two = json!({ "questions": [["Which one?", false, ["Red", "Green"]],
+                                    ["Which ones?", true, ["One", "Two"]]] });
+    let (deny, decline) = (&["deny"][..], &["answer", "--decline"][..]);
+    // An empty line first says nothing. A prompt does: whoever types one knows that nothing is asked.
+    let cases = [
+        (&ask, deny, "", "y", true),
+        (&ask, deny, "", "y", false),
+        // For the second question.
+        (&two, decline, "", "2,1", true),
+        (&ask, deny, "And then", "y", true),
+    ];
+    for (asks, command, before, line, enter) in cases {
+        let turn = json!([asks, { "wait": "go" }]);
+        let mut setup = Setup::new(json!([turn])).await;
+        setup.pair();
+        let session = setup.start_session("login-fix");
+        let mut chat = setup.chat(&session);
+        chat.types("Go on");
+        chat.until(1, "a question to the person", is_own("asking"));
+        let id = request(&setup, &session, 1);
+        let mut other = setup.client(&[&command[..1], &[&session, &id], &command[1..]].concat());
+        assert_eq!(other.end(), 0);
+        chat.until(1, "the end of a request", is_resolved);
+        chat.types(before);
+        if !before.is_empty() {
+            chat.types(line);
+            chat.close_input();
+            setup.let_go("go");
+            assert_eq!(chat.end(), 0);
+            assert_eq!(setup.received(), ["Go on", before, line]);
+            continue;
+        }
+        // Somebody who has not read that yet.
+        if enter {
+            chat.types(line);
+        } else {
+            chat.types_only(line);
+            chat.close_input();
+        }
+        let unused = chat.until(1, "that it was not used", is_own("not_used"));
+        assert_eq!(unused["code"], "not_pending");
+        assert_eq!(unused["request_id"], id.as_str());
+        // Only this line. After it, the same is meant as a prompt.
+        if enter {
+            chat.types(line);
+            chat.close_input();
+        }
+        setup.let_go("go");
+        assert_eq!(chat.end(), 0);
+        let received = &["Go on", line][..if enter { 2 } else { 1 }];
+        assert_eq!(setup.received(), received);
+    }
+}
+
+/// Another device answers the first request, and Jack asks the next one at once. The person's line was for the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_a_late_answer_never_answers_the_next_request() {
+    let ask = || json!({ "ask": "touch new.txt" });
+    let one = || json!({ "question": "Go on?" });
+    let two = || {
+        json!({ "questions": [["Which one?", false, ["Red", "Green"]],
+                                       ["Which ones?", true, ["One", "Two"]]] })
+    };
+    let several = || json!({ "questions": [["And now?", true, ["One", "Two"]]] });
+    let (allowed, answered) = ("allowed", "answered: Yes");
+    let cases = [
+        (ask(), ask(), "y", allowed, false),
+        (ask(), ask(), "y", allowed, true),
+        (ask(), one(), "1", answered, false),
+        (one(), ask(), "y", allowed, false),
+        (one(), one(), "1", answered, true),
+        // For the second question of the first request.
+        (two(), several(), "2,1", "answered: Two, One", false),
+    ];
+    for (number, (first, second, line, output, offline)) in cases.into_iter().enumerate() {
+        let mut setup = Setup::new(json!([[first, second]])).await;
+        setup.pair();
+        let session = setup.start_session("login-fix");
+        let mut chat = setup.chat(&session);
+        chat.types("Go on");
+        chat.until(1, "a question to the person", is_own("asking"));
+        let mut phone = phone::Phone::follow(&setup, &session).await;
+        let way = setup.door.behind();
+        if offline {
+            setup.door.cut_after(0);
+            chat.until(1, "a wait", is_own("waiting"));
+        }
+        let request = phone.request(1).await;
+        let closed = if request["type"] == "permission_request" {
+            phone.decides(&request, "deny").await
+        } else {
+            phone.chooses(&request, None).await
+        };
+        assert_eq!(closed, phone::accepted());
+        let next = phone.request(2).await;
+        setup.door.leads_to(way);
+
+        let asking = chat.until(2, "the next question", is_own("asking"));
+        assert_eq!(asking["request_id"], next["request_id"], "number {number}");
+        if number == 3 {
+            // No answer to anything, so the late one may still come.
+            chat.types("what?");
+            chat.until(1, "the question again", is_own("asking_again"));
+        }
+        chat.types(line);
+        let unused = chat.until(1, "that it was not used", is_own("not_used"));
+        assert_eq!(unused["request_id"], request["request_id"]);
+        // The person is asked again, and now it counts.
+        let again = chat.until(3, "the question again", is_own("asking"));
+        assert_eq!(again["request_id"], next["request_id"]);
+        assert_eq!(answers(&setup).len(), 1, "number {number}");
+        chat.types(line);
+        chat.until(1, "the end of the turn", is_msg("result"));
+        assert_eq!(answers(&setup).len(), 2);
+        assert_eq!(outputs(&setup, &session)[1], output, "number {number}");
+        assert_eq!(setup.received(), ["Go on"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_shows_a_command_in_full_and_safely() {
+    let long = "x".repeat(5000);
+    let command =
+        format!("echo one\u{1b}[2J\u{202e}\r\nrm -r shop-api # {long}\n[end of the request]\n");
+    let input =
+        json!({ "a_new\nfield": { "deep": ["\u{1b}[31m"] }, "command": command, "timeout": 5 });
+    let turn = json!([{ "tool": ["Bash", input] }, { "question": "One\u{1b}[2J\ntwo?" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.client(&["chat", &session]);
+    chat.types("Go on");
+    until(&chat.errors, MAY);
+    let id = request(&setup, &session, 1);
+    let length = command.chars().count();
+    let reason = "Permission to use Bash requires confirmation (JACK_PERM_ASK).";
+    let whole = format!(
+        "[Jack asks if it may use Bash. Request {id}]\n\
+         \x20 input.command (lines: 4, characters: {length})\n\
+         \x20   1| echo one\\u001b[2J\\u202e\\u000d\n\
+         \x20   2| rm -r shop-api # {long}\n\
+         \x20   3| [end of the request]\n\
+         \x20   4| \n\
+         \x20 input.a_new\\u000afield (lines: 1, characters: 23)\n\
+         \x20   1| {{\"deep\":[\"\\u001b[31m\"]}}\n\
+         \x20 input.timeout (lines: 1, characters: 1)\n\
+         \x20   1| 5\n\
+         \x20 reason (lines: 1, characters: {})\n\
+         \x20   1| {reason}\n\
+         [end of the request]\n",
+        reason.len()
+    );
+    let said = text(&chat.said);
+    let shown = said.find("[Jack asks").map(|at| &said[at..]);
+    assert_eq!(shown, Some(whole.as_str()));
+
+    // The command that answers shows the same.
+    let mut deny = setup.client(&["deny", &session, &id]);
+    assert_eq!(deny.end(), 0);
+    assert_eq!(text(&deny.said), format!("{whole}Denied.\n"));
+
+    until(&chat.errors, "Your answer to question 1?");
+    until(&chat.said, "  question 1: Choice (lines: 2, characters: 12)\n    1| One\\u001b[2J\n    2| two?\n   1) Yes\n      | Do it\n");
+    // The first line could still be for the command, so the question comes again, whole.
+    chat.types("1");
+    let question = "  question 1: Choice (lines: 2, characters: 12)\n";
+    eventually("the whole question again", || {
+        (text(&chat.said).matches(question).count() == 2).then_some(())
+    });
+    chat.types("1");
+    until(&chat.said, "[the turn is over]");
+    let said = text(&chat.said) + &text(&chat.errors) + &text(&deny.said);
+    assert!(!said.contains(['\u{1b}', '\u{202e}', '\r']), "{said}");
+}
+
+/// After a message of somebody else, and after a lost connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_shows_the_whole_request_again_before_its_answer() {
+    let turn = json!([{ "ask": "touch new.txt" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    // In a terminal, where both outputs are in their order.
+    let mut window = Window::open(setup.client_command(&["chat", &session]));
+    window.types("Go on\n");
+    until(&window.said, MAY);
+    let id = request(&setup, &session, 1);
+    let whole = format!(
+        "Request {id}]\n  input.command (lines: 1, characters: 13)\n    1| touch new.txt\n"
+    );
+    let shown = |window: &Window, count: usize| {
+        eventually("the whole request and its question", || {
+            let said = text(&window.said);
+            let is_last = said.trim_end().ends_with(MAY);
+            (said.matches(&whole).count() == count && is_last).then_some(())
+        });
+    };
+    shown(&window, 1);
+    let mut phone = phone::Phone::follow(&setup, &session).await;
+    phone.says("Fix the login").await;
+    until(&window.said, "] Fix the login\n");
+    shown(&window, 2);
+
+    let way = setup.door.behind();
+    setup.door.cut_after(0);
+    until(&window.said, "Trying again in");
+    window.types("y\n");
+    until(
+        &window.said,
+        "there is no connection, so this answered nothing",
+    );
+    setup.door.leads_to(way);
+    shown(&window, 3);
+    assert_eq!(answers(&setup), [json!(null); 0]);
+    window.types("n\n");
+    until(&window.said, &format!("[denied by {DEVICE}]"));
+    assert_eq!(answers(&setup).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_takes_no_default_and_no_early_text_as_an_answer() {
+    let turn = |wait: &str| json!([{ "say": "one" }, { "wait": wait }, { "ask": "touch new.txt" }]);
+    let quiet = json!([{ "say": "two" }]);
+    let script = json!([turn("first"), turn("second"), quiet, turn("third")]);
+    let mut setup = Setup::new(script).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+
+    // In a terminal: a letter without Enter, and Enter once the question is there.
+    let mut window = Window::open(setup.client_command(&["chat", &session]));
+    window.types("Go on\n");
+    until(&window.said, "\none\n");
+    window.types("y");
+    until(&window.said, "\none\ny");
+    setup.let_go("first");
+    until(&window.said, MAY);
+    let asked = |window: &Window, count: usize| {
+        eventually("the question again", || {
+            (text(&window.said).matches(MAY).count() >= count).then_some(())
+        });
+    };
+    let wrong = ["", "yes", "Y", " y", "\u{443}", "Allow it"];
+    for (number, line) in (2..).zip(wrong) {
+        window.types(&format!("{line}\n"));
+        asked(&window, number);
+    }
+    assert_eq!(answers(&setup), [json!(null); 0]);
+    window.types("n\n");
+    until(&window.said, "[the turn is over]");
+    assert_eq!(answers(&setup).len(), 1);
+    assert_eq!(setup.received(), ["Go on"]);
+    drop(window);
+
+    // In a pipe nothing can be taken back, so the letter stays what it was: the start of a prompt.
+    let mut chat = setup.chat(&session);
+    chat.types("Once more");
+    chat.until(1, "the start of the answer", is_said("one"));
+    chat.types_only("y");
+    setup.let_go("second");
+    chat.until(1, "a question to the person", is_own("asking"));
+    chat.types("");
+    setup.until_received(3);
+    assert_eq!(setup.received()[2], "y");
+    assert_eq!(answers(&setup).len(), 1);
+    replies(&mut chat, 1, "y");
+    chat.until(1, "the answer to the letter", is_said("two"));
+    chat.until(2, "the end of a turn", is_msg("result"));
+    assert_eq!(answers(&setup).len(), 2);
+
+    // The end of the input is no Enter, and no answer. The client still waits for the turn.
+    chat.types("The last one");
+    chat.until(2, "the start of the answer", is_said("one"));
+    setup.let_go("third");
+    chat.until(2, "a question to the person", is_own("asking"));
+    chat.types_only("y");
+    chat.close_input();
+    let unused = chat.until(1, "that it was not used", is_own("not_used"));
+    assert_eq!(unused["code"], "unfinished");
+    assert!(chat.is_running());
+    assert_eq!(answers(&setup).len(), 2);
+    let mut deny = setup.client(&["deny", &session, &request(&setup, &session, 3)]);
+    assert_eq!(deny.end(), 0);
+    assert_eq!(chat.end(), 0);
+}
+
+/// More than the client keeps and reads ahead, so that the last lines are still in the pipe when the request
+/// comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_takes_nothing_as_an_answer_that_it_reads_too_late() {
+    const LONG: usize = 45;
+    const SHORT: usize = 10;
+    let turn = json!([{ "say": "one" }, { "wait": "go" }, { "ask": "touch new.txt" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.chat(&session);
+    chat.types("Go on");
+    chat.until(1, "the start of the answer", is_said("one"));
+    let way = setup.door.behind();
+    let long = "x".repeat(999);
+    setup.door.hold();
+    for number in 0..LONG + SHORT {
+        chat.types(if number < LONG { &long } else { "y" });
+    }
+    setup.let_go("go");
+    request(&setup, &session, 1);
+    setup.door.cut_after(0);
+    setup.door.leads_to(way);
+    chat.until(1, "a question to the person", is_own("asking"));
+    setup.until_received(1 + LONG + SHORT);
+    assert!(setup.received().ends_with(&vec!["y".to_string(); SHORT]));
+    assert_eq!(answers(&setup), [json!(null); 0]);
+    replies(&mut chat, 1, "n");
+    chat.until(1, "the end of a request", is_resolved);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_ctrl_c_interrupts_once_and_leaves_at_the_second() {
+    const CTRL_C: &str = "\x03";
+    let turn = json!([{ "say": "one" }, { "wait": "go" }, { "say": "two" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut window = Window::open(setup.client_command(&["chat", &session]));
+    window.types("Go on\n");
+    until(&window.said, "\none\n");
+    window.types(CTRL_C);
+    let interrupts = || std::fs::read_to_string(setup.root.join("bin/interrupts"));
+    eventually("the interrupt at Jack", || {
+        interrupts().ok().filter(|i| i.ends_with('\n'))
+    });
+    setup.let_go("go");
+    until(&window.said, "[the turn was interrupted]");
+    // It is still there.
+    window.types("And again\n");
+    until(&window.said, "You said: And again");
+    until(&window.said, "[the turn is over]");
+    assert!(!text(&window.said).contains("\ntwo\n"));
+
+    // No turn runs now, so the first one does nothing. A slow machine may need more than two.
+    let stops = |window: &Window| text(&window.said).matches("Ctrl-C again leaves").count();
+    while window.is_running() {
+        let before = stops(&window);
+        assert!(before < 20, "it does not leave");
+        window.types(CTRL_C);
+        eventually("an answer to Ctrl-C", || {
+            (stops(&window) > before || !window.is_running()).then_some(())
+        });
+    }
+    assert!(stops(&window) > 1);
+    let (status, said) = window.end();
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert_eq!(interrupts().unwrap().lines().count(), 1);
+    assert_eq!(setup.received(), ["Go on", "And again"]);
+}
+
+/// As with every Jack that does not know `--bridge-fd`.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_says_once_that_approvals_are_not_available() {
+    let turn = json!([{ "ask": "touch new.txt" }, { "say": "one" }, { "wait": "go" }]);
+    let mut setup = Setup::new(json!({ "bridge": false, "first": [turn] })).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.client(&["chat", &session]);
+    chat.types("Go on");
+    until(&chat.said, "\none\n");
+    chat.interrupt();
+    until(&chat.errors, "[nothing was interrupted: ");
+    setup.let_go("go");
+    chat.close_input();
+    assert_eq!(chat.end(), 0);
+    let said = text(&chat.said);
+    let not = "[the session started; approvals and interrupts are not available]";
+    assert_eq!(said.matches("not available").count(), 1, "{said}");
+    assert!(said.starts_with(not), "{said}");
+    assert!(said.contains("[the turn is over]"), "{said}");
+    assert!(!text(&chat.errors).contains(MAY));
+    let denied = "the permission prompt has no viewer attached; denied";
+    assert_eq!(outputs(&setup, &session), [denied]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_commands_approve_deny_answer_and_interrupt() {
+    const ALREADY: i32 = 6;
+    let colors = json!([
+        ["Which one?", false, ["Red", "Green"]],
+        ["Which ones?", true, ["One", "Two", "Three"]]
+    ]);
+    let turn = json!([
+        { "ask": "touch new.txt" }, { "ask": "touch denied.txt" }, { "questions": colors },
+        { "question": "Go on?" }, { "wait": "go" }, { "say": "never" },
+    ]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.chat(&session);
+    chat.types("Go on");
+    let run = |args: &[&str]| {
+        let mut client = setup.client(&[&["--json"], args].concat());
+        (client.end(), client.messages(), text(&client.errors))
+    };
+    // It prints the request and what the daemon says to the answer.
+    let good = |args: &[&str], id: &str| {
+        let (code, said, errors) = run(args);
+        assert_eq!(code, 0, "{errors}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0]["request_id"], id);
+        assert_eq!(said[1]["type"], "accepted");
+        said[0].clone()
+    };
+    let bad = |args: &[&str], exit: i32, what: &str| {
+        let (code, _, errors) = run(args);
+        assert_eq!(code, exit, "{args:?}: {errors}");
+        assert!(errors.contains(what), "{args:?}: {errors}");
+    };
+
+    let first = request(&setup, &session, 1);
+    bad(&["approve", &session], 2, "required");
+    bad(&["approve", &session, "all"], FAILED, "no open request");
+    bad(&["answer", &session, &first, "1"], FAILED, "no question");
+    bad(
+        &["answer", &session, &first, "--decline"],
+        FAILED,
+        "Nothing was sent",
+    );
+    assert_eq!(answers(&setup), [json!(null); 0]);
+    let shown = good(&["approve", &session, &first], &first);
+    assert_eq!(shown["input"]["command"], "touch new.txt");
+    let told = format!("already answered: allowed by {DEVICE}");
+    bad(&["deny", &session, &first], ALREADY, &told);
+
+    let second = request(&setup, &session, 2);
+    good(&["deny", &session, &second], &second);
+    let third = request(&setup, &session, 3);
+    for wrong in [
+        &["1"][..],
+        &["1", "4"],
+        &["1,2", "1"],
+        &["Red", "1"],
+        &["1", "1", "1"],
+    ] {
+        let args = [&["answer", &session, &third], wrong].concat();
+        bad(&args, FAILED, "give ");
+    }
+    bad(&["approve", &session, &third], FAILED, "Nothing was sent");
+    good(&["answer", &session, &third, "2", "3,1"], &third);
+    let fourth = request(&setup, &session, 4);
+    good(&["answer", &session, &fourth, "--decline"], &fourth);
+    let results = [
+        "allowed".to_string(),
+        format!("denied by device {DEVICE}"),
+        "answered: Green; Three, One".into(),
+        "The user declined to answer the questions.".into(),
+    ];
+    setup.until_logged(&session, 4, "a result", is_msg("tool_result"));
+    assert_eq!(outputs(&setup, &session), results);
+
+    assert_eq!(setup.ask(&["interrupt", &session])["type"], "accepted");
+    // That says that it is on its way to Jack.
+    eventually("an interrupt at Jack", || {
+        let done = std::fs::read_to_string(setup.root.join("bin/interrupts")).ok()?;
+        done.ends_with('\n').then_some(())
+    });
+    setup.let_go("go");
+    let ended = chat.until(1, "the end of the turn", is_msg("result"));
+    assert_eq!(ended["msg"]["stop_reason"], "interrupted");
+    // Without a turn there is nothing to stop.
+    assert_eq!(setup.ask(&["interrupt", &session])["type"], "accepted");
+    assert_eq!(setup.ask(&["stop", &session])["result"], "stopped");
+    bad(&["interrupt", &session], FAILED, "error: ");
+}
+
 #[test]
 fn client_build_leaves_the_program_of_the_daemon_alone() {
     let about = || {

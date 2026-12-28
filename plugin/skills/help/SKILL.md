@@ -38,11 +38,11 @@ It can see the names of the project folders that were chosen on the Mac, start, 
 
 It can't choose folders, pair a device or change the setup. And today:
 
-- **Nobody can approve anything from the phone yet.** Jack asks before it runs a shell command, and in these sessions nobody can answer, so shell commands are refused.
-- It can't interrupt Jack in the middle of its work. It can stop the session.
+- **Nobody can approve anything from the phone yet.** Jack asks before it runs a shell command. A released Jack can't pass that question on, so shell commands are refused. It needs a Jack with the option `--bridge-fd`. With one, a paired computer can answer in `jack-pilot-client chat`, but the phone app can't yet. A command that somebody approves can do whatever the user can do on this Mac, so they should approve only what they understand.
+- It can't interrupt Jack in the middle of its work. That needs such a Jack too, and then only `jack-pilot-client` can do it. The phone can stop the session.
 - There is no notification when Jack is done.
 
-Jack does change files in the folder of the session without asking, and MCP tools run without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.jack` and `.git`, and it keeps these tools out of Jack Pilot's own folder.
+Jack does change files in the folder of the session without asking, and MCP tools run without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.jack` and `.git`, and it keeps these tools out of Jack Pilot's own folder. It refuses before Jack asks anybody, so no answer lifts that.
 
 ## What trust means
 

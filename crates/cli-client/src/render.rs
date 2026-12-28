@@ -1,12 +1,20 @@
 //! The messages of a session as text for a person. Everything in them is from outside.
 
-use jack_pilot_proto::wire::{dropped_type, AgentFrame, Incoming, PilotMessage};
+use std::fmt::Write as _;
+
+use jack_pilot_proto::wire::{
+    dropped_type, resolved_by, AgentFrame, Decision, Incoming, PendingRequest, PermissionRequest,
+    PilotMessage, QuestionRequest,
+};
 use serde_json::Value;
 
 use crate::screen::{paragraph, printable};
 
-/// Of what a tool gets and gives back. All of it is in the output with `--json`.
+/// Of what a tool gets and gives back. All of it is in the output with `--json`, and what somebody has to
+/// approve is never shortened.
 const TOOL_TEXT: usize = 200;
+/// The fields that say what a tool will do. A request shows them before the others.
+const MAIN_FIELDS: [&str; 4] = ["command", "file_path", "notebook_path", "url"];
 
 /// What a numbered message means for a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,26 +67,143 @@ pub(crate) fn text(frame: &AgentFrame, pilot: Option<&PilotMessage>) -> Option<S
             Some(pilot) => daemon(author.as_deref(), pilot)?,
             None => jack(msg)?,
         },
-        AgentFrame::PermissionRequest(request) => format!(
-            "[Jack asks if it may use {}: {} ({})]",
-            printable(&request.tool),
-            short(&request.input),
-            printable(&request.reason)
-        ),
-        AgentFrame::QuestionRequest(request) => {
-            let questions = request.questions.iter().map(|q| printable(&q.question));
-            format!("[Jack asks: {}]", questions.collect::<Vec<_>>().join(" / "))
-        }
-        AgentFrame::PermissionResolved { decision, by, .. } => {
-            let decision = format!("{decision:?}").to_lowercase();
-            format!("[answered by {}: {decision}]", printable(by))
-        }
-        AgentFrame::QuestionResolved { by, declined, .. } => {
-            let what = if *declined { "declined" } else { "answered" };
-            format!("[{what} by {}]", printable(by))
-        }
-        _ => return None,
+        AgentFrame::PermissionRequest(request) => permission(request),
+        AgentFrame::QuestionRequest(request) => questions(request),
+        _ => return end(frame).map(|(_, how)| format!("[{how}]")),
     })
+}
+
+/// If this is the end of a request: its id, and how it ended.
+pub(crate) fn end(frame: &AgentFrame) -> Option<(&str, String)> {
+    let (id, by, what) = match frame {
+        AgentFrame::PermissionResolved {
+            request_id,
+            decision,
+            by,
+            ..
+        } => match decision {
+            Decision::Allow => (request_id, by, "allowed"),
+            Decision::Deny => (request_id, by, "denied"),
+        },
+        AgentFrame::QuestionResolved {
+            request_id,
+            by,
+            declined,
+            ..
+        } => match declined {
+            true => (request_id, by, "declined"),
+            false => (request_id, by, "answered"),
+        },
+        _ => return None,
+    };
+    let by = match by.as_str() {
+        // No answer of a person counted.
+        resolved_by::DAEMON => "the daemon (@daemon), because the request is over".into(),
+        resolved_by::MAC => "the person at the Mac (@mac)".into(),
+        device => printable(device),
+    };
+    Some((id, format!("{what} by {by}")))
+}
+
+/// A request as somebody has to see it before they answer: whole, whatever is in it.
+pub(crate) fn request(request: &PendingRequest) -> String {
+    match request {
+        PendingRequest::PermissionRequest(request) => permission(request),
+        PendingRequest::QuestionRequest(request) => questions(request),
+    }
+}
+
+const END: &str = "\n[end of the request]";
+
+fn permission(request: &PermissionRequest) -> String {
+    let (tool, id) = (printable(&request.tool), printable(&request.request_id));
+    let mut text = format!("[Jack asks if it may use {tool}. Request {id}]");
+    match request.input.as_object() {
+        Some(input) => {
+            let main = MAIN_FIELDS
+                .iter()
+                .filter_map(|name| input.get_key_value(*name));
+            let others = input.iter();
+            let others = others.filter(|(name, _)| !MAIN_FIELDS.contains(&name.as_str()));
+            for (name, value) in main.chain(others) {
+                field(&mut text, &format!("input.{name}"), value);
+            }
+            if input.is_empty() {
+                text.push_str("\n  no input");
+            }
+        }
+        None => field(&mut text, "input", &request.input),
+    }
+    field(&mut text, "reason", &Value::from(request.reason.as_str()));
+    text + END
+}
+
+/// Each line of a value has its number, and the title says how many there are. So nobody takes the end of a
+/// line for the end of the value, and nothing in it looks like a line of this client.
+fn field(text: &mut String, name: &str, value: &Value) {
+    let value = match value.as_str() {
+        Some(value) => value.into(),
+        None => value.to_string(),
+    };
+    // Not `lines`, which leaves out a `\r` and an empty last line.
+    let lines: Vec<_> = value.split('\n').collect();
+    let (name, length) = (printable(name), value.chars().count());
+    let _ = write!(
+        text,
+        "\n  {name} (lines: {}, characters: {length})",
+        lines.len()
+    );
+    for (number, line) in (1..).zip(lines) {
+        let _ = write!(text, "\n    {number}| {}", printable(line));
+    }
+}
+
+fn questions(request: &QuestionRequest) -> String {
+    let id = printable(&request.request_id);
+    let count = request.questions.len();
+    let mut text = format!("[Jack asks. Questions: {count}. Request {id}]");
+    for (number, question) in (1..).zip(&request.questions) {
+        let title = format!("question {number}: {}", question.header);
+        field(&mut text, &title, &Value::from(question.question.as_str()));
+        for (number, option) in (1..).zip(&question.options) {
+            let _ = write!(text, "\n   {number}) {}", printable(&option.label));
+            let preview = option.preview.as_deref();
+            for more in [Some(option.description.as_str()), preview] {
+                for line in more
+                    .into_iter()
+                    .filter(|m| !m.is_empty())
+                    .flat_map(|m| m.split('\n'))
+                {
+                    let _ = write!(text, "\n      | {}", printable(line));
+                }
+            }
+        }
+    }
+    text + END
+}
+
+/// What to type for a request, of whose questions so many are answered already.
+pub(crate) fn how_to_answer(request: &PendingRequest, answered: usize) -> String {
+    let request = match request {
+        PendingRequest::PermissionRequest(request) => {
+            let tool = printable(&request.tool);
+            return format!("May Jack use {tool} for this? Type y or n, then Enter.");
+        }
+        PendingRequest::QuestionRequest(request) => request,
+    };
+    let several = request
+        .questions
+        .get(answered)
+        .is_some_and(|q| q.multi_select);
+    let what = if several {
+        "one or more numbers, as in 1,2"
+    } else {
+        "one number"
+    };
+    let number = answered + 1;
+    format!(
+        "Your answer to question {number}? Type {what}, or d to answer none of them, then Enter."
+    )
 }
 
 fn daemon(author: Option<&str>, message: &PilotMessage) -> Option<String> {
@@ -119,6 +244,9 @@ fn jack(msg: &Value) -> Option<String> {
             let parts = content.as_array().into_iter().flatten().filter_map(part);
             let parts: Vec<_> = whole.into_iter().chain(parts).collect();
             (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        "result" if msg["stop_reason"] == "interrupted" => {
+            Some("[the turn was interrupted]".into())
         }
         "result" if msg["is_error"] == true => {
             let why = msg["subtype"].as_str().unwrap_or("error");
