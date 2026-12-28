@@ -401,6 +401,11 @@ async fn carry_out(
             let session = blocking(move || Ok(info(&this, &session))).await?;
             Ok(ControlResult::Started { session })
         }
+        // A Jack that runs does not hear of this: we know of no way to tell it. Jack 0.2.5175 takes only
+        // prompts on its input, and in a session like ours `/rename` goes to the model as one of them. The
+        // private line, which that version does not have yet, takes `hello`, `say`, `ping`, `interrupt`,
+        // `permission_reply` and `question_reply` (Jack's source of 24 December 2026). So the name that
+        // people see is the daemon's, and the next resume starts Jack with it, as `--name`.
         ControlOp::RenameSession { session, name } => {
             let rename = move || {
                 let new = this.new_name(known(&session)?, &name)?;
