@@ -160,7 +160,7 @@ If you stopped the setup while it had the daemon off for a moment, the next `set
 - **Shell commands are refused in these sessions.** Jack asks before it runs one, and a released Jack can't pass that question on. That needs a Jack with the option `--bridge-fd`: see [below](#with-a-jack-that-has---bridge-fd).
 - **Files and MCP tools:** Jack changes files in the folder of the session without asking, and it uses the tools of its MCP servers without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.git` and `.jack`. It also keeps these tools out of `~/.jack-pilot`. The guard refuses before Jack asks anybody, so no answer lifts that.
 - **Every paired device has the same rights.** Each can start and stop sessions, send prompts, answer what Jack asks and remove any other device. So revoke a lost phone at once.
-- **The audit log** in `~/.jack-pilot` keeps each prompt from a device in full, with a password if you typed one into it. It also keeps each answer of a device to a request, with the whole command. Neither is ever shortened.
+- **The audit log** in `~/.jack-pilot` keeps each prompt from a device in full, with a password if you typed one into it. An answer of a device to a request is written there too, with the whole command or question, before Jack gets it. An answer that Jack did not get can be missing, for example one that came too late. Jack Pilot shortens neither prompts nor answers there.
 
 ### What trust means
 
@@ -170,10 +170,10 @@ Sessions only start in folders that Jack trusts. Jack reads the settings, hooks,
 
 No released Jack has this option. With one that has it:
 
-- **Approvals:** Jack asks before it runs a shell command, and waits. A paired device answers with the terminal client, in `jack-pilot-client chat`. The first answer counts. It is in the audit log with the whole command.
+- **Approvals:** Jack asks before it runs a shell command, and waits. A paired device answers with the terminal client, in `jack-pilot-client chat`. The first answer that Jack takes counts. It is in the audit log with the whole command.
 - **Interrupting:** Ctrl-C in that chat stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device.
 - **The phone app** can do none of this yet.
-- **Not tested from end to end:** approvals with the terminal client and a real Jack that has this option have not been tried together. Single parts were: such a Jack with the daemon, and the terminal client with a stand-in for Jack.
+- **Not fully tested yet:** the full check of approvals with the terminal client and a real Jack that has this option is still to come. So far, automatic tests cover single parts: such a Jack with the daemon, and the terminal client with a stand-in for Jack.
 
 **A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
 
