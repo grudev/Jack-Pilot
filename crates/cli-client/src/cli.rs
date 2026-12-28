@@ -89,17 +89,22 @@ enum Command {
     /// input ends, it waits for the answers and ends too.
     ///
     /// When Jack asks, the next line is the answer: y or n for a permission, numbers for a question. What was
-    /// typed before that is a prompt. Ctrl-C interrupts the turn, and a second one soon after it ends the chat.
+    /// typed before that is a prompt. Ctrl-C interrupts the turn. Answers and interrupts need a Jack with the
+    /// option `--bridge-fd`, which no released Jack has. With every Jack, a second Ctrl-C within three seconds
+    /// ends the chat, unless a line was typed in between.
     Chat { session: String },
     /// Allow what Jack asks in this request. It prints the whole request.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
     Approve {
         session: String,
         /// As `chat` shows it. Each request has its own
         request: String,
     },
     /// Deny what Jack asks in this request. It prints the whole request.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
     Deny { session: String, request: String },
     /// Answer the questions in this request. It prints the whole request.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
     Answer {
         session: String,
         request: String,
@@ -110,7 +115,8 @@ enum Command {
         #[arg(long)]
         decline: bool,
     },
-    /// Stop the turn that runs now. Without one, nothing happens.
+    /// Stop the turn that runs now, if there is one.
+    /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
     Interrupt { session: String },
 }
 

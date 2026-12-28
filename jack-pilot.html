@@ -384,7 +384,7 @@ p{max-width:34em;text-wrap:pretty}
 
     <div class="station" data-st="4">
       <div class="say"><h3>Jack gets to work</h3>
-        <p>The daemon started this session, so it holds Jack’s private control line. Commands that Jack runs never get that line, so they can’t approve themselves.</p>
+        <p>The daemon started this session, so it holds Jack’s private control line. Commands that Jack runs never get that line. But one that you approve runs as you, so look before you say yes.</p>
         <p class="sees plain">In the session: <b>readable</b></p></div>
       <div class="show" aria-hidden="true"><div class="mac"><div class="lid"><div class="term">
         <div class="t-dim">~/work/shop-api</div><div class="t-am">&gt; Fix the flaky login test</div>
@@ -779,7 +779,7 @@ const guests=[
   ['Your paired phone',1,'Welcome aboard','The Mac knows this key, so the session opens.','#ffb13d'],
   ['A phone that was never paired',0,'Refused at the handshake','Being on the private network isn’t enough. The daemon hangs up before reading a single request.','#d58cff'],
   ['Someone with a photo of your code',0,'That code is spent','The secret works once and expires after five minutes. After that it’s just a picture.','#ff9fb0'],
-  ['A command trying to approve itself',0,'It has no line to call on','Only the daemon holds Jack’s control line. Commands that Jack runs never receive it.','#86a0ff'],
+  ['A command asking for the control line',0,'That line isn’t handed out','Commands that Jack runs never get it. But one that you approve runs as you, so look before you say yes.','#86a0ff'],
   ['A stranger on the internet',0,'There’s nothing to find','Jack Pilot has no public address. The gateway stays silent unless you hold a valid key.','#9aa3d8']];
 const sock=$('#sock'), plug=$('#plug'), ans=$('#answer');
 function knock(i){
