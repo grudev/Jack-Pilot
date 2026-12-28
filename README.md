@@ -159,7 +159,7 @@ If you stopped the setup while it had the daemon off for a moment, the next `set
 - **No outside service.** Jack Pilot contacts none while it runs: no account, no relay, no telemetry. Jack itself still talks to the model that you gave it.
 - **Shell commands are refused in these sessions.** Jack asks before it runs one, and a released Jack can't pass that question on. That needs a Jack with the option `--bridge-fd`: see [below](#with-a-jack-that-has---bridge-fd).
 - **Files and MCP tools:** Jack changes files in the folder of the session without asking, and it uses the tools of its MCP servers without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.git` and `.jack`. It also keeps these tools out of `~/.jack-pilot`. The guard refuses before Jack asks anybody, so no answer lifts that.
-- **Every paired device has the same rights.** Each can start and stop sessions, send prompts, answer what Jack asks and remove any other device. So revoke a lost phone at once.
+- **Every paired device has the same rights.** Each can start and stop sessions, send prompts and remove any other device. With a Jack that has `--bridge-fd`, each may also answer what Jack asks. So revoke a lost phone at once.
 - **The audit log** in `~/.jack-pilot` keeps each prompt from a device in full, with a password if you typed one into it. An answer of a device to a request is written there too, with the whole command or question, before Jack gets it. An answer that Jack did not get can be missing, for example one that came too late. Jack Pilot shortens neither prompts nor answers there.
 
 ### What trust means
@@ -168,12 +168,12 @@ Sessions only start in folders that Jack trusts. Jack reads the settings, hooks,
 
 ### With a Jack that has `--bridge-fd`
 
-No released Jack has this option. With one that has it:
+No released Jack has this option. With a released one, `jack-pilot-client chat` says at the start of a session that approvals and interrupts are not available. With one that has the option:
 
-- **Approvals:** Jack asks before it runs a shell command, and waits. A paired device answers with the terminal client, in `jack-pilot-client chat`. The first answer that Jack takes counts. It is in the audit log with the whole command.
-- **Interrupting:** Ctrl-C in that chat stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device.
+- **Approvals:** Jack asks before it runs a shell command, and waits. A paired device answers with the terminal client, in `jack-pilot-client chat` or with its commands `approve` and `deny`. Questions that Jack asks are answered in that chat too, or with `answer`. The first answer that Jack takes counts. It is in the audit log with the whole command or question.
+- **Interrupting:** Ctrl-C in that chat, or `jack-pilot-client interrupt`, stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device. A command that has run for about 15 seconds by then may go on running, because Jack moves it to the background.
 - **The phone app** can do none of this yet.
-- **Not fully tested yet:** the full check of approvals with the terminal client and a real Jack that has this option is still to come. So far, automatic tests cover single parts: such a Jack with the daemon, and the terminal client with a stand-in for Jack.
+- **Not fully tested yet:** automatic tests approve, deny, answer and interrupt with the terminal client, the daemon and a real Jack that has this option. They use a scripted model, and everything runs on one Mac as the same user. The check with the terminal client on another account or another machine is still open: a person has to do it. A check with a real model is still open too.
 
 **A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
 

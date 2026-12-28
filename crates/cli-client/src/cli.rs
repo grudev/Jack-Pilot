@@ -75,7 +75,7 @@ enum Command {
     /// Start a session.
     Start {
         project: String,
-        /// Shown on lock screens. Without it, the Mac picks one that says nothing
+        /// Meant to be shown on lock screens. Without it, the Mac picks one that says nothing
         #[arg(long)]
         name: Option<String>,
     },
@@ -117,8 +117,11 @@ enum Command {
         #[arg(long)]
         decline: bool,
     },
-    /// Stop the turn that runs now, if there is one.
+    /// Stop the turn that runs when this reaches Jack, if there is one.
     /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
+    ///
+    /// That can be the turn of the next prompt already, also of one from another device. A command that has run
+    /// for about 15 seconds by then may go on running, because Jack moves it to the background.
     Interrupt { session: String },
 }
 
