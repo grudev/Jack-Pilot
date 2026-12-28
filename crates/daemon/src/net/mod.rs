@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 pub use conn::{Connection, Handler, Incoming, Outgoing, Path, SendError};
-pub(crate) use greeting::{check_hello, Refusal, NO_HELLO};
+pub(crate) use greeting::{check_hello, last_event, Refusal, NO_HELLO};
 pub use listen::{this_machine, Present, Source};
 pub use live::Live;
 pub(crate) use pairing::{refused, Candidate, PairPort, PortOptions};

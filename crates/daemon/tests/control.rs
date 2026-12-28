@@ -257,9 +257,19 @@ impl Client {
         self.1
     }
 
+    /// The next message that is not about a turn which ended meanwhile.
+    async fn reply(&mut self) -> Value {
+        loop {
+            let message = self.next().await;
+            if message["event"] != "attention" {
+                return message;
+            }
+        }
+    }
+
     async fn ask(&mut self, request: Value) -> Value {
         let id = self.request(request).await;
-        let reply = self.next().await;
+        let reply = self.reply().await;
         assert_eq!(reply["id"], id, "{reply}");
         reply
     }

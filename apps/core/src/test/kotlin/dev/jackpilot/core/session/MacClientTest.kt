@@ -2,6 +2,7 @@ package dev.jackpilot.core.session
 
 import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.PairingCode
+import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlLink
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlReply
@@ -463,5 +464,28 @@ class MacClientTest {
         setup.network.settle()
         assertEquals(ids[3] to null, setup.app.replies.last())
         assertFalse(setup.app.states.last() == LinkState.Live)
+    }
+
+    /** As this build sees a newer Mac. An older one sees `attention` the same way. */
+    @Test
+    fun control_an_unknown_event_is_skipped() {
+        val setup = Setup()
+        setup.start()
+        val id = assertNotNull(setup.mac.request(ControlOp.ListProjects))
+        val (states, sockets) = setup.app.states.toList() to setup.controlSockets().size
+        setup.controlSends(
+            """{"event":"weather","id":$id,"session":"s-0001","name":"login-fix","kind":"storm",""" +
+                """"ts":1700000000041,"seq":41,"handled":false}""",
+        )
+        // Known, but of a kind that is not, and one that no part of the app shows yet.
+        setup.controlSends(
+            ControlEvent.Attention(id, "s-0001", "login-fix", "storm", 1, 41, handled = false).encode(),
+        )
+        assertEquals(emptyList(), setup.app.replies)
+        val projects = ControlResult.Projects(listOf("shop-api"))
+        setup.controlSends(ControlReply(id, projects).encode())
+        assertEquals(listOf<Pair<Long, ControlResult?>>(id to projects), setup.app.replies)
+        assertEquals(states, setup.app.states)
+        assertEquals(sockets, setup.controlSockets().size)
     }
 }

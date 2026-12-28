@@ -13,7 +13,8 @@
 //! **Control**, for everything that is not inside one session:
 //! 1. client: [`ControlHello`];
 //! 2. daemon: [`ControlLink::Ready`];
-//! 3. daemon: [`ControlEvent::Addresses`];
+//! 3. daemon: [`ControlEvent::Addresses`], and then each [`ControlEvent::Attention`] that the client missed,
+//!    if its hello named the last one it has;
 //! 4. client: any number of [`ControlRequest`]s. The daemon answers each with one [`ControlReply`]
 //!    that has the same `id`, not always in order. A [`ControlEvent`] can come at any time. To
 //!    [`ControlEvent::TestMessage`] and [`ControlEvent::TestNotification`] the client answers with
@@ -136,6 +137,17 @@ pub mod resolved_by {
     pub const MAC: &str = "@mac";
     /// The daemon itself, because nobody could answer any more. Always a `deny` or `declined`.
     pub const DAEMON: &str = "@daemon";
+}
+
+/// Values of `kind` in [`Attention`]. The list is open: with an unknown one, a client still says that the
+/// session wants to be looked at.
+pub mod attention_kind {
+    /// A turn has finished.
+    pub const DONE: &str = "done";
+    /// A turn ended with an error, or its answer never came.
+    pub const PROBLEM: &str = "problem";
+    /// Jack asks something, or needs a yes, and waits. The only kind that is ever `handled`.
+    pub const QUESTION: &str = "question";
 }
 
 /// Values of `why` in [`PilotMessage::LineDropped`]. The list is open: with an unknown one, a client
@@ -279,11 +291,19 @@ impl Tagged for PairReply {
     const TAGS: Tags = &[("type", &["confirming", "paired", "refused"])];
 }
 
-/// First message on a control connection. The same shape as [`ClientFrame::Hello`].
+/// First message on a control connection. `type`, `proto` and `client` are the same as in
+/// [`ClientFrame::Hello`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlHello {
-    Hello { proto: u8, client: String },
+    Hello {
+        proto: u8,
+        client: String,
+        /// The largest `id` of an [`Attention`] that the client has. It gets what it missed since then.
+        /// Without it, the client gets nothing that was there before it connected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_event: Option<u64>,
+    },
 }
 
 /// Client to daemon, on a control connection, after the hello.
@@ -396,7 +416,15 @@ impl Tagged for ControlMessage {
                 "error",
             ],
         ),
-        ("event", &["addresses", "test_message", "test_notification"]),
+        (
+            "event",
+            &[
+                "addresses",
+                "test_message",
+                "test_notification",
+                "attention",
+            ],
+        ),
     ];
 }
 
@@ -427,6 +455,27 @@ pub enum ControlEvent {
     },
     /// The same for notifications: the client shows it as one.
     TestNotification { id: String, text: String },
+    /// A session wants to be looked at. It comes again with the same `id` when it is `handled`.
+    Attention(Attention),
+}
+
+/// What a notification is made from. It can be on a lock screen, so apart from the name of the session it says
+/// nothing about the work: the client reads the rest from the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attention {
+    /// Larger for a newer one, and never used again.
+    pub id: u64,
+    pub session: String,
+    /// The name that the session had then.
+    pub name: String,
+    /// One of [`attention_kind`].
+    pub kind: String,
+    /// Milliseconds since the Unix epoch.
+    pub ts: u64,
+    /// The message of the session to open.
+    pub seq: u64,
+    /// The question was answered, or it is closed: a client takes its notification away.
+    pub handled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -44,6 +44,21 @@ object ResolvedBy {
 }
 
 /**
+ * Values of `kind` in [ControlEvent.Attention]. The list is open: with an unknown one, still say that the
+ * session wants to be looked at.
+ */
+object AttentionKind {
+    /** A turn has finished. */
+    const val DONE = "done"
+
+    /** A turn ended with an error, or its answer never came. */
+    const val PROBLEM = "problem"
+
+    /** Jack asks something, or needs a yes, and waits. The only kind that is ever handled. */
+    const val QUESTION = "question"
+}
+
+/**
  * Values of `why` in [PilotMessage.LineDropped]. The list is open: with an unknown one, still show
  * that something is missing, just not why.
  */

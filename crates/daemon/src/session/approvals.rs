@@ -145,11 +145,17 @@ impl Approvals {
             note(&format!("a request of Jack's was denied: {why}"));
             leave_out(&mut request, why, bytes);
         }
-        self.recorder.add(Entry::request(&request));
         let again = open.iter().any(|other| other.jacks == jacks);
         // The line can have ended since Jack wrote this.
         let is_over = !line.is_open(&jacks);
-        if again || is_over || refused.is_some() {
+        let nobody_can_answer = again || is_over || refused.is_some();
+        let entry = Entry::request(&request);
+        self.recorder.add(if nobody_can_answer {
+            entry.with(None)
+        } else {
+            entry
+        });
+        if nobody_can_answer {
             self.recorder
                 .add(Entry::closed(&request, false, resolved_by::DAEMON));
         }

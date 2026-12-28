@@ -90,6 +90,28 @@ In the last two cases, an `oldest_seq` above 1 in `ready` means that older histo
 - **A client that doesn't know them:** it ignores them, like any unknown event. The Mac then says that the device is connected but didn't confirm.
 - **`text`:** escape it before showing it.
 
+### When a session needs attention
+
+`attention` is a control event for a person who does not look at the session right now. The app can make a notification from it. The daemon sends it to each device that has a control connection, for the sessions of all devices.
+
+- **`kind`:** `done`, a turn has finished. `problem`, a turn ended with an error, or Jack or the daemon ended in the middle of it. `question`, Jack asks something or needs a yes. More can come later: show an unknown one with the name of the session alone.
+- **What makes none:** a turn that a person interrupts, a session that a person stops, a daemon that is ended in good order, and a request that the daemon denies at once.
+- **How many for one turn:** at most one `done` or `problem` for each `result` of Jack's. Work in the background can end with a `result` of its own, so a second one can come without a new prompt.
+- **`session`, `seq`:** where to look: the session, and the number of the message to open. That is the `result`, the request, the `pilot_turn_lost`, or the `pilot_line_dropped` in place of a `result`. The session can be gone by then, if its log was cleaned up.
+- **`name`:** the name that the session had at that moment. Escape it before showing it. The event has nothing else about the work, because a notification can be on a locked screen: no prompt, no command, no question, no project, no answer.
+- **`handled`:** `true` means that nobody can answer this question any more, because somebody did or because it was closed. The event comes again then, with the same `id` and otherwise unchanged, so the app takes its notification away. It can come more than once, so taking it again must do no harm. A client that does not know the `id` ignores it. A `done` or `problem` stays `false`.
+- **`id`:** unique and larger for a newer event, also after a restart of the daemon. Nothing else can be read from it.
+
+A client that comes back says in `last_event` of its `hello` which event it has: the largest `id` that it ever got, not the one that came last.
+
+- **With `last_event`:** after `ready` and `addresses` it gets the events after that one, and then new ones as they come. One that was handled meanwhile comes only as handled. It also gets the earlier questions that were handled when the event in `last_event` was the newest one, or later. The client may know that already, for example if it lost the connection while it was catching up. So an update with `handled` `true` can come again. No other event does, as long as the daemon has the one in `last_event`.
+- **Without `last_event`:** nothing old, only new ones. A client that has no event yet sends none. With `0` it gets all that are kept.
+- **How many are kept:** 100, for all sessions together, also over a restart of the daemon. When there are more, the oldest goes. An event stays as long as its question is open, however old it is, and once it is handled it counts as new again. So a client that is connected hears that a question was handled, however many events came since it was asked. A client that was away for too many events can miss it: `pending` in the `ready` of the session says what is still open. If the daemon is killed or the disk is full, the newest can be missing.
+- **If the daemon does not have the event in `last_event`:** it is too old, or from another list because the state folder is a new one. Then the client gets all that are kept. Questions that were open for long can be among them although the client has them: it knows them by their `id`.
+- **A client that takes its messages slowly:** it holds up no session. It gets each event in its last state, and misses those that are not kept any more by then.
+
+A client that does not know `attention` ignores it, like any unknown event.
+
 ### Permission requests and questions
 
 Jack waits until somebody answers a `permission_request` or a `question_request`. The phone answers with `permission_reply` or `question_reply`.
@@ -145,7 +167,7 @@ The pairing connection has no error message. The daemon sends `refused` and clos
 
 ## Rules for all messages
 
-- **Numbers:** a number in `id`, `seq`, `ts`, `timeout_ms`, `bytes`, `started_at`, `paired_at`, `last_seen`, `before`, `next`, `limit` or `count` is always below 2^53, so every JSON reader can hold it exactly.
+- **Numbers:** a number in `id`, `seq`, `ts`, `timeout_ms`, `bytes`, `started_at`, `paired_at`, `last_seen`, `before`, `next`, `limit`, `count` or `last_event` is always below 2^53, so every JSON reader can hold it exactly.
 - **Times:** `ts`, `started_at`, `paired_at` and `last_seen` are milliseconds since the Unix epoch.
 - **Optional fields:** an absent field is left out. It is never sent as `null`.
 - **Repeated keys:** a sender never puts the same key twice in one object. A receiver takes the last one or refuses the message. After the first message of a connection, the daemon refuses each one with a key that is there twice at its top level, so that no answer has two decisions.

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::Audit;
 use crate::devices::{self, Devices};
+use crate::events::{self, Events};
 use crate::jack::launch;
 use crate::model;
 use crate::own_log;
@@ -164,6 +165,7 @@ pub struct State {
     config: Config,
     devices: Devices,
     audit: Audit,
+    events: Events,
 }
 
 impl State {
@@ -194,6 +196,7 @@ impl State {
             .with_context(|| format!("{} is not valid", folder.path_of(CONFIG).display()))?;
         let devices = Devices::open(folder.clone(), has_identity)?;
         let audit = Audit::open(folder.clone())?;
+        let events = Events::open(folder.clone());
         // Last, so that a start that is refused leaves nothing running.
         let excluding = folder.keep_out_of_backups(tmutil);
         let state = Self {
@@ -201,6 +204,7 @@ impl State {
             config,
             devices,
             audit,
+            events,
         };
         Ok((state, excluding))
     }
@@ -236,6 +240,10 @@ impl State {
     /// A shared handle, like the one to the devices.
     pub fn audit(&self) -> Audit {
         self.audit.clone()
+    }
+
+    pub(crate) fn events(&self) -> Events {
+        self.events.clone()
     }
 }
 
@@ -482,7 +490,7 @@ fn is_leftover(name: &str) -> bool {
         return false;
     };
     let ours = stem == own_log::OLD
-        || [CONFIG, CLEANING, devices::FILE, IDENTITY[0]]
+        || [CONFIG, CLEANING, devices::FILE, events::FILE, IDENTITY[0]]
             .iter()
             .any(|file| file.split_once('.').is_some_and(|(s, _)| s == stem));
     ours && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
@@ -1085,6 +1093,7 @@ pub(crate) mod tests {
             "config.tmp1",
             "cleaning.tmp12",
             "devices.tmp4242",
+            "events.tmp7",
             "identity.tmp77",
         ];
         let others = [

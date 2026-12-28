@@ -326,11 +326,21 @@ impl Client {
         timeout(PATIENCE, next).await.expect("no message came")
     }
 
+    /// The next message that is not about a turn which ended meanwhile.
+    async fn reply(&mut self) -> Value {
+        loop {
+            let message = self.next().await;
+            if message["event"] != "attention" {
+                return message;
+            }
+        }
+    }
+
     async fn ask(&mut self, mut request: Value) -> Value {
         self.1 += 1;
         request["id"] = self.1.into();
         self.send(&request).await;
-        let mut reply = self.next().await;
+        let mut reply = self.reply().await;
         assert_eq!(reply["id"], self.1, "{reply}");
         reply.as_object_mut().unwrap().remove("id");
         reply

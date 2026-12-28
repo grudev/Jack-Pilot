@@ -38,7 +38,7 @@ It can see the names of the project folders that were chosen on the Mac, start, 
 
 It can't choose folders, pair a device or change the setup. And today:
 
-- **Nobody can approve anything from the phone yet.** Jack asks before it runs a shell command. A released Jack can't pass that question on, so shell commands are refused. It needs a Jack with the option `--bridge-fd`. With one, a paired computer can answer in `jack-pilot-client chat`, but the phone app can't yet. A command that somebody approves can do whatever the user can do on this Mac, so they should approve only what they understand.
+- **Nobody can approve anything from the phone yet.** Jack asks before it runs a shell command. A released Jack can't pass that question on, so shell commands are refused. It needs a Jack with the option `--bridge-fd`. With one, a paired computer can answer in `jack-pilot-client chat`, but the phone app can't yet. A command that somebody approves can do whatever the user can do on this Mac, so they should approve only what they understand. It could also let in a device of its own, or use the key of a terminal client on this Mac, and approve later requests with it. So it is good to look at the list of devices now and then, with `jack-pilot devices`.
 - It can't interrupt Jack in the middle of its work. That needs such a Jack too, and then only `jack-pilot-client` can do it. The phone can stop the session.
 - There is no notification when Jack is done.
 

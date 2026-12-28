@@ -104,7 +104,8 @@ fn shared_programs() -> Arc<TempDir> {
         return there;
     }
     let new = Arc::new(tempfile::tempdir().unwrap());
-    // One that finds the folder locked is started again by launchd until it gets the lock. This one waits for it.
+    // One that finds the folder locked for 2 s ends, and launchd starts it again until it gets the lock. This one
+    // waits for the lock without a limit.
     let daemon = STAND_IN.replace("fcntl.LOCK_EX | fcntl.LOCK_NB", "fcntl.LOCK_EX");
     assert_ne!(daemon, STAND_IN);
     for (name, script) in [

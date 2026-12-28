@@ -1191,6 +1191,52 @@ async fn client_a_late_answer_never_answers_the_next_request() {
     }
 }
 
+/// Three requests are open at once. Somebody else closes the first, and then the last, which the person was not asked
+/// yet. The end of that one doesn't make a late line for the first an answer to the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_the_end_of_a_queued_request_keeps_the_protection() {
+    let line = |id: &str, seq: u64| {
+        let request = json!({
+            "type": "permission_request", "request_id": id, "tool": "Bash",
+            "input": { "command": format!("echo {id}") }, "reason": "It has to ask.",
+            "timeout_ms": 120000, "seq": seq, "ts": 1,
+        });
+        json!({ "line": request.to_string() })
+    };
+    let turn =
+        json!([line("p8", 1000), line("p9", 1001), { "ask": "touch third.txt" }, { "wait": "go" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.chat(&session);
+    chat.types("Go on");
+    chat.until(1, "a question to the person", is_own("asking"));
+    let ids = [1, 2, 3].map(|n| request(&setup, &session, n));
+    // The stand-in for Jack knows only the last one, so the daemon says of the first that it is over already.
+    for (id, code) in [(&ids[0], 6), (&ids[2], 0)] {
+        assert_eq!(setup.client(&["deny", &session, id]).end(), code);
+    }
+    chat.until(2, "the end of both", is_resolved);
+    let asking = chat.until(2, "the next question", is_own("asking"));
+    assert_eq!(asking["request_id"], ids[1].as_str());
+    let before = answers(&setup).len();
+    chat.types("y");
+    let unused = chat.until(1, "that it was not used", is_own("not_used"));
+    assert_eq!(unused["request_id"], ids[0].as_str());
+    assert_eq!(answers(&setup).len(), before);
+    assert!(answers(&setup).iter().all(|a| a["decision"] == "deny"));
+    // The person is asked again, and now it counts.
+    let again = chat.until(3, "the question again", is_own("asking"));
+    assert_eq!(again["request_id"], ids[1].as_str());
+    chat.types("y");
+    let answering = chat.until(1, "that it answers", is_own("answering"));
+    assert_eq!(answering["request_id"], ids[1].as_str());
+    chat.until(3, "the end of the second", is_resolved);
+    let last = answers(&setup).pop().unwrap();
+    assert_eq!([&last["request_id"], &last["decision"]], ["p9", "allow"]);
+    setup.let_go("go");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn client_shows_a_command_in_full_and_safely() {
     let long = "x".repeat(5000);

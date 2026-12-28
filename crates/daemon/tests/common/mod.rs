@@ -32,6 +32,7 @@ use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
 
 pub mod folders;
 pub mod phone;
+pub mod real_jack;
 pub mod service;
 pub mod ssh;
 

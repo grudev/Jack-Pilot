@@ -8,6 +8,7 @@ pub mod cli;
 mod control;
 pub mod devices;
 pub mod doctor;
+mod events;
 pub mod jack;
 pub mod model;
 pub mod net;
