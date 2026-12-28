@@ -63,10 +63,14 @@ pub struct World {
     answer: Option<Answer>,
     /// Sees each event before anything comes of it, and can change the Mac.
     hook: Option<Hook>,
+    /// Only looks, and at each event, also at those that come from the hook.
+    watch: Option<Hook>,
     /// Whether launchd has the job of the way back.
     pub loaded: bool,
     /// It has the job but never runs it.
     pub launchd_hangs: bool,
+    /// `launchctl` doesn't say what launchd has.
+    pub launchd_is_mute: bool,
     /// When launchd ran the job last.
     fired: u64,
     pub boot: String,
@@ -105,8 +109,10 @@ impl Mac {
             stop_at: None,
             answer: None,
             hook: None,
+            watch: None,
             loaded: false,
             launchd_hangs: false,
+            launchd_is_mute: false,
             fired: 0,
             boot: "0000AAAA-0000-0000-0000-000000000001".into(),
             clock: 5000,
@@ -178,6 +184,10 @@ impl Mac {
         self.world.borrow_mut().hook = Some(Box::new(hook));
     }
 
+    pub fn watch(&self, watch: impl FnMut(&Mac, &str) + 'static) {
+        self.world.borrow_mut().watch = Some(Box::new(watch));
+    }
+
     pub fn names(&self) -> (Folders, Programs) {
         let (folders, mut programs) = pretend_names(self.dir.path());
         programs.sshd = "/usr/sbin/sshd".into();
@@ -204,7 +214,8 @@ impl Mac {
         }
     }
 
-    fn fresh(&self, stop_at: Option<usize>) {
+    /// For a new run, which ends at this event.
+    pub fn fresh(&self, stop_at: Option<usize>) {
         let mut world = self.world.borrow_mut();
         world.events.clear();
         (world.moments, world.stop_at) = (0, stop_at);
@@ -320,9 +331,13 @@ impl Mac {
             (format!("{}\n", world.boot), clock)
         };
         let words = self.job();
-        assert_eq!(
-            (words[0].as_str(), words[5].as_str()),
-            ("/bin/sh", "/pretend/launchctl")
+        assert_eq!(words[0], "/bin/sh");
+        // The second one is for a Mac that has a daemon too.
+        let launchctl = Path::new(&words[5]);
+        assert!(
+            launchctl == Path::new("/pretend/launchctl")
+                || launchctl == self.path("tools/launchctl"),
+            "{words:?}"
         );
         let Ok(script) = std::fs::read_to_string(&words[1]) else {
             return;
@@ -392,7 +407,13 @@ impl Mac {
         self.administrator(&words.map(String::from).collect::<Vec<_>>()) == 0
     }
 
-    fn moment(&self, event: &str) {
+    /// Something happens, and the run can end here.
+    pub fn moment(&self, event: &str) {
+        let watch = self.world.borrow_mut().watch.take();
+        if let Some(mut watch) = watch {
+            watch(self, event);
+            self.world.borrow_mut().watch = Some(watch);
+        }
         let hook = {
             let mut world = self.world.borrow_mut();
             world.events.push(event.into());
@@ -543,10 +564,13 @@ impl Outside for Mac {
             program => {
                 assert_eq!(program, "/pretend/launchctl");
                 assert_eq!(words[1..], ["print".to_string(), format!("system/{JOB}")]);
-                done(
-                    if self.world.borrow().loaded { 0 } else { 113 },
-                    String::new(),
-                )
+                let world = self.world.borrow();
+                let code = match (world.launchd_is_mute, world.loaded) {
+                    (true, _) => 1,
+                    (_, true) => 0,
+                    _ => 113,
+                };
+                done(code, String::new())
             }
         })
     }

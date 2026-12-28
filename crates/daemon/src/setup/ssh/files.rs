@@ -63,9 +63,14 @@ pub fn folder(place: &Place) -> Result<PathBuf> {
     Ok(folder.context("the folder of the setup disappeared")?.0)
 }
 
+/// Where [`folder`] is or would be.
+pub fn path(place: &Place) -> PathBuf {
+    place.folders.state.join(FOLDER)
+}
+
 /// Whether a setup with this state folder works on SSH, or was stopped while it did.
 pub fn is_in_use(place: &Place) -> Result<bool> {
-    exists(&place.folders.state.join(FOLDER))
+    exists(&path(place))
 }
 
 /// Notes that the change of this way back was confirmed. That it is gone would not say so: somebody else can have

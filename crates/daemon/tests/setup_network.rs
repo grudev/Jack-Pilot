@@ -117,6 +117,7 @@ impl Outside for Pretend {
             "/pretend/sw_vers" => world.macos,
             "/pretend/fdesetup" => world.filevault,
             "/pretend/ping" => world.gateway_answers.then_some(""),
+            "/pretend/sysctl" => Some("0000AAAA-0000-0000-0000-000000000001\n"),
             other => panic!("{other}"),
         };
         Ok(Output {

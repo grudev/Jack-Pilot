@@ -1824,8 +1824,10 @@ fn setup_ssh_undo_leaves_the_folder_as_it_was() {
             }
             assert_eq!(mac.listing(), before, "after a stop at {at}");
             assert!(!mac.path("state/setup.json").exists());
-            // After a stop, its own files can stay until the step runs again.
-            assert!(ended == Ended::Stopped || !mac.path("state/setup-ssh").exists());
+            assert!(
+                !mac.path("state/setup-ssh").exists(),
+                "after a stop at {at}"
+            );
             (ended != Ended::Well).then_some(false)
         });
         assert!(points > 5, "{points}");
@@ -1946,4 +1948,347 @@ fn setup_ssh_every_root_command_is_fixed_and_shown() {
     assert_eq!(mac.undo(), Ended::Well);
     assert_eq!(mac.root_commands(), [put(FILE, "sshd_config.d")]);
     shown(&mac);
+}
+
+/// What the undo says of the files of a way back.
+const FILES_LEFT: &str =
+    "These files are left of a way back of SSH, and only an administrator can delete them:";
+const RUN_NOW: &str = "Run this now, and not after another start of the setup:";
+const RESTART: &str = "Or restart the Mac: then macOS runs the way back, and it removes itself.";
+const NO_COMMAND: &str = "The setup shows no command for that, because";
+const BY_ITSELF: &str =
+    "The way back of SSH is still there, and it removes itself when macOS runs it.";
+const NOTHING_LEFT: [&str; 2] = [
+    "Nothing that the setup changed is left to undo",
+    "There is nothing to undo",
+];
+
+/// The undo, which runs nothing as an administrator here.
+fn undo_says(mac: &Mac) -> String {
+    assert_eq!(mac.undo(), Ended::Well, "{}", mac.said());
+    assert_eq!(mac.root_commands(), [""; 0]);
+    mac.said()
+}
+
+/// The command that the undo shows, or `None`.
+fn shown_command(mac: &Mac) -> Option<String> {
+    let events = mac.events();
+    let mut shown = events.iter().filter_map(|e| e.strip_prefix("say  "));
+    let line = shown.find(|line| line.contains("/bin/rm"))?;
+    Some(line.trim().into())
+}
+
+/// As the person does it. The names are always the same ones.
+fn runs_the_command(mac: &Mac) {
+    let command = shown_command(mac).unwrap();
+    let root = mac.path("");
+    let own = |name: &str| format!("ROOT/ssh_own/ssh-way-back.{name}");
+    let names = ["sh", "old", "since", "ran", "new", "next"].map(own);
+    let fixed = format!("ROOT/daemons/{JOB}.plist");
+    let relative = command.replace(root.to_str().unwrap(), "ROOT/");
+    let mut words: Vec<_> = relative.split(' ').collect();
+    assert_eq!(words[..5], ["/pretend/sudo", "--", "/bin/rm", "-d", "-f"]);
+    assert_eq!(words.pop(), Some("ROOT/ssh_own"));
+    let mut paths = words.split_off(5);
+    paths.sort();
+    let mut all: Vec<_> = names.iter().chain([&fixed]).map(String::as_str).collect();
+    all.sort();
+    assert_eq!(paths, all);
+    let words = command.strip_prefix("/pretend/sudo -- ").unwrap();
+    assert!(mac.runs_late(&format!("root {}", words.replace(' ', "|"))));
+}
+
+fn folder_in(mac: &Mac) -> PathBuf {
+    mac.path("state/setup-ssh")
+}
+
+/// The files and folders of a way back that are there.
+fn of_a_way_back(mac: &Mac) -> Vec<PathBuf> {
+    let listing = mac.listing().into_keys();
+    let ours = listing.filter(|path| {
+        path.starts_with("ssh_own") || path.starts_with("daemons") && path.extension().is_some()
+    });
+    ours.map(|path| mac.path(path.to_str().unwrap())).collect()
+}
+
+#[test]
+fn setup_ssh_undo_after_a_stop_leaves_no_own_folder() {
+    for (new, clock) in [
+        (Mac::new as fn() -> Mac, true),
+        (Mac::with_earlier_file, true),
+        (Mac::new, false),
+    ] {
+        let before = new().listing();
+        let (points, had) = at_each_point(|at| {
+            let mac = new();
+            mac.confirms_soon();
+            if mac.run_until(Some(at)) == Ended::Well {
+                return None;
+            }
+            mac.when(|_, _| {});
+            if !clock {
+                mac.world.borrow_mut().no_clock = Some((1, String::new()));
+            }
+            let had = mac.path("state/setup-ssh").exists();
+            // The record is not what tells of the folder.
+            if at % 2 == 0 && mac.conf() == new().conf() {
+                let _ = std::fs::remove_file(mac.path("state/setup.json"));
+            }
+            for _ in 0..2 {
+                assert_eq!(mac.undo(), Ended::Well, "{at}: {}", mac.said());
+                let said = mac.said();
+                assert!(!mac.path("state/setup-ssh").exists(), "{at}: {said}");
+                assert_eq!(without_leftovers(&mac), without_leftovers(&new()), "{at}");
+                let left = of_a_way_back(&mac);
+                let nothing = NOTHING_LEFT.iter().any(|end| said.contains(end));
+                assert_eq!(nothing, left.is_empty(), "{at}: {left:?} {said}");
+                let one_sentence = said.contains(BY_ITSELF);
+                for path in left {
+                    let named = said.contains(&format!("{} ", path.display()));
+                    assert!(one_sentence || named, "{at}: {}: {said}", path.display());
+                }
+            }
+            if mac.world.borrow().loaded {
+                mac.later(300);
+            } else if !of_a_way_back(&mac).is_empty() {
+                runs_the_command(&mac);
+            }
+            assert_eq!(mac.listing(), before, "{at}");
+            Some(had)
+        });
+        println!("{points} points, {had} of them with the folder");
+        assert!(had > 10, "{had}");
+    }
+
+    // While a change waits, the folder stays for the confirmation, which the cleaning up doesn't disturb.
+    let mac = waiting();
+    assert!(mac.path("state/setup-ssh").exists());
+    Ssh.clean_up(&mut mac.place()).unwrap();
+    assert!(mac.path("state/setup-ssh").exists());
+    let now = SystemTime::now();
+    mac.session(now, now, PHONE);
+    assert_eq!(mac.confirm(), Ended::Well);
+    assert_eq!(mac.conf().as_deref(), Some(NEW));
+
+    // If launchd doesn't say whether it has a way back, the folder stays too. The undo goes on and names it.
+    let mac = stopped_at("root ");
+    mac.world.borrow_mut().launchd_is_mute = true;
+    let said = undo_says(&mac);
+    let folder = mac.path("state/setup-ssh");
+    assert!(folder.exists());
+    let name = format!("folder of the setup for SSH ({})", folder.display());
+    let why = "whether a change to SSH still waits can't be told";
+    assert!(said.contains(why) && said.contains(&name), "{said}");
+    assert!(!NOTHING_LEFT.iter().any(|end| said.contains(end)), "{said}");
+    mac.world.borrow_mut().launchd_is_mute = false;
+    assert!(undo_says(&mac).contains(NOTHING_LEFT[1]));
+    assert!(!folder.exists());
+
+    // Nor does one that can't be deleted keep the undo from the rest.
+    let mac = stopped_at("root ");
+    std::fs::create_dir_all(folder_in(&mac).join("kept/inside")).unwrap();
+    let rights = |mode| std::fs::set_permissions(folder_in(&mac).join("kept"), mode).unwrap();
+    rights(PermissionsExt::from_mode(0o500));
+    let said = undo_says(&mac);
+    rights(PermissionsExt::from_mode(0o700));
+    assert!(said.contains("stays, because it was not removed"), "{said}");
+    assert!(!mac.path("state/setup.json").exists());
+    assert!(!NOTHING_LEFT.iter().any(|end| said.contains(end)), "{said}");
+    undo_says(&mac);
+    assert!(!folder_in(&mac).exists());
+
+    // With our old file in place none can wait. But a command could take the way back from another setup.
+    let mac = stopped_at("|bootstrap|");
+    mac.world.borrow_mut().launchd_is_mute = true;
+    let said = undo_says(&mac);
+    assert!(!mac.path("state/setup-ssh").exists());
+    assert!(
+        said.contains(FILES_LEFT) && said.contains(NO_COMMAND),
+        "{said}"
+    );
+    assert_eq!(shown_command(&mac), None);
+}
+
+#[test]
+fn setup_ssh_undo_names_a_way_back_that_never_started() {
+    let nothing = Mac::new().listing();
+    // Each command that puts something in place before launchd gets the job, and whether the plist is there then.
+    let commands = {
+        let mac = stopped_at("|bootstrap|");
+        let events = mac.events();
+        let before = events.iter().filter(|e| e.starts_with("root "));
+        before.count()
+    };
+    assert!(commands > 3, "{commands}");
+    let mut plists = 0;
+    for no_clock in [None, Some((1, String::new()))] {
+        for number in 2..=commands {
+            for record in [true, false] {
+                let mac = Mac::new();
+                let mut seen = 0;
+                mac.when(move |_, event| {
+                    seen += usize::from(event.starts_with("root "));
+                    if seen == number {
+                        std::panic::resume_unwind(Box::new(common::ssh::Stopped));
+                    }
+                });
+                assert_eq!(mac.run(), Ended::Stopped);
+                mac.when(|_, _| {});
+                mac.world.borrow_mut().no_clock = no_clock.clone();
+                if !record {
+                    let _ = std::fs::remove_file(mac.path("state/setup.json"));
+                }
+                let left = of_a_way_back(&mac);
+                assert!(!left.is_empty(), "{number}");
+                let plist = mac.path("daemons").join(format!("{JOB}.plist")).exists();
+                plists += usize::from(plist);
+                // It says so each time, as long as they are there.
+                for _ in 0..2 {
+                    let said = undo_says(&mac);
+                    assert!(
+                        said.contains(FILES_LEFT) && said.contains(RUN_NOW),
+                        "{said}"
+                    );
+                    assert_eq!(said.contains(RESTART), plist, "{number}: {said}");
+                    assert!(!said.contains(NO_COMMAND) && !said.contains(BY_ITSELF));
+                    assert!(!NOTHING_LEFT.iter().any(|end| said.contains(end)), "{said}");
+                    assert!(said.contains("files of the way back of SSH"), "{said}");
+                    for path in &left {
+                        let named = said.contains(&format!("{} ", path.display()));
+                        assert!(named, "{number}: {}: {said}", path.display());
+                    }
+                }
+                assert_eq!(of_a_way_back(&mac), left);
+                if plist && record {
+                    mac.restart();
+                } else {
+                    runs_the_command(&mac);
+                }
+                assert_eq!(mac.listing(), nothing, "{number}");
+                let said = undo_says(&mac);
+                assert!(said.contains(NOTHING_LEFT[1]), "{said}");
+            }
+        }
+    }
+    assert!(plists > 0);
+
+    // What a way back leaves if it is stopped itself: its folder, or the old file in it.
+    for old in [false, true] {
+        let mac = Mac::new();
+        std::fs::create_dir(mac.path("ssh_own")).unwrap();
+        if old {
+            mac.write("ssh_own/ssh-way-back.old", "", 0o644);
+        }
+        for _ in 0..2 {
+            let said = undo_says(&mac);
+            assert!(
+                said.contains(FILES_LEFT) && said.contains(RUN_NOW),
+                "{said}"
+            );
+            for path in of_a_way_back(&mac) {
+                assert!(said.contains(&format!("{} ", path.display())), "{said}");
+            }
+            assert!(!NOTHING_LEFT.iter().any(|end| said.contains(end)), "{said}");
+        }
+        runs_the_command(&mac);
+        assert_eq!(mac.listing(), nothing);
+    }
+
+    // Something of somebody else in the folder: the command leaves both.
+    let mac = Mac::new();
+    std::fs::create_dir(mac.path("ssh_own")).unwrap();
+    mac.write("ssh_own/ssh-way-back.old", "", 0o644);
+    mac.write("ssh_own/mine", "mine", 0o644);
+    undo_says(&mac);
+    let words = shown_command(&mac).unwrap();
+    let words = words.strip_prefix("/pretend/sudo -- ").unwrap();
+    mac.runs_late(&format!("root {}", words.replace(' ', "|")));
+    assert!(mac.path("ssh_own/mine").exists());
+    assert!(!mac.path("ssh_own/ssh-way-back.old").exists());
+    assert!(undo_says(&mac).contains(NOTHING_LEFT[1]));
+
+    // launchd has it already. Then it goes by itself, and a command could take it from a change that waits.
+    let mac = stopped_at(CHANGE);
+    for _ in 0..2 {
+        let said = undo_says(&mac);
+        assert!(said.contains(BY_ITSELF), "{said}");
+        for part in [
+            FILES_LEFT,
+            RUN_NOW,
+            NO_COMMAND,
+            NOTHING_LEFT[0],
+            NOTHING_LEFT[1],
+        ] {
+            assert!(!said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(shown_command(&mac), None);
+    }
+    mac.later(300);
+    assert_eq!(mac.listing(), nothing);
+    assert!(undo_says(&mac).contains(NOTHING_LEFT[1]));
+
+    // Somebody took the job out of launchd while the change waits: these files are the only way back.
+    let mac = waiting();
+    std::fs::remove_file(mac.path("state/setup.json")).unwrap();
+    mac.world.borrow_mut().loaded = false;
+    let said = undo_says(&mac);
+    assert!(
+        said.contains(FILES_LEFT) && said.contains(NO_COMMAND),
+        "{said}"
+    );
+    assert!(
+        said.contains("is not known to be the one from before the change"),
+        "{said}"
+    );
+    assert!(!said.contains(RUN_NOW), "{said}");
+    assert_eq!(shown_command(&mac), None);
+    assert_eq!(mac.conf().as_deref(), Some(NEW));
+}
+
+#[test]
+fn setup_ssh_the_own_way_back_is_not_called_somebody_else() {
+    const NOT_US: &str = "that was not the setup.";
+    const WAY_BACK: &str =
+        "and that is what was there before. The way back of the setup can have done that, \
+                            because nobody confirmed the change.";
+    const QUESTION: &str = " all the same? [y/N]";
+    for (new, old) in [
+        (Mac::new as fn() -> Mac, "nothing"),
+        (Mac::with_earlier_file, "\"# "),
+    ] {
+        let before = new().listing();
+        // The window was closed, the next run waits again, and nobody confirms.
+        let mac = waiting_on(new());
+        assert_eq!(mac.run(), Ended::Well);
+        assert!(mac.said().contains("the old SSH settings are back"));
+        assert_eq!(mac.listing(), before);
+        let why = refusal(mac.run());
+        assert!(why.contains("nobody confirmed the change in time"), "{why}");
+        let said = mac.said();
+        assert!(said.contains(WAY_BACK) && said.contains(QUESTION), "{said}");
+        assert!(!said.contains(NOT_US), "{said}");
+        assert!(said.contains(&format!("Now it is {old}")), "{said}");
+        // A no keeps the old one, as before.
+        mac.answers(|question| {
+            if question.contains(QUESTION.trim_end_matches(" [y/N]")) {
+                return Some("n".into());
+            }
+            usual(question)
+        });
+        assert_eq!(mac.run(), Ended::Well);
+        assert!(mac.said().contains(WAY_BACK), "{}", mac.said());
+        assert_eq!(mac.root_commands(), [""; 0]);
+        assert_eq!(mac.listing(), before);
+
+        // Anything else than what was there before is from somebody else.
+        mac.answers(usual);
+        let other = EARLIER.replace("192.168.7.0/24", "192.168.7.3/32");
+        mac.write(&format!("sshd_config.d/{FILE}"), &other, 0o644);
+        mac.confirms_soon();
+        assert_eq!(mac.run(), Ended::Well, "{}", mac.said());
+        let said = mac.said();
+        assert!(said.contains(NOT_US) && said.contains(QUESTION), "{said}");
+        assert!(!said.contains(WAY_BACK), "{said}");
+        assert_eq!(mac.conf().as_deref(), Some(NEW), "{said}");
+    }
 }

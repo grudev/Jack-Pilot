@@ -34,7 +34,7 @@ use sshd::Sshd;
 use way_back::{Swap, MINUTES};
 
 use super::place::{shown_path, state_option};
-use super::{tell, Change, Found, Place, Plan, Step, Thing, Undo, Value};
+use super::{tell, Change, Found, LastLook, Place, Plan, Step, Thing, Undo, Value};
 use crate::admin::printable;
 use crate::checks::{configured, tunnels};
 use crate::state::peek_config;
@@ -60,6 +60,16 @@ impl Step for Ssh {
 
     fn title(&self) -> &'static str {
         "SSH"
+    }
+
+    /// `--confirm-ssh` needs the folder as long as a change waits, and before the change it refuses anyway. If nobody
+    /// can tell, the folder stays, and [`Step::last_look`] names it: the other steps don't depend on it.
+    fn clean_up(&mut self, place: &mut Place) -> Result<()> {
+        if files::is_in_use(place)? && change_waits(place).is_ok_and(|waits| !waits) {
+            // Neither if it can't be deleted. A run says so before it changes anything, and an undo at its end.
+            let _ = files::clean(place);
+        }
+        Ok(())
     }
 
     fn check(&mut self, place: &mut Place) -> Result<Found> {
@@ -158,6 +168,44 @@ impl Step for Ssh {
         files::clean(place)?;
         real
     }
+
+    fn brings_back(&self) -> Option<&'static str> {
+        Some(
+            "that is what was there before. The way back of the setup can have done that, because nobody confirmed \
+             the change",
+        )
+    }
+
+    fn last_look(&mut self, place: &mut Place, undoing: bool) -> Result<LastLook> {
+        if !undoing {
+            return Ok(LastLook::default());
+        }
+        let mut left = way_back::name_what_is_left(place, conf_path(place))?;
+        if files::is_in_use(place)? {
+            let folder = files::path(place).display().to_string();
+            let why = match change_waits(place) {
+                Ok(true) => "a change to SSH still waits for its confirmation".into(),
+                Ok(false) => "it was not removed".into(),
+                Err(e) => format!("whether a change to SSH still waits can't be told: {e:#}"),
+            };
+            tell(
+                place,
+                &format!("\nThe folder of the setup for SSH stays, because {why}."),
+            )?;
+            left.push(format!("folder of the setup for SSH ({folder})"));
+        }
+        Ok(LastLook {
+            told: !left.is_empty(),
+            left,
+        })
+    }
+}
+
+/// Whether a change is made that nobody has confirmed yet. That the way back is there is not enough: launchd has it
+/// before the change already.
+fn change_waits(place: &mut Place) -> Result<bool> {
+    let now = conf(place)?.map(String::into_bytes);
+    Ok(way_back::is_there(place)? && now != way_back::old(place)?)
 }
 
 fn conf_path(place: &Place) -> PathBuf {

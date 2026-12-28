@@ -93,7 +93,7 @@ fn env_of(command: &Command, name: &str) -> Option<OsString> {
 /// `jack --trust-workspace`, as the real one does it: it adds the folder in which it starts to the list in
 /// `JACK_CONFIG_DIR`, else in `.jack` in `HOME`. By the path that the system gives to a program that asks where
 /// it is: `canonicalize` can say another one.
-fn trust_workspace(command: &Command) {
+pub fn trust_workspace(command: &Command) {
     let mut pwd = Command::new("/bin/pwd");
     pwd.arg("-P")
         .current_dir(command.get_current_dir().unwrap());

@@ -21,7 +21,8 @@ use jack_pilot_proto::identity::create_private_dir;
 use ring::digest;
 
 use super::place::{shown_path, state_option};
-use super::{config, tell, Change, Found, Place, Plan, Step, Thing, Undo, Value};
+use super::stopped::{self, Stopped};
+use super::{config, tell, Change, Found, LastLook, Place, Plan, Step, Thing, Undo, Value};
 use crate::admin::{self, printable};
 use crate::model::{self, Model};
 use crate::service::launchd::{self, Agent, Status, LOG};
@@ -350,8 +351,14 @@ impl Service {
                 "Replacing the program. This can take a minute: if the new one does not answer, the old one \
                  comes back.",
             )?;
+            let mut note = Stopped::if_loaded(place)?;
             place.point("before the program is replaced");
-            agent.replace_program(&source)?;
+            let replaced = agent.replace_program_with(&source, &mut |what| {
+                note.has_ended(place);
+                place.point(what);
+            });
+            note.over(place);
+            replaced?;
             place.point("after the program is replaced");
             return Ok(());
         }
@@ -387,8 +394,14 @@ impl Service {
             "Installing the agent. This can take a minute: if the new one can't be started, the old one comes \
              back.",
         )?;
+        let mut note = Stopped::if_loaded(place)?;
         place.point("before the agent is installed");
-        agent.install()?;
+        let installed = agent.install_with(&mut |what| {
+            note.has_ended(place);
+            place.point(what);
+        });
+        note.over(place);
+        installed?;
         place.point("after the agent is installed");
         Ok(())
     }
@@ -502,7 +515,11 @@ impl Step for Service {
             _ => {
                 wait_for_by_hand(place)?;
                 tell(place, "Starting the daemon.")?;
-                agent(place)?.start()
+                // One that an earlier run left off has a note already.
+                let note = Stopped::if_loaded(place)?;
+                let started = agent(place)?.start();
+                note.over(place);
+                started
             }
         }
     }
@@ -622,6 +639,11 @@ impl Step for Service {
             )?;
         }
         Ok(())
+    }
+
+    /// For all steps that stop the daemon.
+    fn last_look(&mut self, place: &mut Place, undoing: bool) -> Result<LastLook> {
+        stopped::last_look(place, undoing)
     }
 }
 
@@ -893,11 +915,17 @@ fn put_old_agent_back(place: &mut Place, path: &Path) -> Result<()> {
         place,
         "Putting the old agent back. This can take a minute, because the daemon has to end first.",
     )?;
+    let mut note = Stopped::if_loaded(place)?;
     place.point("before the old agent is put back");
     agent.stop()?;
+    note.has_ended(place);
+    place.point("after the stop of the agent");
     agent.restore_plist(Some(&text))?;
+    note.has_ended(place);
     place.point("before the old agent is started");
-    match agent.start() {
+    let started = agent.start();
+    note.over(place);
+    match started {
         Ok(()) => tell(place, "launchd has started the old agent again."),
         Err(e) => tell(
             place,

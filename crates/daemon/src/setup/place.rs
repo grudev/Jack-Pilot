@@ -291,8 +291,7 @@ impl Place {
     pub fn sudo(&mut self, program: &Path, args: &[impl AsRef<OsStr>]) -> Result<()> {
         check_absolute(program)?;
         check_absolute(&self.programs.sudo)?;
-        let mut command = Command::new(&self.programs.sudo);
-        command.arg("--").arg(program).args(args);
+        let command = self.as_administrator(program, args);
         let shown = shown(&command);
         self.say(&format!(
             "This command needs an administrator, so macOS may ask for your password:\n\n  {shown}\n"
@@ -300,6 +299,13 @@ impl Place {
         let status = self.outside.run_here(command)?;
         ensure!(status.success(), "this command failed ({status}): {shown}");
         Ok(())
+    }
+
+    /// The command of [`Self::sudo`].
+    pub(super) fn as_administrator(&self, program: &Path, args: &[impl AsRef<OsStr>]) -> Command {
+        let mut command = Command::new(&self.programs.sudo);
+        command.arg("--").arg(program).args(args);
+        command
     }
 
     /// Whether something takes a TCP connection there.
@@ -453,7 +459,7 @@ fn numbers(line: &str, most: usize) -> Option<Vec<usize>> {
 }
 
 /// A command as a shell would read it: what is seen is what runs, word by word.
-fn shown(command: &Command) -> String {
+pub(super) fn shown(command: &Command) -> String {
     let words = std::iter::once(command.get_program()).chain(command.get_args());
     words.map(shown_word).collect::<Vec<_>>().join(" ")
 }

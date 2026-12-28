@@ -22,6 +22,7 @@ mod record;
 mod service;
 mod sleep;
 mod ssh;
+mod stopped;
 mod system;
 mod wireguard;
 
@@ -86,9 +87,19 @@ pub enum Undo {
     Stay(String),
 }
 
+/// What [`Step::last_look`] found.
+#[derive(Default)]
+pub struct LastLook {
+    /// Whether the step told the person that something of the setup was left, also if it isn't any more.
+    pub told: bool,
+    /// What is still left, each in a few words.
+    pub left: Vec<String>,
+}
+
 /// One step of the setup. The frame calls these functions, and only it does.
 ///
-/// Only `make` and `undo` may change anything outside the step, and `clean_up` what they left half-made.
+/// Only `make` and `undo` may change anything outside the step, and `clean_up` and `last_look` what they left
+/// half-made.
 pub trait Step {
     /// In the record. It stays the same from version to version.
     fn id(&self) -> &'static str;
@@ -147,6 +158,18 @@ pub trait Step {
     fn done(&self) -> &'static str {
         "Done and checked."
     }
+
+    /// Who brought the old value back, for a step that can do so itself after its run has ended. It goes on from
+    /// "Now it is ..., and". `None` if that can only be somebody else.
+    fn brings_back(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Looks for what a stopped run left that is not in the record, and tells the person about it. The frame calls
+    /// it last in each run and undo, however that ended, and also if the record is empty. An error stops nothing.
+    fn last_look(&mut self, _place: &mut Place, _undoing: bool) -> Result<LastLook> {
+        Ok(LastLook::default())
+    }
 }
 
 /// Goes through the steps, and on from where an earlier run stopped.
@@ -163,20 +186,22 @@ pub fn run(place: &mut Place, steps: &mut [Box<dyn Step>]) -> Result<()> {
     frame.show_answer()?;
 
     let mut ends = Vec::new();
-    for step in steps.iter_mut() {
-        let title = step.title();
+    for at in 0..steps.len() {
+        let title = steps[at].title();
         frame.tell(&format!("\n{title}"))?;
-        match frame.step(step.as_mut()) {
+        match frame.step(steps[at].as_mut()) {
             Ok(end) => {
                 let stop = matches!(end, End::Stopped);
                 ends.push((title, end));
                 if stop {
+                    last_look(frame.place, steps, false)?;
                     frame.sum_up(&ends, &options)?;
                     return frame
                         .tell(&format!("To go on, run `jack-pilot setup{options}` again."));
                 }
             }
             Err(e) => {
+                last_look(frame.place, steps, false)?;
                 frame.sum_up(&ends, &options)?;
                 return Err(e).with_context(|| {
                     format!(
@@ -190,64 +215,74 @@ pub fn run(place: &mut Place, steps: &mut [Box<dyn Step>]) -> Result<()> {
     if ends.iter().all(|(_, end)| matches!(end, End::NotNeeded(_))) {
         frame.tell("\nThere is nothing to set up yet.")?;
     }
+    last_look(frame.place, steps, false)?;
     frame.sum_up(&ends, &options)
 }
 
-/// Takes back what is in the record, the newest first.
+/// Takes back what is in the record, the newest first, and names what else is left.
 pub fn undo(place: &mut Place, steps: &mut [Box<dyn Step>]) -> Result<()> {
-    let options = place::state_option(&place.folders);
-    let nothing = "There is nothing to undo: the setup has changed nothing here.";
     let Some(record) = Record::open_if_any(place)? else {
-        return place.say(nothing);
+        // Somebody can have deleted the state folder, but not what belongs to an administrator.
+        let looked = last_look(place, steps, true)?;
+        return tell_the_end(place, &looked.left, !looked.told);
     };
+    let is_empty = record.entries().is_empty() && record.remote_access().is_none();
+    // Until the end, because it holds the lock.
     let mut frame = Frame { place, record };
-    if frame.record.entries().is_empty() && frame.record.remote_access().is_none() {
-        return frame.tell(nothing);
-    }
-    frame.tell(
-        "This takes back what the setup changed, the newest first. You can stop at any time with Ctrl-C and \
-         run this again: it goes on where it stopped.",
-    )?;
-
-    for step in steps.iter_mut() {
-        step.clean_up(frame.place)?;
-    }
     let mut left = Vec::new();
-    // From the end, so that removing one doesn't move those that are still to come.
-    for at in (0..frame.record.entries().len()).rev() {
-        let entry = frame.record.entries()[at].clone();
-        let shown = entry.change.thing.shown();
-        let Some(step) = steps.iter_mut().find(|step| step.id() == entry.step) else {
-            frame.tell(&format!(
-                "\n{shown}: this version of jack-pilot does not know the step \"{}\" that changed it, so it \
-                 stays as it is.",
-                printable(&entry.step)
-            ))?;
-            left.push(shown);
-            continue;
-        };
-        let undone = frame.undo_one(step.as_mut(), &entry).with_context(|| {
-            format!(
-                "undoing stopped at {shown}. To go on, run `jack-pilot setup --undo{options}` again"
-            )
-        })?;
-        if undone {
-            frame.record.remove(frame.place, at)?;
-        } else {
-            left.push(shown);
+    let undone = frame.undo_all(steps, &mut left);
+    // Also after an error, which says nothing of what is found here.
+    let looked = last_look(frame.place, steps, true)?;
+    undone?;
+    left.extend(looked.left);
+    tell_the_end(frame.place, &left, is_empty && !looked.told)
+}
+
+/// The last lines of an undo. `nothing` is whether there was nothing to do.
+fn tell_the_end(place: &mut Place, left: &[String], nothing: bool) -> Result<()> {
+    if left.is_empty() {
+        return tell(
+            place,
+            if nothing {
+                "There is nothing to undo: the setup has changed nothing here."
+            } else {
+                "\nDone. Nothing that the setup changed is left to undo."
+            },
+        );
+    }
+    tell(place, "\nDone, but these are left as they are:")?;
+    for shown in left {
+        tell(place, &format!("  {shown}"))?;
+    }
+    tell(place, "To be asked about them again:")?;
+    let options = place::state_option(&place.folders);
+    tell_undo(place, &options)
+}
+
+/// [`Step::last_look`] of all steps. One that can't look says so and doesn't keep the others from it.
+fn last_look(place: &mut Place, steps: &mut [Box<dyn Step>], undoing: bool) -> Result<LastLook> {
+    let mut all = LastLook::default();
+    for step in steps {
+        match step.last_look(place, undoing) {
+            Ok(look) => {
+                all.told |= look.told;
+                all.left.extend(look.left);
+            }
+            Err(e) => {
+                let title = step.title();
+                tell(
+                    place,
+                    &format!(
+                        "\n{title}: whether something of this step is left can't be told: {e:#}."
+                    ),
+                )?;
+                all.told = true;
+                all.left
+                    .push(format!("what may be left of the step \"{title}\""));
+            }
         }
     }
-    frame.record.set_remote_access(frame.place, None)?;
-
-    if left.is_empty() {
-        return frame.tell("\nDone. Nothing that the setup changed is left to undo.");
-    }
-    frame.tell("\nDone, but these are left as they are:")?;
-    for shown in &left {
-        frame.tell(&format!("  {shown}"))?;
-    }
-    frame.tell("To be asked about them again:")?;
-    frame.tell_undo(&options)
+    Ok(all)
 }
 
 /// How a step ended.
@@ -272,10 +307,43 @@ impl Frame<'_> {
         tell(self.place, text)
     }
 
-    /// On a line of its own that is never broken, so that it can be copied.
-    fn tell_undo(&mut self, options: &str) -> Result<()> {
-        self.place
-            .say(&format!("  jack-pilot setup --undo{options}"))
+    /// The part of [`undo`] for the record. What stays goes to `left`.
+    fn undo_all(&mut self, steps: &mut [Box<dyn Step>], left: &mut Vec<String>) -> Result<()> {
+        if !self.record.entries().is_empty() || self.record.remote_access().is_some() {
+            self.tell(
+                "This takes back what the setup changed, the newest first. You can stop at any time with Ctrl-C \
+                 and run this again: it goes on where it stopped.",
+            )?;
+        }
+        for step in steps.iter_mut() {
+            step.clean_up(self.place)?;
+        }
+        // From the end, so that removing one doesn't move those that are still to come.
+        for at in (0..self.record.entries().len()).rev() {
+            let entry = self.record.entries()[at].clone();
+            let shown = entry.change.thing.shown();
+            let Some(step) = steps.iter_mut().find(|step| step.id() == entry.step) else {
+                self.tell(&format!(
+                    "\n{shown}: this version of jack-pilot does not know the step \"{}\" that changed it, so it \
+                     stays as it is.",
+                    printable(&entry.step)
+                ))?;
+                left.push(shown);
+                continue;
+            };
+            let undone = self.undo_one(step.as_mut(), &entry).with_context(|| {
+                let options = place::state_option(&self.place.folders);
+                format!(
+                    "undoing stopped at {shown}. To go on, run `jack-pilot setup --undo{options}` again"
+                )
+            })?;
+            if undone {
+                self.record.remove(self.place, at)?;
+            } else {
+                left.push(shown);
+            }
+        }
+        self.record.set_remote_access(self.place, None)
     }
 
     fn step(&mut self, step: &mut dyn Step) -> Result<End> {
@@ -326,7 +394,7 @@ impl Frame<'_> {
         // question can still come later: `apply` asks if somebody changes a thing meanwhile. A no there stops
         // the step in the middle, with its earlier changes made and in the record.
         for change in &todo {
-            if !self.may_write_over(step.id(), change)? {
+            if !self.may_write_over(step, change)? {
                 return self.skipped("You kept what was changed since.");
             }
         }
@@ -420,12 +488,12 @@ impl Frame<'_> {
     }
 
     /// If the setup changed the same thing before and it has another value by now, somebody else gave it that
-    /// one.
-    fn may_write_over(&mut self, step: &str, change: &Change) -> Result<bool> {
+    /// one, or [`Step::brings_back`] says who.
+    fn may_write_over(&mut self, step: &dyn Step, change: &Change) -> Result<bool> {
         let entries = self.record.entries().iter();
         let last = entries
             .rev()
-            .find(|e| e.step == step && e.change.thing == change.thing);
+            .find(|e| e.step == step.id() && e.change.thing == change.thing);
         let Some(last) = last else {
             return Ok(true);
         };
@@ -433,12 +501,21 @@ impl Frame<'_> {
             return Ok(true);
         }
         let story = given(last);
-        self.ask_to_write_over(change, &story)
+        let is_back = last.change.before.is(&change.before);
+        let who = step.brings_back().filter(|_| is_back);
+        self.ask_to_write_over(change, &story, who)
     }
 
-    fn ask_to_write_over(&mut self, change: &Change, story: &str) -> Result<bool> {
+    fn ask_to_write_over(
+        &mut self,
+        change: &Change,
+        story: &str,
+        who: Option<&str>,
+    ) -> Result<bool> {
         // One that is not kept is never the same as another one, also if nobody changed it.
-        let who = if change.before.is(&change.before) {
+        let who = if let Some(who) = who {
+            who
+        } else if change.before.is(&change.before) {
             "that was not the setup"
         } else {
             "whether that was the setup is not known"
@@ -466,7 +543,7 @@ impl Frame<'_> {
             let story = format!("It was {} a moment ago.", change.before.shown());
             change.before = now;
             ensure!(
-                self.ask_to_write_over(&change, &story)?,
+                self.ask_to_write_over(&change, &story, None)?,
                 "{} has changed meanwhile, and you kept that",
                 change.thing.shown()
             );
@@ -626,7 +703,7 @@ impl Frame<'_> {
         }
         if !self.record.entries().is_empty() {
             self.tell("To undo what the setup changed:")?;
-            self.tell_undo(options)?;
+            tell_undo(self.place, options)?;
         }
         Ok(())
     }
@@ -643,6 +720,11 @@ fn given(entry: &Entry) -> String {
         Progress::Made => format!("The setup set it to {after} before."),
         Progress::Planned => format!("The setup was about to set it to {after}."),
     }
+}
+
+/// On a line of its own that is never broken, so that it can be copied.
+fn tell_undo(place: &mut Place, options: &str) -> Result<()> {
+    place.say(&format!("  jack-pilot setup --undo{options}"))
 }
 
 /// For the texts of the steps too.
