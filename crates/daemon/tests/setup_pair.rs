@@ -657,3 +657,45 @@ async fn client_listen_shows_and_confirms_both_tests() {
         .collect();
     assert_eq!(tests, ["t-1", "t-2"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_listen_shows_an_event_and_does_not_confirm_it() {
+    let attention = |id: u64, kind: &str, handled: bool| {
+        json!({
+            "event": "attention", "id": id, "session": "s-1", "name": "login\n\u{1b}[2Jfix", "kind": kind,
+            "ts": 1_800_000_000_000_u64, "seq": 7, "handled": handled,
+        })
+    };
+    let (setup, got) = with_events(vec![
+        attention(1, "done", false),
+        attention(2, "problem", false),
+        attention(3, "question", false),
+        attention(3, "question", true),
+        attention(4, "later", false),
+        json!({ "event": "test_message", "id": "t-1", "text": "Hello" }),
+    ])
+    .await;
+    let client = setup.client(&["listen"]);
+    eventually("a confirmation", || {
+        (!got.lock().unwrap().is_empty()).then_some(())
+    });
+    let said = text(&client.said);
+    let lines: Vec<_> = said.lines().collect();
+    assert_eq!(lines.len(), 6, "{said}");
+    assert!(!said.contains('\u{1b}'), "{said}");
+    for (line, what) in lines.iter().zip([
+        "the turn has finished",
+        "the turn ended with a problem",
+        "Jack asks something",
+        "the question is closed",
+        "something happened",
+    ]) {
+        assert!(line.starts_with("login"), "{line}");
+        assert!(
+            line.contains(&format!("fix: {what}. Session s-1, message 7")),
+            "{line}"
+        );
+    }
+    let expected = json!({ "id": 1, "op": "confirm_test", "test": "t-1" });
+    assert_eq!(*got.lock().unwrap(), [expected]);
+}

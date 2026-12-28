@@ -11,19 +11,29 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** The first message on a control connection. */
-data class ControlHello(val proto: Int, val client: String) : WireMessage {
+/**
+ * The first message on a control connection.
+ *
+ * @property lastEvent the largest id of a [ControlEvent.Attention] that the phone has. It gets what it missed
+ * since then. Null: nothing that was there before it connected.
+ */
+data class ControlHello(
+    val proto: Int,
+    val client: String,
+    val lastEvent: Long? = null,
+) : WireMessage {
     override fun toJson(): JsonObject = buildJsonObject {
         put("type", "hello")
         put("proto", proto)
         put("client", client)
+        lastEvent?.let { put("last_event", it) }
     }
 
     companion object {
         /** @throws WireException if this is anything but a hello */
         fun decode(text: String): ControlHello = with(Fields(parseObject(text))) {
             if (text("type") != "hello") throw WireException("not a hello")
-            ControlHello(proto(), text("client"))
+            ControlHello(proto(), text("client"), optionalNumber("last_event"))
         }
     }
 }
@@ -230,6 +240,39 @@ sealed interface ControlEvent : ControlMessage {
         }
     }
 
+    /**
+     * A session wants to be looked at. It says nothing about the work but the [name], because it can be on a
+     * lock screen. It comes again with the same [id] when it is [handled].
+     *
+     * @property id larger for a newer one, and never used again
+     * @property session the id of the session
+     * @property name the name that the session had then. Escape it before showing it
+     * @property kind one of [AttentionKind]
+     * @property ts milliseconds since the Unix epoch
+     * @property seq the message of the session to open
+     * @property handled the question was answered, or it is closed: take the notification away
+     */
+    data class Attention(
+        val id: Long,
+        val session: String,
+        val name: String,
+        val kind: String,
+        val ts: Long,
+        val seq: Long,
+        val handled: Boolean,
+    ) : ControlEvent {
+        override fun toJson() = buildJsonObject {
+            put("event", "attention")
+            put("id", id)
+            put("session", session)
+            put("name", name)
+            put("kind", kind)
+            put("ts", ts)
+            put("seq", seq)
+            put("handled", handled)
+        }
+    }
+
     companion object {
         internal fun read(fields: Fields, name: String): ControlEvent? = when (name) {
             "addresses" -> Addresses(
@@ -237,6 +280,17 @@ sealed interface ControlEvent : ControlMessage {
             )
             "test_message" -> TestMessage(fields.text("id"), fields.text("text"))
             "test_notification" -> TestNotification(fields.text("id"), fields.text("text"))
+            "attention" -> with(fields) {
+                Attention(
+                    id = number("id"),
+                    session = text("session"),
+                    name = text("name"),
+                    kind = text("kind"),
+                    ts = number("ts"),
+                    seq = number("seq"),
+                    handled = flag("handled"),
+                )
+            }
             else -> null
         }
     }

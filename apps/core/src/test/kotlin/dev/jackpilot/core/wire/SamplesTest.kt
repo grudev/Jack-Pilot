@@ -136,7 +136,11 @@ class SamplesTest {
         "pair_reply.unknown.json" to futureType,
     )
 
-    private val controlHello = ControlHello(PROTO, "My Android")
+    private val controlHellos = mapOf(
+        "control_hello.hello.json" to ControlHello(PROTO, "My Android"),
+        "control_hello.hello.last_event.json" to
+            ControlHello(PROTO, "My Android", lastEvent = 1_700_000_000_041),
+    )
 
     private val controlRequests: Samples<ControlRequest> = mapOf(
         "control_request.list_projects.json" to request(1, ControlOp.ListProjects),
@@ -206,7 +210,19 @@ class SamplesTest {
         // This id is not a request's.
         "control_event.unknown.with_id.json" to
             unknown("""{"event": "from_the_future", "id": 5}""", requestId = null),
+        "control_event.attention.json" to
+            attention(1_700_000_000_041, AttentionKind.QUESTION, seq = 41, handled = false),
+        "control_event.attention.handled.json" to
+            attention(1_700_000_000_041, AttentionKind.QUESTION, seq = 41, handled = true),
+        "control_event.attention.done.json" to
+            attention(1_700_000_360_000, AttentionKind.DONE, seq = 58, handled = false),
+        "control_event.attention.problem.json" to
+            attention(1_700_000_720_000, AttentionKind.PROBLEM, seq = 73, handled = false),
     )
+
+    /** The daemon takes the time as the id, unless that is not larger than the last one. */
+    private fun attention(ts: Long, kind: String, seq: Long, handled: Boolean) =
+        Known(ControlEvent.Attention(ts, "s-0001", "login-fix", kind, ts, seq, handled))
 
     private fun reply(id: Long, result: ControlResult) = Known(ControlReply(id, result))
 
@@ -399,7 +415,9 @@ class SamplesTest {
     fun every_sample_has_a_kotlin_counterpart() {
         check("pair_request.json", pairRequest, PairRequest::decode) { it.toJson() }
         checkAll(pairReplies, PairReply::decode)
-        check("control_hello.hello.json", controlHello, ControlHello::decode) { it.toJson() }
+        controlHellos.forEach { (file, hello) ->
+            check(file, hello, ControlHello::decode) { it.toJson() }
+        }
         checkAll(controlRequests, ControlRequest::decode)
         checkAll(controlMessages, ControlMessage::decode)
         checkAll(clientFrames, ClientFrame::decode)
@@ -436,6 +454,17 @@ class SamplesTest {
             "control_reply.confirmed.json",
         )
         checkAll(messages, ControlMessage::decode)
+    }
+
+    @Test
+    fun attention_messages_match_the_samples() {
+        val hello = "control_hello.hello.last_event.json"
+        check(hello, controlHellos.getValue(hello), ControlHello::decode) { it.toJson() }
+        val events = controlMessages.filterKeys { it.startsWith("control_event.attention.") }
+        checkAll(events, ControlMessage::decode)
+        val kinds = events.values.map { ((it as Known).message as ControlEvent.Attention).kind }
+        val all = setOf(AttentionKind.DONE, AttentionKind.PROBLEM, AttentionKind.QUESTION)
+        assertEquals(all, kinds.toSet())
     }
 
     @Test

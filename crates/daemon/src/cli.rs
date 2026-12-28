@@ -184,6 +184,8 @@ fn run(dir: &Path) -> Result<()> {
         let manager = Manager::open_with(settings, model, &state)?;
         // Before a phone can take one of the names.
         manager.recover();
+        let events = state.events();
+        events.begin();
         manager.clean_logs(state.config());
         let tests = Tests::default();
         let for_devices = tests.clone();
@@ -205,6 +207,8 @@ fn run(dir: &Path) -> Result<()> {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
+        // First, because whoever ends the daemon may be ending the Jacks too.
+        events.end();
         admin.close().await;
         entrance.close().await;
         Ok(())

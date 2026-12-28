@@ -1,6 +1,7 @@
 //! What clients ask for on a control connection: the projects, to list, start, resume, name and stop
-//! sessions, to list and revoke devices, and to read the audit log. And what the setup sends to a device to try
-//! it out: see [`Tests`].
+//! sessions, to list and revoke devices, and to read the audit log. And what the daemon says by itself: what the
+//! setup sends to a device to try it out, see [`Tests`], and which session wants to be looked at, see
+//! `events.rs`.
 //!
 //! What changes something is in the audit log first, with the device that asked. If that fails, it does not
 //! happen. A client names a project by a name from the list and a session by its id, and never a path.
@@ -25,7 +26,7 @@ use uuid::Uuid;
 use crate::admin::printable;
 use crate::audit::{self, Action, Recorded, Who};
 use crate::devices::{Device, Devices, Revoked};
-use crate::net::{check_hello, Connection, Live, Outgoing, Path, SendError};
+use crate::net::{last_event, Connection, Live, Outgoing, Path, SendError};
 use crate::session::{self, blocking, note, session_id, Error, ErrorKind, Manager, Session, State};
 
 /// Requests of one connection that run at a time. The next one waits. A start or a stop can take many
@@ -244,10 +245,15 @@ async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
     };
     let to_client = here.to_client.clone();
     let mut listening = connection.listening;
-    if let Err((code, message)) = check_hello(&hello) {
+    let last = match last_event(&hello) {
+        Ok(last) => last,
         // It takes the place of `ready`, and then the connection closes.
-        return drop(send(&to_client, &link_error(code, message)).await);
-    }
+        Err((code, message)) => {
+            return drop(send(&to_client, &link_error(code, message)).await);
+        }
+    };
+    // From here on, so that a client which knows that it is connected misses nothing.
+    let mut events = manager.events().follow(last);
     let ready = ControlMessage::Link(ControlLink::Ready { proto: PROTO });
     if send(&to_client, &ready).await.is_err()
         || send_addresses(&to_client, &mut listening).await.is_err()
@@ -258,7 +264,7 @@ async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
     let ready = here.tests.enter(connection.device, to_client.clone());
 
     let mut running = JoinSet::new();
-    loop {
+    'connection: loop {
         tokio::select! {
             message = connection.incoming.next(), if running.len() < AT_ONCE => {
                 let Some(message) = message else { break };
@@ -278,6 +284,15 @@ async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
                 let none = listening.borrow().is_empty();
                 if !none && send_addresses(&to_client, &mut listening).await.is_err() {
                     break;
+                }
+            }
+            // A client that takes nothing holds up only its own connection here.
+            new = events.next() => {
+                for event in new {
+                    let event = ControlMessage::Event(ControlEvent::Attention(event));
+                    if send(&to_client, &event).await.is_err() {
+                        break 'connection;
+                    }
                 }
             }
         }

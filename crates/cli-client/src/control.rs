@@ -1,4 +1,5 @@
-//! The control connection: one request at a time, and the tests of the setup, which come by themselves.
+//! The control connection: one request at a time, and what comes by itself: the tests of the setup, and which
+//! session wants to be looked at.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -23,7 +24,7 @@ pub(crate) struct Control<'a> {
     link: Link,
     last_id: u64,
     /// Those that came while a request was waiting for its answer, decoded and as they came.
-    tests: VecDeque<(ControlEvent, Value)>,
+    news: VecDeque<(ControlEvent, Value)>,
 }
 
 impl<'a> Control<'a> {
@@ -32,6 +33,8 @@ impl<'a> Control<'a> {
         let hello = ControlHello::Hello {
             proto: PROTO,
             client: NAME.into(),
+            // It keeps none, and shows only what happens while it is there.
+            last_event: None,
         };
         link.send(&hello).await?;
         loop {
@@ -47,16 +50,16 @@ impl<'a> Control<'a> {
             client,
             link,
             last_id: 0,
-            tests: VecDeque::new(),
+            news: VecDeque::new(),
         })
     }
 
-    /// Waits for the next test message or test notification, for as long as the connection lasts. Returns it
-    /// decoded and as it came.
-    pub async fn next_test(&mut self) -> Result<(ControlEvent, Value), Failure> {
+    /// Waits for the next test, or the next session that wants to be looked at, for as long as the connection
+    /// lasts. Returns it decoded and as it came.
+    pub async fn next_event(&mut self) -> Result<(ControlEvent, Value), Failure> {
         loop {
-            if let Some(test) = self.tests.pop_front() {
-                return Ok(test);
+            if let Some(event) = self.news.pop_front() {
+                return Ok(event);
             }
             let (raw, message) = read(&self.link.next().await?);
             if let Ok(Incoming::Known(ControlMessage::Event(event))) = message {
@@ -72,9 +75,9 @@ impl<'a> Control<'a> {
                 let folder = &self.client.folder;
                 let _ = folder.set_addresses(self.client.daemon(), &addrs);
             }
-            ControlEvent::TestMessage { .. } | ControlEvent::TestNotification { .. } => {
-                self.tests.push_back((event, raw));
-            }
+            ControlEvent::TestMessage { .. }
+            | ControlEvent::TestNotification { .. }
+            | ControlEvent::Attention(_) => self.news.push_back((event, raw)),
         }
     }
 

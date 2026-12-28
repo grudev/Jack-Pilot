@@ -31,6 +31,7 @@ on the line. The steps:
   {"crash": 9}            death by this signal, in the middle of the turn
   {"exit": 1}             an exit with this code, in the middle of the turn
   {"unsaved": 0.5}        only as the first: this many seconds before the prompt is in the conversation
+  {"result": {}}          these fields in the turn's own `result`, in place of its own or besides them
   {"background": "text"}  one more `result` after the turn's own, as for work in the background
   {"ask": "command"}      a request to run this command, and what became of it. Nothing runs
   {"write": "path"}       a request to write this file, and what became of it. Nothing is written
@@ -303,8 +304,9 @@ def say(text):
     emit({"type": "assistant", "message": {"role": "assistant", "content": content}})
 
 
-def result(text, subtype="success"):
-    emit({"type": "result", "subtype": subtype, "is_error": subtype != "success", "result": text})
+def result(text, subtype="success", fields={}):
+    message = {"type": "result", "subtype": subtype, "is_error": subtype != "success", "result": text}
+    emit({**message, **fields})
 
 
 def open_files():
@@ -331,8 +333,8 @@ def serve(seconds):
 
 
 def play(steps):
-    """Returns the texts of the results that come after the turn."""
-    later = []
+    """Returns the fields for the result of the turn, and the texts of the results that come after it."""
+    fields, later = {}, []
     for number, step in enumerate(steps, 1):
         if LINE and LINE.interrupted:
             break
@@ -364,6 +366,8 @@ def play(steps):
             os.kill(os.getpid(), value)
         elif what == "exit":
             os._exit(value)
+        elif what == "result":
+            fields.update(value)
         elif what == "background":
             later.append(value)
         elif what == "ask":
@@ -393,7 +397,7 @@ def play(steps):
             LINE.look = value
         else:
             sys.exit(f"unknown step {what}")
-    return later
+    return fields, later
 
 
 def prompt_of(line):
@@ -529,7 +533,7 @@ def session(args, files):
         turn += 1
         if LINE:
             LINE.busy = True
-        later = play(steps)
+        fields, later = play(steps)
         if LINE and LINE.interrupted:
             emit({
                 "type": "result", "subtype": "error", "is_error": True, "result": "",
@@ -537,7 +541,7 @@ def session(args, files):
             })
             later = []
         else:
-            result(f"turn {turn}")
+            result(f"turn {turn}", fields=fields)
         if LINE:
             LINE.busy = LINE.interrupted = False
         for text in later:

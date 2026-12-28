@@ -28,9 +28,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 
-use super::{Error, ErrorKind, Prompt};
+use super::{recover, Error, ErrorKind, Prompt};
 use crate::audit::Audit;
 use crate::devices::now;
+use crate::events::{Kind, Teller};
 use crate::jack::bridge::id_of;
 
 /// Format of the files. Any other version is refused.
@@ -157,6 +158,8 @@ pub(super) struct Entry {
     effect: Effect,
     /// In place of a frame around `msg`: a request, or its end. The number in it does not count.
     frame: Option<Box<AgentFrame>>,
+    /// A person who does not look at the session should hear of this.
+    attention: Option<Kind>,
 }
 
 impl Entry {
@@ -167,15 +170,21 @@ impl Entry {
             msg,
             effect,
             frame: None,
+            attention: None,
         }
     }
 
     /// Jack asks this. It has the daemon's own id by now.
     pub fn request(request: &PendingRequest) -> Self {
-        Self::whole(match request.clone() {
+        let entry = Self::whole(match request.clone() {
             PendingRequest::PermissionRequest(request) => AgentFrame::PermissionRequest(request),
             PendingRequest::QuestionRequest(request) => AgentFrame::QuestionRequest(request),
-        })
+        });
+        entry.with(Some(Kind::Question))
+    }
+
+    pub fn with(self, attention: Option<Kind>) -> Self {
+        Self { attention, ..self }
     }
 
     /// The request is closed. `yes` means that Jack may do it, or has answers.
@@ -214,6 +223,22 @@ impl Entry {
         let msg = message.to_msg();
         let effect = Effect::of(&msg);
         Self::jack(msg.to_string(), effect)
+    }
+
+    /// Tells what there is to tell about this message, which has the number `seq` now.
+    fn tell(&self, seq: u64, teller: &Teller) {
+        let request = match self.frame.as_deref() {
+            Some(
+                AgentFrame::PermissionResolved { request_id, .. }
+                | AgentFrame::QuestionResolved { request_id, .. },
+            ) => return teller.closed(request_id),
+            Some(AgentFrame::PermissionRequest(request)) => Some(request.request_id.as_str()),
+            Some(AgentFrame::QuestionRequest(request)) => Some(request.request_id.as_str()),
+            _ => None,
+        };
+        if let Some(kind) = self.attention {
+            teller.tell(kind, seq, request);
+        }
     }
 
     fn prompt(prompt: &Prompt) -> Self {
@@ -581,6 +606,8 @@ pub(super) struct Writer {
     /// The newest one.
     file: File,
     limits: Limits,
+    /// Hears of each message once it can be read.
+    teller: Option<Teller>,
     /// Keeps the state folder locked, so that no other daemon writes here too.
     _locked: Audit,
 }
@@ -623,17 +650,24 @@ impl Writer {
             history,
             file,
             limits,
+            teller: None,
             _locked: state,
         })
     }
 
     /// Opens the log of a session whose Jack does not run any more. If the daemon was not there to see
     /// that end, this writes it down.
-    pub fn open(dir: &Path, state: Audit) -> Result<Self> {
-        Self::open_with(dir, state, LIMITS)
+    pub fn open(dir: &Path, state: Audit, teller: Teller) -> Result<Self> {
+        Self::open_with(dir, state, LIMITS, Some(teller))
     }
 
-    fn open_with(dir: &Path, state: Audit, limits: Limits) -> Result<Self> {
+    /// From now on it is told of what comes.
+    pub fn telling(self, teller: Teller) -> Self {
+        let teller = Some(teller);
+        Self { teller, ..self }
+    }
+
+    fn open_with(dir: &Path, state: Audit, limits: Limits, teller: Option<Teller>) -> Result<Self> {
         open_folder(dir)?;
         let mut parts = VecDeque::new();
         let mut last = None;
@@ -710,14 +744,18 @@ impl Writer {
             held: Mutex::new(held),
             cut_off: !turns.stopped && turns.owes(),
         });
+        // Nobody has heard of it, unless a person has ended the session or the daemon.
+        let is_news = teller.as_ref().is_some_and(Teller::after_a_crash);
         let mut writer = Self {
             history,
             file,
             limits,
+            teller,
             _locked: state,
         };
         if !turns.stopped {
-            writer.commit(&end_of_session(&open, turns.owes(), false))?;
+            let is_news = is_news && !recover::was_stopping(dir);
+            writer.commit(&end_of_session(&open, turns.owes(), false, is_news))?;
         }
         Ok(writer)
     }
@@ -737,6 +775,7 @@ impl Writer {
             history,
             file,
             limits: LIMITS,
+            teller: None,
             _locked: state,
         })
     }
@@ -767,7 +806,7 @@ impl Writer {
         for frame in requests {
             follow_requests(&mut held.open, frame);
         }
-        for entry in entries {
+        for entry in &entries {
             held.turns.add(&entry.effect);
             match &entry.effect {
                 Effect::Prompt { id, text } => {
@@ -784,6 +823,13 @@ impl Writer {
         // Before the turn, so that whoever waits for its end finds the answer here.
         self.history.newest.send_replace(held.newest);
         self.history.show(&held);
+        drop(held);
+        // Last, so that whoever hears of a message finds it.
+        if let Some(teller) = &self.teller {
+            for (seq, entry) in (first..).zip(entries) {
+                entry.tell(seq, teller);
+            }
+        }
         Ok(())
     }
 
@@ -912,15 +958,21 @@ pub(super) fn has_ended(dir: &Path) -> Result<bool> {
     Ok(last.is_some_and(|m| Effect::of(&m["msg"]) == Effect::Stopped))
 }
 
-/// `open` are the requests that nobody can answer any more.
-fn end_of_session(open: &[PendingRequest], lost: bool, requested: bool) -> Vec<Entry> {
+/// `open` are the requests that nobody can answer any more. `is_news` says whether a person should hear of a
+/// turn that is lost.
+fn end_of_session(
+    open: &[PendingRequest],
+    lost: bool,
+    requested: bool,
+    is_news: bool,
+) -> Vec<Entry> {
     let closed = open
         .iter()
         .map(|request| Entry::closed(request, false, resolved_by::DAEMON));
-    let lost = lost.then_some(PilotMessage::TurnLost);
-    let stopped = PilotMessage::SessionStopped { requested };
-    let messages = lost.into_iter().chain([stopped]);
-    closed.chain(messages.map(|m| Entry::pilot(&m))).collect()
+    let problem = is_news.then_some(Kind::Problem);
+    let lost = lost.then(|| Entry::pilot(&PilotMessage::TurnLost).with(problem));
+    let stopped = Entry::pilot(&PilotMessage::SessionStopped { requested });
+    closed.chain(lost).chain([stopped]).collect()
 }
 
 /// Opens a file of ours, which must not be a symlink or open to others.
@@ -1011,12 +1063,12 @@ impl Recorder {
     }
 
     /// Adds a message from Jack, and waits while too many are not on disk yet.
-    pub async fn jack(&self, msg: String, effect: Effect) {
+    pub async fn jack(&self, msg: String, effect: Effect, attention: Option<Kind>) {
         // What an entry costs besides its text, so that a flood of tiny ones is limited too.
         let cost = (msg.len() + 256).min(QUEUE) as u32;
         let room = self.room.clone().acquire_many_owned(cost).await.ok();
         let item = Item {
-            entry: Entry::jack(msg, effect),
+            entry: Entry::jack(msg, effect).with(attention),
             tell: None,
             _room: room,
         };
@@ -1113,7 +1165,7 @@ async fn record(mut writer: Writer, mut queue: mpsc::UnboundedReceiver<Queued>) 
         _room: None,
     };
     let open = writer.history.held().open.clone();
-    let last = end_of_session(&open, lost, requested);
+    let last = end_of_session(&open, lost, requested, !requested);
     save(writer, last.into_iter().map(item).collect()).await;
     let _ = tell.send(lost);
 }
@@ -1193,7 +1245,7 @@ mod tests {
         }
 
         fn open(&self, limits: Limits) -> Result<Writer> {
-            Writer::open_with(&self.dir(), self.state.audit(), limits)
+            Writer::open_with(&self.dir(), self.state.audit(), limits, None)
         }
 
         fn files(&self) -> Vec<PathBuf> {
@@ -1303,7 +1355,7 @@ mod tests {
             assert_eq!(refused.unwrap_err().kind, ErrorKind::NotRunning);
         };
         refused("p-1");
-        log.commit(&end_of_session(&[], true, false)).unwrap();
+        log.commit(&end_of_session(&[], true, false, true)).unwrap();
         log.commit(&[started()]).unwrap();
         refused("p-1");
         assert!(!*history.in_turn().borrow());
@@ -1560,7 +1612,7 @@ mod tests {
         let recorder = Recorder::new(log);
         let long = || {
             let msg = serde_json::json!({ "type": "assistant", "text": "x".repeat(LONG) });
-            recorder.jack(msg.to_string(), Effect::None)
+            recorder.jack(msg.to_string(), Effect::None, None)
         };
         let most = QUEUE / LONG;
         let mut taken = 0;

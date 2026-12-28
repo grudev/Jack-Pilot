@@ -36,6 +36,7 @@ use crate::admin::printable;
 use crate::audit::{self, Action, Audit, Recorded, Who};
 use crate::awake::Awake;
 use crate::devices::{now, Device, Devices};
+use crate::events::{Events, Teller};
 use crate::jack::bridge::Author;
 use crate::jack::launch::{self, Launch};
 use crate::jack::version::{NEWEST_TESTED, OLDEST_TESTED};
@@ -181,6 +182,7 @@ struct Shared {
     state_dir: PathBuf,
     audit: Audit,
     devices: Devices,
+    events: Events,
     sessions: Mutex<Sessions>,
     awake: Awake,
     #[cfg(test)]
@@ -277,7 +279,9 @@ impl Manager {
             // One that is damaged must not keep the others away.
             match About::load(&dir) {
                 Ok(about) => {
-                    let session = Session::new(id, about, Vec::new(), dir, state.audit(), None);
+                    let (name, teller) = Name::of(&about, id, state.events());
+                    let (audit, none) = (state.audit(), Vec::new());
+                    let session = Session::new(about, name, teller, none, dir, audit, None);
                     all.insert(id, Arc::new(session));
                 }
                 // The cleaning finishes these.
@@ -297,6 +301,7 @@ impl Manager {
             state_dir: state.dir().into(),
             audit: state.audit(),
             devices: state.devices(),
+            events: state.events(),
             sessions: Mutex::new(sessions),
             awake: Awake::default(),
             #[cfg(test)]
@@ -306,6 +311,10 @@ impl Manager {
 
     pub(crate) fn audit(&self) -> &Audit {
         &self.0.audit
+    }
+
+    pub(crate) fn events(&self) -> &Events {
+        &self.0.events
     }
 
     /// The device with this key, with the name it has now. `None` if it is not trusted any more.
@@ -431,6 +440,8 @@ impl Manager {
         // This fails if the folder exists, so it never writes over another session.
         let dir = self.0.state_dir.join(FOLDER).join(id.to_string());
         let log = Writer::create(&dir, self.0.audit.clone()).map_err(cannot_start)?;
+        let (name, teller) = Name::of(&about, id, self.0.events.clone());
+        let log = log.telling(teller.clone());
         let process = about
             .save(&dir)
             .map_err(cannot_start)
@@ -440,7 +451,8 @@ impl Manager {
                 let _ = std::fs::remove_dir_all(&dir);
             })?;
         let audit = self.0.audit.clone();
-        let session = Session::new(id, about, launch.warnings, dir, audit, Some(process));
+        let (warnings, process) = (launch.warnings, Some(process));
+        let session = Session::new(about, name, teller, warnings, dir, audit, process);
         Ok(self.add(session, reservation))
     }
 
@@ -632,6 +644,7 @@ impl Manager {
         let history = session.history()?;
         let log = Writer::again(history.clone(), self.0.audit.clone());
         let log = log.map_err(|e| Error::new(ErrorKind::NotRecorded, format!("{e:#}")))?;
+        let log = log.telling(session.teller.clone());
         let unclear = |e: anyhow::Error| Error::new(ErrorKind::OldJackRuns, format!("{e:#}"));
         let old = recover::old_jack(&session.dir, history.has_prompts()).map_err(unclear)?;
 
@@ -848,6 +861,8 @@ pub struct Session {
     /// As it was at the first start. The name can be another one by now.
     about: Arc<About>,
     name: Arc<Name>,
+    /// For what a person should hear of who does not follow the session.
+    teller: Teller,
     warnings: Vec<String>,
     dir: PathBuf,
     audit: Audit,
@@ -879,24 +894,44 @@ struct Name {
     saving: Mutex<()>,
 }
 
+impl Name {
+    /// The name of the session `id`, and what tells of the session with the name it has then.
+    fn of(about: &About, id: Uuid, events: Events) -> (Arc<Self>, Teller) {
+        let name = Arc::new(Self {
+            now: Mutex::new(about.name.clone()),
+            saving: Mutex::default(),
+        });
+        let same = name.clone();
+        let teller = Teller {
+            events,
+            session: id,
+            name: Arc::new(move || same.get()),
+        };
+        (name, teller)
+    }
+
+    fn get(&self) -> String {
+        let name = self.now.lock();
+        name.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
 impl Session {
     fn new(
-        id: Uuid,
         about: About,
+        name: Arc<Name>,
+        teller: Teller,
         warnings: Vec<String>,
         dir: PathBuf,
         audit: Audit,
         process: Option<Process>,
     ) -> Self {
-        let name = Name {
-            now: Mutex::new(about.name.clone()),
-            saving: Mutex::default(),
-        };
         let history = process.as_ref().map(|p| Arc::downgrade(p.history()));
         Self {
-            id,
+            id: teller.session,
             about: about.into(),
-            name: name.into(),
+            name,
+            teller,
             warnings,
             dir,
             audit,
@@ -920,6 +955,7 @@ impl Session {
             id: self.id,
             about: self.about.clone(),
             name: self.name.clone(),
+            teller: self.teller.clone(),
             warnings,
             dir: self.dir.clone(),
             audit: self.audit.clone(),
@@ -936,8 +972,7 @@ impl Session {
     }
 
     pub fn name(&self) -> String {
-        let name = self.name.now.lock();
-        name.unwrap_or_else(PoisonError::into_inner).clone()
+        self.name.get()
     }
 
     fn rename(&self, name: &str) -> Result<(), Error> {
@@ -1031,7 +1066,7 @@ impl Session {
         if let Some(history) = files.history.upgrade() {
             return Ok(history);
         }
-        let log = Writer::open(&self.dir, self.audit.clone());
+        let log = Writer::open(&self.dir, self.audit.clone(), self.teller.clone());
         let log = log.map_err(|e| Error::new(ErrorKind::Unreadable, format!("{e:#}")))?;
         let read = log.history();
         files.history = Arc::downgrade(&read);

@@ -71,8 +71,16 @@ impl Phone {
 
     /// The control connection. Its requests are for [`Phone::requests`].
     pub async fn control(setup: &Setup, key: &Identity) -> Self {
+        Self::control_after(setup, key, None).await
+    }
+
+    /// The same, with the last event that it has, if it knows of events.
+    pub async fn control_after(setup: &Setup, key: &Identity, last: Option<u64>) -> Self {
         let mut phone = Self::connect(setup, key, "control").await;
-        let hello = json!({ "type": "hello", "proto": 1, "client": DEVICE });
+        let mut hello = json!({ "type": "hello", "proto": 1, "client": DEVICE });
+        if let Some(last) = last {
+            hello["last_event"] = last.into();
+        }
         phone.send(&hello).await;
         phone.ready = phone.next().await;
         assert_eq!(phone.ready["type"], "ready", "{}", phone.ready);
@@ -214,6 +222,16 @@ impl Phone {
             let reply = self.next().await;
             if reply["id"] == self.asked {
                 return reply;
+            }
+        }
+    }
+
+    /// The next event about a session on the control connection.
+    pub async fn attention(&mut self) -> Value {
+        loop {
+            let event = self.next().await;
+            if event["event"] == "attention" {
+                return event;
             }
         }
     }

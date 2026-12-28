@@ -30,6 +30,7 @@ use super::log::{note, Effect, Entry, History, Recorder, Writer};
 use super::source::{Event, Source};
 use super::{recover, Error, ErrorKind};
 use crate::admin::printable;
+use crate::events;
 use crate::jack::{bridge, launch, version};
 
 /// A line can hold a whole file. A longer one is dropped, because no client could take it. The rest is
@@ -174,11 +175,25 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    /// What a person should hear about a message of Jack's. Whoever stops a session knows that its turn ends.
+    fn attention(&self, line: &Line, effect: &Effect) -> Option<events::Kind> {
+        if *effect != Effect::Result || *self.stop.borrow() {
+            return None;
+        }
+        match line {
+            Line::Message(result) => events::Kind::of_result(result),
+            // The turn is over, and its answer is missing.
+            Line::Dropped { .. } => Some(events::Kind::Problem),
+        }
+    }
+
     /// Fails if the private line has to end, with the reason.
     async fn take(&self, event: Event) -> Result<(), Damaged> {
         match event {
             Event::Message(line, effect) => {
-                self.recorder.jack(line.into_msg(&effect), effect).await;
+                let attention = self.attention(&line, &effect);
+                let msg = line.into_msg(&effect);
+                self.recorder.jack(msg, effect, attention).await;
             }
             Event::Asks(request) => self.approvals.asked(request).await?,
             Event::Closed(closed) => self.approvals.closed(&closed)?,

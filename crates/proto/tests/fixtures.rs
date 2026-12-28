@@ -6,11 +6,11 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use jack_pilot_proto::wire::{
-    drop_reason, dropped_type, error_code, resolved_by, AgentFrame, AuditDevice, AuditEntry,
-    AuditSession, ClientFrame, ControlEvent, ControlHello, ControlLink, ControlMessage, ControlOp,
-    ControlReply, ControlRequest, ControlResult, Decision, DeviceInfo, Incoming, PairReply,
-    PairRequest, PendingRequest, PermissionRequest, PilotMessage, Question, QuestionOption,
-    QuestionRequest, SessionInfo, Tagged,
+    attention_kind, drop_reason, dropped_type, error_code, resolved_by, AgentFrame, Attention,
+    AuditDevice, AuditEntry, AuditSession, ClientFrame, ControlEvent, ControlHello, ControlLink,
+    ControlMessage, ControlOp, ControlReply, ControlRequest, ControlResult, Decision, DeviceInfo,
+    Incoming, PairReply, PairRequest, PendingRequest, PermissionRequest, PilotMessage, Question,
+    QuestionOption, QuestionRequest, SessionInfo, Tagged,
 };
 use jack_pilot_proto::{Fingerprint, PairingCode, PROTO};
 use serde::de::DeserializeOwned;
@@ -199,13 +199,18 @@ fn pair_replies() -> Samples<Incoming<PairReply>> {
 }
 
 fn control_hellos() -> Samples<ControlHello> {
-    vec![(
-        "control_hello.hello.json",
-        ControlHello::Hello {
-            proto: PROTO,
-            client: "My Android".into(),
-        },
-    )]
+    let hello = |last_event| ControlHello::Hello {
+        proto: PROTO,
+        client: "My Android".into(),
+        last_event,
+    };
+    vec![
+        ("control_hello.hello.json", hello(None)),
+        (
+            "control_hello.hello.last_event.json",
+            hello(Some(1_700_000_000_041)),
+        ),
+    ]
 }
 
 fn control_requests() -> Samples<Incoming<ControlRequest>> {
@@ -457,7 +462,36 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
             "control_event.unknown.with_id.json",
             unknown(json!({"event": "from_the_future", "id": 5})),
         ),
+        (
+            "control_event.attention.json",
+            attention(1_700_000_000_041, attention_kind::QUESTION, 41, false),
+        ),
+        (
+            "control_event.attention.handled.json",
+            attention(1_700_000_000_041, attention_kind::QUESTION, 41, true),
+        ),
+        (
+            "control_event.attention.done.json",
+            attention(1_700_000_360_000, attention_kind::DONE, 58, false),
+        ),
+        (
+            "control_event.attention.problem.json",
+            attention(1_700_000_720_000, attention_kind::PROBLEM, 73, false),
+        ),
     ]
+}
+
+/// The daemon takes the time as the `id`, unless that is not larger than the last one.
+fn attention(ts: u64, kind: &str, seq: u64, handled: bool) -> Incoming<ControlMessage> {
+    Known(ControlMessage::Event(ControlEvent::Attention(Attention {
+        id: ts,
+        session: "s-0001".into(),
+        name: "login-fix".into(),
+        kind: kind.into(),
+        ts,
+        seq,
+        handled,
+    })))
 }
 
 fn permission_request() -> PermissionRequest {
@@ -865,6 +899,36 @@ fn test_messages_match_the_samples() {
     }
 }
 
+#[test]
+fn attention_messages_match_the_samples() {
+    let hellos = control_hellos();
+    let wanted = "control_hello.hello.last_event.json";
+    let (file, hello) = hellos.iter().find(|(file, _)| *file == wanted).unwrap();
+    check(file, hello);
+    let messages = control_messages();
+    let events = messages
+        .iter()
+        .filter(|(file, _)| file.starts_with("control_event.attention."));
+    let mut kinds = BTreeSet::new();
+    for (file, message) in events {
+        check(file, message);
+        // Nothing else may ever be on a lock screen.
+        let json: Value = serde_json::from_str(&read(file)).unwrap();
+        let fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        let known = [
+            "event", "handled", "id", "kind", "name", "seq", "session", "ts",
+        ];
+        assert_eq!(fields, known, "{file}");
+        kinds.insert(json["kind"].as_str().unwrap().to_string());
+    }
+    let all = [
+        attention_kind::DONE,
+        attention_kind::PROBLEM,
+        attention_kind::QUESTION,
+    ];
+    assert_eq!(kinds, all.map(String::from).into());
+}
+
 /// Writes a `match` without a wildcard and the list of its names from one source. A new variant does
 /// not compile until it is here, and once it is here it needs a fixture.
 macro_rules! variants {
@@ -919,6 +983,7 @@ variants!(ControlEvent, control_event, CONTROL_EVENTS, {
     ControlEvent::Addresses { .. } => "addresses",
     ControlEvent::TestMessage { .. } => "test_message",
     ControlEvent::TestNotification { .. } => "test_notification",
+    ControlEvent::Attention(_) => "attention",
 });
 variants!(ClientFrame, client_frame, CLIENT_FRAMES, {
     ClientFrame::Hello { .. } => "hello",

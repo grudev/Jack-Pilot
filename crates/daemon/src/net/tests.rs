@@ -431,8 +431,12 @@ async fn a_changed_address_reaches_connected_devices() {
 async fn the_greeting_refuses_what_the_protocol_says() {
     let setup = Setup::new(daemon(), |_| {}).await;
     let hello = |proto| json!({"type": "hello", "proto": proto, "client": "test"}).to_string();
+    // In another version the last event can be named in another way.
+    let odd = |proto| hello(proto).replace('}', r#","last_event":"e-1"}"#);
     for (path, first, code) in [
         ("control", hello(2), "proto_mismatch"),
+        ("control", odd(2), "proto_mismatch"),
+        ("control", odd(1), "bad_frame"),
         ("control", "{}".into(), "bad_frame"),
         ("control", "not JSON".into(), "bad_frame"),
         ("session/s-1", hello(2), "proto_mismatch"),

@@ -113,7 +113,16 @@ impl Setup {
         let (root, shop) = (root.to_path_buf(), root.join("shop-api"));
         // A process of its own has its own list.
         trust(&shop);
-        let mut state = state::tests::open(&root.join("state")).unwrap();
+        // The folder stays locked until the last events of the daemon before are on the disk.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut state = loop {
+            match state::tests::open(&root.join("state")) {
+                Err(e) if e.to_string().contains("already uses") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                state => break state.unwrap(),
+            }
+        };
         let mut config = state.config().clone();
         config.projects = vec![shop.clone()];
         state.set_config(config).unwrap();

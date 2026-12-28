@@ -1,0 +1,10 @@
+{
+  "event": "attention",
+  "id": 1700000000041,
+  "session": "s-0001",
+  "name": "login-fix",
+  "kind": "question",
+  "ts": 1700000000041,
+  "seq": 41,
+  "handled": false
+}

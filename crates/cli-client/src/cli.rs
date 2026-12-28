@@ -8,7 +8,8 @@ use std::process::ExitCode;
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use jack_pilot_proto::wire::{
-    error_code, path, ControlEvent, ControlOp, ControlResult, Decision, SessionInfo,
+    attention_kind, error_code, path, Attention, ControlEvent, ControlOp, ControlResult, Decision,
+    SessionInfo,
 };
 use serde_json::{json, Value};
 
@@ -64,7 +65,8 @@ enum Command {
     },
     /// Stay connected, and show and confirm the tests that `jack-pilot setup` sends from the Mac.
     ///
-    /// It ends when the connection does. Ctrl-C ends it at once.
+    /// Meanwhile it also shows when a turn in any session has finished or ended with a problem, and when Jack
+    /// asks something. It ends when the connection does. Ctrl-C ends it at once.
     Listen,
     /// List the projects in which a session can start.
     Projects,
@@ -242,10 +244,10 @@ async fn listen(screen: Screen, client: &Client) -> Result<()> {
     let mut control = Control::open(client).await?;
     screen.note(
         &json!({ "client": "listening" }),
-        "Connected. Waiting for a test from the Mac. Ctrl-C ends this.",
+        "Connected. Waiting for a test from the Mac, or for news of a session. Ctrl-C ends this.",
     )?;
     loop {
-        let (event, raw) = control.next_test().await?;
+        let (event, raw) = control.next_event().await?;
         let (test, text) = match event {
             ControlEvent::TestMessage { id, text } => {
                 (id, format!("Message: {}", printable(&text)))
@@ -253,6 +255,11 @@ async fn listen(screen: Screen, client: &Client) -> Result<()> {
             // As something that would show up over whatever is on the screen.
             ControlEvent::TestNotification { id, text } => {
                 (id, format!("*** Notification: {} ***", printable(&text)))
+            }
+            // Nobody waits for a confirmation of this one.
+            ControlEvent::Attention(event) => {
+                screen.show(&raw, &news(&event))?;
+                continue;
             }
             ControlEvent::Addresses { .. } => continue,
         };
@@ -267,6 +274,19 @@ async fn listen(screen: Screen, client: &Client) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// On one line.
+fn news(event: &Attention) -> String {
+    let what = match event.kind.as_str() {
+        _ if event.handled => "the question is closed",
+        attention_kind::DONE => "the turn has finished",
+        attention_kind::PROBLEM => "the turn ended with a problem",
+        attention_kind::QUESTION => "Jack asks something",
+        _ => "something happened",
+    };
+    let [name, session] = [&event.name, &event.session].map(|text| printable(text));
+    format!("{name}: {what}. Session {session}, message {}", event.seq)
 }
 
 /// It becomes a part of a path and the name of a file, so nothing else may be in it.
