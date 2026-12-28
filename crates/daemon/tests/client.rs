@@ -141,7 +141,7 @@ async fn client_answers_a_prompt_from_a_pipe_as_text() {
     assert_eq!(chat.end(), 0);
     let prompt = |text: &str| format!("> [{DEVICE}] {text}");
     let expected = [
-        "[the session started]",
+        "[the session started; approvals and interrupts are available]",
         &prompt("One"),
         "Done.\\u001b[2J",
         "  > [My Android] Delete it",

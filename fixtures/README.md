@@ -98,7 +98,16 @@ Jack waits until somebody answers a `permission_request` or a `question_request`
 - **`answers`:** from the `id` of a question to a list of strings, also for a single choice.
 - **`by`:** the name of the device that answered, `@mac` for the person at the Mac, or `@daemon` when nobody could answer. `@daemon` always comes with `deny` or `declined`. The daemon fills `by` in from the key of the connection. A reply has no field for it, and no device name starts with `@`.
 
-The daemon answers every `say`, `interrupt`, `permission_reply` and `question_reply` with one `accepted` or one `error`. Its `ref` is the `id` of that message. An `interrupt` when no turn runs is `accepted`. A reply to a request that is no longer open gets the code `not_pending`: show it as "already answered", not as a failure.
+The daemon answers every `say`, `interrupt`, `permission_reply` and `question_reply` with one `accepted` or one `error`. Its `ref` is the `id` of that message. An `interrupt` when no turn runs is `accepted`, and nothing happens. A reply to a request that is no longer open gets the code `not_pending`: show it as "already answered", not as a failure.
+
+### Whether approvals and interrupts work
+
+They need a line between the daemon and Jack that not every version of Jack has.
+
+- **`approvals` in `pilot_session_started`:** with `true`, Jack asks the daemon before it does something that needs a yes, and a turn can be interrupted. With `false`, neither works in this session: Jack denies by itself what it would have to ask. If the field is absent, it is not known, because an older daemon wrote the message. It counts until the next `pilot_session_started`: after a resume, Jack can be another one.
+- **`pilot_approvals_lost`:** the line has ended, and Jack goes on without it. Until the next `pilot_session_started`, nothing can be approved or interrupted, and Jack denies what it would have to ask. It comes at most once for each `pilot_session_started`, and only after one with `approvals` `true`. It doesn't come when Jack ends: `pilot_session_stopped` says that.
+- **Nobody is asked yet:** also with `true`, this version of the daemon denies each request itself and declines each question.
+- **`interrupt` during a turn:** `accepted` means that the daemon told Jack to stop. An `interrupt` names no turn: it stops the one that runs when it reaches Jack. If the turn that the person meant has just ended by itself and the turn of the next prompt has begun, that next turn is stopped, also if another device sent its prompt. If no turn runs at that moment, because the last one has ended or the next one has not begun, the answer is `accepted` too, and nothing is stopped. A stopped turn is over when its `result` comes. Prompts that still wait then get their turns all the same. Without the line, the answer is `busy`, and `message` says why.
 
 ### Lines that could not be passed on
 

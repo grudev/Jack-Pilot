@@ -4,6 +4,7 @@
   "ts": 1700000000043,
   "msg": {
     "type": "pilot_session_started",
-    "resumed": true
+    "resumed": true,
+    "approvals": true
   }
 }

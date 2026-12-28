@@ -36,13 +36,16 @@ on the line. The steps:
   {"question": "text"}    a question with this text, and what became of it
   {"hang_up": true}       the end of the line, as when Jack cannot write to it
   {"line": "text"}        text for the line alone, as it is
+  {"over": true}          from now on no turn runs for an interrupt, as when one comes just after the end
 
 Like Jack, it keeps each conversation from its first prompt on, in a file in Jack's settings folder. It goes
 on only with one that is there, and begins only one that is not.
 
 Every prompt that arrives is added to `received` beside the script, one JSON string per line. Every Jack
 that runs a session is added to `started`, with its number and whether it goes on with one, its arguments and
-the tools for which it has to ask. One that refuses the line is added to `refused` in the same way.
+the tools for which it has to ask. One that refuses the line is added to `refused` in the same way. Every
+interrupt is added to `interrupts` once Jack has done what it does with it: who it came from, and whether it
+stopped a turn.
 """
 
 import argparse
@@ -136,10 +139,14 @@ class Line:
                     self.write(old)
                 self.greeted = True
         elif kind == "interrupt":
-            if not self.busy:
-                return self.refuse("busy", "no turn in flight to interrupt")
-            self.interrupted = True
-            self.cancel()
+            stops = self.busy
+            if stops:
+                self.interrupted = True
+                self.cancel()
+            else:
+                self.refuse("busy", "no turn in flight to interrupt")
+            with open(os.path.join(HERE, "interrupts"), "a") as file:
+                file.write(json.dumps({"author": frame["author"], "stopped": stops}) + "\n")
         elif kind in ("permission_reply", "question_reply"):
             what = "permission" if kind == "permission_reply" else "question"
             with self.changed:
@@ -324,6 +331,8 @@ def play(steps):
         elif what == "line":
             with LINE.changed:
                 LINE.write(value)
+        elif what == "over":
+            LINE.busy = False
         else:
             sys.exit(f"unknown step {what}")
     return later

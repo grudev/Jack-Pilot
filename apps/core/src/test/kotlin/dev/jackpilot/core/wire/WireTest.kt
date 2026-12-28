@@ -78,6 +78,8 @@ class WireTest {
         assertRefused(ready(pending = "null"), AgentFrame::decode)
         val own = listOf(
             """{"type":"pilot_prompt","id":"p1"}""",
+            """{"type":"pilot_session_started","approvals":true}""",
+            """{"type":"pilot_session_started","resumed":true,"approvals":"true"}""",
             """{"type":"pilot_line_dropped","bytes":12}""",
             """{"type":"pilot_line_dropped","why":1,"bytes":12}""",
             """{"type":"pilot_line_dropped","why":"not_utf8","bytes":-1}""",
@@ -89,6 +91,16 @@ class WireTest {
     fun `a dropped line can have a reason from the future`() {
         val msg = parseObject("""{"type":"pilot_line_dropped","why":"later","bytes":12,"was":"later"}""")
         assertEquals(Known(PilotMessage.LineDropped("later", 12, "later")), PilotMessage.fromMsg(msg))
+    }
+
+    @Test
+    fun `an app from before approvals reads on`() {
+        // As that app read them.
+        fun before(message: PilotMessage) = readTagged(message.toJson(), "type") { _, name ->
+            if (name == "pilot_session_started") flag("resumed") else null
+        }
+        assertEquals(Known(true), before(PilotMessage.SessionStarted(resumed = true, approvals = false)))
+        assertIs<Unknown>(before(PilotMessage.ApprovalsLost))
     }
 
     @Test

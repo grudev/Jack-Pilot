@@ -680,7 +680,8 @@ async fn replay_a_prompt_without_an_audit_entry_does_not_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_answers_every_message_once() {
-    let daemon = Daemon::new(json!([[{ "wait": 1 }]])).await;
+    // Without a line to Jack, an interrupt during a turn is refused.
+    let daemon = Daemon::new(json!({ "first": [[{ "wait": 1 }]], "bridge": false })).await;
     let session = daemon.setup.start().await;
     let id = session.id().to_string();
     let hello = |proto: u8| json!({ "type": "hello", "proto": proto, "client": DEVICE });

@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use anyhow::Context;
 use futures_util::{stream, StreamExt};
 use jack_pilot_proto::identity::{create_private_dir, write_private};
-use jack_pilot_proto::wire::{resolved_by, PendingRequest, PilotMessage};
+use jack_pilot_proto::wire::{resolved_by, PendingRequest};
 use jack_pilot_proto::Fingerprint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, OwnedMutexGuard};
 use uuid::Uuid;
 
-use super::log::{self, note, Entry, History, Known, Writer};
+use super::log::{self, note, History, Known, Writer};
 use super::process::{Failed, Process, Start, REPLACED};
 use super::project::{self, Project};
 use super::{
@@ -51,6 +51,10 @@ const MAX_PROMPT_ID: usize = 128;
 /// as a Mac can bear. It is also half of the connections that one device may have. So a phone can follow
 /// all of them and still connect again before the daemon has noticed that the old connections are lost.
 pub(super) const MAX_OPEN: usize = 16;
+/// Why a turn goes on, for the person who wants to stop it.
+const NO_LINE: &str =
+    "this Jack cannot be interrupted; stop the session, or wait for the end of the turn";
+const LINE_ENDED: &str = "Jack cannot be interrupted any more until the session is resumed";
 /// How many sessions come back at a time when the daemon starts. Each runs Jack a few times to check it.
 const RECOVER_AT_ONCE: usize = 4;
 
@@ -489,7 +493,6 @@ impl Manager {
         dir: &Path,
         id: Uuid,
     ) -> Result<Process, Error> {
-        let started = Entry::pilot(&PilotMessage::SessionStarted { resumed });
         let times = self.0.settings.times;
         // The launch has only the path, and checking Jack took a while.
         let command = || {
@@ -502,7 +505,7 @@ impl Manager {
             bridge: launch.bridge,
             asked: Arc::new(deny_at_once),
         };
-        let spawned = Process::spawn(&start, folder.identity, times, log, &started, dir, id);
+        let spawned = Process::spawn(&start, folder.identity, times, log, resumed, dir, id);
         spawned.map_err(|failed| match failed {
             Failed::Start(e) if e.raw_os_error() == Some(REPLACED) => {
                 let detail = format!("{} was replaced", folder.path.display());
@@ -1097,6 +1100,49 @@ impl Session {
         });
         let _: Recorded = recorded.await?;
         history.hand_over(id, || slot.send(text))
+    }
+
+    /// Stops the turn that runs. If none does, there is nothing to do, and `record` is not called: it writes
+    /// the entry in the audit log. `by` is the name of the device.
+    ///
+    /// Success means that Jack was told, or that no turn ran. An interrupt names no turn: it stops the one
+    /// that runs when it reaches Jack. If the turn that was meant has just ended, that can be the turn of the
+    /// next prompt, whoever sent it. If none runs then, nothing is stopped, and nobody hears more about it.
+    /// Prompts that still wait get their turns all the same. Once begun, this goes on even if the caller stops
+    /// waiting.
+    pub async fn interrupt<F>(self: &Arc<Self>, by: String, record: F) -> Result<(), Error>
+    where
+        F: FnOnce() -> anyhow::Result<Recorded> + Send + 'static,
+    {
+        let this = self.clone();
+        let done = tokio::spawn(async move { this.interrupt_now(&by, record).await }).await;
+        done.unwrap_or_else(|e| Err(Error::new(ErrorKind::NotRecorded, e.to_string())))
+    }
+
+    async fn interrupt_now<F>(&self, by: &str, record: F) -> Result<(), Error>
+    where
+        F: FnOnce() -> anyhow::Result<Recorded> + Send + 'static,
+    {
+        let process = self.process.as_ref();
+        let process = process.filter(|process| process.state() != State::Stopped);
+        let ended = || Error::new(ErrorKind::NotRunning, "Jack does not run");
+        let process = process.ok_or_else(ended)?;
+        if !*process.history().in_turn().borrow() {
+            return Ok(());
+        }
+        let cannot = |why| Error::new(ErrorKind::CannotInterrupt(why), why);
+        let line = process.line().ok_or_else(|| cannot(NO_LINE))?;
+        if line.has_ended() {
+            return Err(cannot(LINE_ENDED));
+        }
+        let recorded = blocking(move || {
+            record().map_err(|e| Error::new(ErrorKind::NotRecorded, format!("{e:#}")))
+        });
+        if line.interrupt(recorded.await?, by) {
+            Ok(())
+        } else {
+            Err(cannot(LINE_ENDED))
+        }
     }
 
     /// Closes Jack's input and waits for its end. A turn that takes longer than [`Times::close`] is cut

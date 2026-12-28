@@ -177,8 +177,13 @@ impl Source {
                 line.to.closed(&id);
                 return Ok(None);
             }
-            // An answer that came after the end of its request is no answer, and nothing is wrong.
-            Ok(Frame::Refused { code }) if code == error_code::NOT_PENDING => return Ok(None),
+            // An answer that came after the end of its request, or an interrupt after the end of its turn: too
+            // late, and nothing is wrong.
+            Ok(Frame::Refused { code })
+                if [error_code::NOT_PENDING, error_code::BUSY].contains(&code.as_str()) =>
+            {
+                return Ok(None);
+            }
             Ok(Frame::Refused { code }) => {
                 let code = printable(&code);
                 note(&format!(

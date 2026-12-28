@@ -56,6 +56,9 @@ internal fun textOrNull(json: JsonElement?): String? =
 internal fun numberOrNull(json: JsonElement?): Long? = (json as? JsonPrimitive)
     ?.takeIf { !it.isString && WholeNumber.matches(it.content) }?.content?.toLongOrNull()
 
+private fun flagOrNull(json: JsonElement?): Boolean? =
+    (json as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toBooleanStrictOrNull()
+
 internal fun <T : Any> listOrNull(json: JsonElement?, read: (JsonElement) -> T?): List<T>? =
     (json as? JsonArray)?.map { read(it) ?: return null }
 
@@ -83,9 +86,9 @@ internal class Fields(private val raw: JsonObject) {
     /** A protocol version: one byte on the daemon's side. */
     fun proto(): Int = read("proto") { json -> numberOrNull(json)?.takeIf { it <= 255 }?.toInt() }
 
-    fun flag(key: String): Boolean = read(key) { json ->
-        (json as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toBooleanStrictOrNull()
-    }
+    fun flag(key: String): Boolean = read(key, ::flagOrNull)
+
+    fun optionalFlag(key: String): Boolean? = readOptional(key, ::flagOrNull)
 
     fun <T : Any> list(key: String, read: (JsonElement) -> T?): List<T> =
         read(key) { listOrNull(it, read) }

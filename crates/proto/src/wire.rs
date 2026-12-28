@@ -778,7 +778,17 @@ pub enum PilotMessage {
     TurnLost,
     /// Jack runs now. `resumed` is false only the first time.
     #[serde(rename = "pilot_session_started")]
-    SessionStarted { resumed: bool },
+    SessionStarted {
+        resumed: bool,
+        /// Whether this Jack asks the daemon for approvals and its turns can be interrupted. The next one
+        /// can be different. Absent if that is not known: older daemons did not say it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approvals: Option<bool>,
+    },
+    /// The daemon has lost its line to a Jack that goes on. Until the session is resumed, nothing can be
+    /// approved or interrupted. Comes only after a `SessionStarted` with `approvals` true.
+    #[serde(rename = "pilot_approvals_lost")]
+    ApprovalsLost,
     /// Jack no longer runs. `requested` is false when it ended by itself.
     #[serde(rename = "pilot_session_stopped")]
     SessionStopped { requested: bool },
@@ -804,6 +814,7 @@ impl Tagged for PilotMessage {
             "pilot_prompt",
             "pilot_turn_lost",
             "pilot_session_started",
+            "pilot_approvals_lost",
             "pilot_session_stopped",
             "pilot_line_dropped",
         ],
@@ -870,6 +881,8 @@ mod tests {
 
         for bad in [
             serde_json::json!({"type": "pilot_prompt", "id": "p1"}),
+            serde_json::json!({"type": "pilot_session_started", "approvals": true}),
+            serde_json::json!({"type": "pilot_session_started", "resumed": true, "approvals": "yes"}),
             serde_json::json!({"type": "pilot_line_dropped", "bytes": 12}),
             serde_json::json!({"type": "pilot_line_dropped", "why": 1, "bytes": 12}),
             serde_json::json!({"type": "pilot_line_dropped", "why": "not_utf8", "bytes": -1}),
@@ -893,6 +906,32 @@ mod tests {
         };
         let read = PilotMessage::from_msg(&msg).unwrap().unwrap();
         assert_eq!(read, Incoming::Known(expected));
+    }
+
+    /// The part of [`PilotMessage`] that matters here, as it was before a client could learn about approvals.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "type")]
+    enum Before {
+        #[serde(rename = "pilot_session_started")]
+        SessionStarted { resumed: bool },
+    }
+
+    impl Tagged for Before {
+        const TAGS: Tags = &[("type", &["pilot_session_started"])];
+    }
+
+    #[test]
+    fn an_older_client_reads_on_without_approvals() {
+        let started = PilotMessage::SessionStarted {
+            resumed: true,
+            approvals: Some(false),
+        };
+        assert_eq!(
+            Incoming::<Before>::deserialize(started.to_msg()).unwrap(),
+            Incoming::Known(Before::SessionStarted { resumed: true })
+        );
+        let lost = Incoming::<Before>::deserialize(PilotMessage::ApprovalsLost.to_msg());
+        assert!(matches!(lost.unwrap(), Incoming::Unknown(_)));
     }
 
     /// Puts other values in the field `key` of a valid message, among them the position of every type.

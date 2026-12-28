@@ -24,6 +24,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
+use crate::audit::Recorded;
+
 /// The only version of this format that the daemon speaks.
 pub const PROTO: u64 = 1;
 /// What JSON allows between two values.
@@ -218,6 +220,23 @@ impl Line {
         open.requests.remove(id);
         self.send(reply);
         true
+    }
+
+    /// Stops the turn that runs, with every request that is open in it. `by` is who did.
+    ///
+    /// False if nothing was sent, because the line has ended. Jack does not confirm it, and says `busy` if no
+    /// turn runs any more.
+    pub fn interrupt(&self, _: Recorded, by: &str) -> bool {
+        // Held, so that the line cannot end in between.
+        let open = self.requests();
+        if !open.ended {
+            self.send(json!({ "type": "interrupt", "author": by }));
+        }
+        !open.ended
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.requests().ended
     }
 
     /// Ends the line, which makes Jack deny everything. Also call this when Jack has ended it.

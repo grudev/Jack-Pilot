@@ -120,6 +120,8 @@ pub enum ErrorKind {
     NotRunning,
     /// The session is stopping, or Jack does not take any more input at the moment.
     Busy,
+    /// A turn runs, and the daemon has no line to this Jack, for this reason.
+    CannotInterrupt(&'static str),
     /// Jack skips a prompt without text and never answers it.
     EmptyPrompt,
     /// The id of a prompt is empty, too long or has control characters. Or another prompt has it, which
@@ -154,6 +156,7 @@ impl ErrorKind {
             | Self::NameTaken
             | Self::TooMany
             | Self::Busy
+            | Self::CannotInterrupt(_)
             | Self::NotRecorded
             | Self::Unreadable => error_code::BUSY,
         }
@@ -218,7 +221,7 @@ impl fmt::Display for Error {
                  reason."
             }
             ErrorKind::OldJackRuns => "the last Jack of this session may still be running",
-            ErrorKind::BadName(why) => why,
+            ErrorKind::BadName(why) | ErrorKind::CannotInterrupt(why) => why,
             ErrorKind::NameTaken => "another open session has this name",
             ErrorKind::TooMany => "too many sessions are open; stop one first",
             ErrorKind::NoSuchSession => "there is no such session",

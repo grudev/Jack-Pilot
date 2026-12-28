@@ -160,6 +160,8 @@ struct Shared {
     /// `None` once no more prompts are taken.
     prompts: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     recorder: Recorder,
+    /// Jack's private line. `None` if this Jack never had one.
+    line: Option<bridge::Line>,
     stderr: Tail,
     stop: watch::Sender<bool>,
     end: watch::Sender<Option<Arc<End>>>,
@@ -229,6 +231,7 @@ struct Begun {
     pid: u32,
     stdin: ChildStdin,
     source: Source,
+    line: Option<bridge::Line>,
     stderr: JoinHandle<()>,
     tail: Tail,
     /// Whether it has said its first message.
@@ -242,10 +245,11 @@ pub(super) struct Process {
 }
 
 impl Process {
-    /// Fails with [`REPLACED`] if the command's folder is not `folder`. What Jack writes goes to `log`,
-    /// after `started`. `dir` is the own folder of the session `id`. After an error Jack does not run,
-    /// and nothing is in the log. What Jack had started is ended or named in the log on this Mac, if it was
-    /// seen while Jack ran. One that starts between the last look and Jack's end is missed.
+    /// Fails with [`REPLACED`] if the command's folder is not `folder`. What Jack writes goes to `log`, after
+    /// the message that Jack runs. `resumed` is for that one. `dir` is the own folder of the session `id`.
+    /// After an error Jack does not run, and nothing is in the log. What Jack had started is ended or named
+    /// in the log on this Mac, if it was seen while Jack ran. One that starts between the last look and
+    /// Jack's end is missed.
     ///
     /// Returns when Jack has said its first message and the daemon understands it, so no prompt gets to
     /// one that was not checked. One that ends by itself without a message is a session that has ended.
@@ -259,7 +263,7 @@ impl Process {
         folder: Identity,
         times: Times,
         mut log: Writer,
-        started: &Entry,
+        resumed: bool,
         dir: &Path,
         id: Uuid,
     ) -> Result<Self, Failed> {
@@ -267,9 +271,13 @@ impl Process {
         let deadline = Instant::now() + times.first;
         let mut bridge = start.bridge;
         let begun = loop {
+            let started = Entry::pilot(&PilotMessage::SessionStarted {
+                resumed,
+                approvals: Some(bridge),
+            });
             let commit = |first: Option<String>| {
                 let first = first.map(|text| Entry::jack(text, Effect::Init));
-                log.commit([started].into_iter().chain(&first))
+                log.commit([&started].into_iter().chain(&first))
             };
             match begin(start, bridge, folder, (&times, deadline), commit, dir, id)? {
                 Some(begun) => break begun,
@@ -287,6 +295,7 @@ impl Process {
             pid,
             stdin,
             mut source,
+            line,
             stderr,
             tail,
             ready,
@@ -297,6 +306,7 @@ impl Process {
             // One that has ended already takes none.
             prompts: Mutex::new(ready.then_some(prompts)),
             recorder: Recorder::new(log),
+            line,
             stderr: tail,
             stop: watch::Sender::new(false),
             end: watch::Sender::new(None),
@@ -352,6 +362,11 @@ impl Process {
             }
             mpsc::error::TrySendError::Closed(_) => refused(),
         })
+    }
+
+    /// Jack's private line, which can have ended. `None` if this Jack never had one.
+    pub fn line(&self) -> Option<&bridge::Line> {
+        self.shared.line.as_ref()
     }
 
     pub fn recorder(&self) -> &Recorder {
@@ -432,11 +447,12 @@ fn begin(
     let stdout = child.stdout.take().ok_or_else(missing)?;
     let stderr = child.stderr.take().ok_or_else(missing)?;
     let mut source = Source::new(stdout);
-    if let Some(((to, from), jacks)) = line {
+    let line = line.map(|((to, from), jacks)| {
         // With a copy of Jack's end left here, the line would not end with Jack.
         drop(jacks);
-        source.listen(to, from, start.asked.clone());
-    }
+        source.listen(to.clone(), from, start.asked.clone());
+        to
+    });
     let runtime = Handle::current();
     let tail = Tail::default();
     let mut stderr = tokio::spawn(keep_tail(stderr, tail.clone()));
@@ -473,6 +489,7 @@ fn begin(
                 pid,
                 stdin,
                 source,
+                line,
                 stderr,
                 tail,
                 ready,
@@ -897,6 +914,8 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
     let status = loop {
         let turn = *in_turn.borrow_and_update();
         tokio::select! {
+            // In this order, so that a Jack that has ended is not told to run on without its line.
+            biased;
             status = child.wait() => break Some(status),
             _ = parts.stop.changed() => break None,
             // A Jack that takes no input can do nothing more for anyone.
@@ -910,6 +929,7 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
                     "the private line to the Jack of session {id} has ended, and Jack runs on: {why}. Jack \
                      denies from now on whatever it would have to ask"
                 ));
+                shared.recorder.pilot(&PilotMessage::ApprovalsLost);
             }
         }
     };
@@ -935,6 +955,10 @@ async fn own(mut child: Child, pid: u32, mut parts: Parts, shared: Arc<Shared>, 
             pipe.abort();
             let _ = pipe.await;
         }
+    }
+    // Whoever still has the session would keep it open.
+    if let Some(line) = &shared.line {
+        line.end();
     }
     let mut leftovers = family.left();
     while !leftovers.is_empty() && Instant::now() < deadline {

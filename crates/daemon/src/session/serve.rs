@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 
 use super::log::note;
 use super::manager::{blocking, session_id};
-use super::{Error, ErrorKind, Follower, Manager, Prompt, Session, State};
+use super::{Error, ErrorKind, Follower, Manager, Prompt, Session};
 use crate::audit::{self, Action, Who};
 use crate::devices::Device;
 use crate::net::{check_hello, Connection, Outgoing, Path, Refusal, SendError, NO_HELLO};
@@ -146,24 +146,13 @@ async fn answer(
         ClientFrame::Hello { .. } => {
             error(None, error_code::BAD_FRAME, "there was a hello already")
         }
-        ClientFrame::Say { id, text } => match say(session, manager, device, &id, text).await {
-            Ok(()) => AgentFrame::Accepted { reference: id },
-            Err(e) => {
-                if e.kind == ErrorKind::NotRecorded {
-                    note(&format!("a prompt was refused: {}", e.detail()));
-                }
-                refusal(Some(id), &e)
-            }
-        },
+        ClientFrame::Say { id, text } => {
+            let done = say(session, manager, device, &id, text).await;
+            outcome(id, "a prompt", done)
+        }
         ClientFrame::Interrupt { id } => {
-            if session.state() == State::Stopped {
-                refusal(Some(id), &Error::new(ErrorKind::NotRunning, ""))
-            } else if *session.in_turn().borrow() {
-                let what = "interrupting a turn is not available yet";
-                error(Some(id), error_code::BUSY, what)
-            } else {
-                AgentFrame::Accepted { reference: id }
-            }
+            let done = interrupt(session, manager, device).await;
+            outcome(id, "an interrupt", done)
         }
         // Nobody is asked anything yet.
         ClientFrame::PermissionReply { id, .. } | ClientFrame::QuestionReply { id, .. } => {
@@ -171,6 +160,19 @@ async fn answer(
             error(Some(id), error_code::NOT_PENDING, what)
         }
     })
+}
+
+/// Of what the message with this id asked for.
+fn outcome(id: String, what: &str, done: Result<(), Error>) -> AgentFrame {
+    match done {
+        Ok(()) => AgentFrame::Accepted { reference: id },
+        Err(e) => {
+            if e.kind == ErrorKind::NotRecorded {
+                note(&format!("{what} was refused: {}", e.detail()));
+            }
+            refusal(Some(id), &e)
+        }
+    }
 }
 
 async fn say(
@@ -196,6 +198,20 @@ async fn say(
         audit.record(Who::device(&device), Action::Prompt { session, text })
     };
     session.prompt(prompt, record).await
+}
+
+async fn interrupt(session: &Arc<Session>, manager: &Manager, device: Device) -> Result<(), Error> {
+    let (this, audit) = (session.clone(), manager.audit().clone());
+    let by = device.name.clone();
+    let record = move || {
+        let id = this.id().to_string();
+        let session = audit::Session {
+            id: &id,
+            name: &this.name(),
+        };
+        audit.record(Who::device(&device), Action::Interrupt { session })
+    };
+    session.interrupt(by, record).await
 }
 
 fn error(reference: Option<String>, code: &str, message: &str) -> AgentFrame {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use jack_pilot_proto::wire::resolved_by::DAEMON;
-use jack_pilot_proto::wire::{PendingRequest, PilotMessage};
+use jack_pilot_proto::wire::PendingRequest;
 use serde_json::{json, Value};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -19,11 +19,12 @@ use tokio::task::block_in_place;
 use uuid::Uuid;
 
 use super::folder::Identity;
-use super::log::{Entry, Writer};
+use super::log::Writer;
 use super::process::{Failed, Process, Start};
 use super::source::Asked;
 use super::tests::{again, within, Setup, CHILD_DIR, TIMES};
 use super::{End, Follower, Times};
+use crate::audit::Action;
 use crate::jack::bridge::{self, Answer};
 use crate::jack::launch;
 use crate::state::tests::{assert_only_its_own, private_tempdir, unmarked_ends};
@@ -50,13 +51,12 @@ impl Jack {
         let dir = setup.root.join("state/sessions").join(id.to_string());
         let log = Writer::create(&dir, setup.state.audit()).unwrap();
         let folder = Identity::from(&std::fs::metadata(&setup.shop).unwrap());
-        let started = Entry::pilot(&PilotMessage::SessionStarted { resumed: false });
         let start = Start {
             command: &|| command(id),
             bridge: true,
             asked,
         };
-        let process = Process::spawn(&start, folder, times, log, &started, &dir, id)?;
+        let process = Process::spawn(&start, folder, times, log, false, &dir, id)?;
         let (_, follower) = process.history().clone().follow(0);
         Ok(Self {
             process,
@@ -383,7 +383,10 @@ async fn bridge_real_session_for_the_next_test() {
     let setup = Setup::in_folder(dir.as_ref(), json!([]), TIMES);
     let run = |command: &str| [Some(command.to_string()), None];
     let commands = [LIST, "touch denied.txt", "touch unanswered.txt"];
-    let model = scripted_model(commands.into_iter().flat_map(run).collect());
+    let mut answers: Vec<_> = commands.into_iter().flat_map(run).collect();
+    // Its turn is interrupted, so the model isn't asked again in it. Jack refuses to sleep for a minute.
+    answers.insert(4, Some("touch begun.txt; sleep 50; touch over.txt".into()));
+    let model = scripted_model(answers);
     std::env::set_var("JACK_BASE_URL", model);
 
     let (asked, mut requests) = ask_the_test();
@@ -445,6 +448,27 @@ async fn bridge_real_session_for_the_next_test() {
     assert_eq!(result["is_error"], true, "{result}");
     jack.next("result").await;
 
+    // The second one comes when no turn runs. Jack says so, and the session goes on.
+    jack.say("Now one that takes long");
+    let (line, request) = within(requests.recv()).await.unwrap();
+    assert!(line.answer(bridge::id_of(&request), Answer::Allow, "alex"));
+    within(async {
+        while !setup.shop.join("begun.txt").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let id = Uuid::new_v4().to_string();
+    let session = super::tests::named(&id);
+    for turn_runs in [true, false] {
+        let recorded = setup.record(Action::Interrupt { session });
+        assert!(line.interrupt(recorded, "alex"));
+        if turn_runs {
+            let result = jack.next("result").await;
+            assert_eq!(result["stop_reason"], "interrupted", "{result}");
+        }
+    }
+
     // Without an answer it is a no, and the session goes on.
     jack.say("And this");
     let (line, _) = within(requests.recv()).await.unwrap();
@@ -453,7 +477,7 @@ async fn bridge_real_session_for_the_next_test() {
     assert_eq!(result["is_error"], true, "{result}");
     jack.next("result").await;
     assert!(jack.stop().await.status.unwrap().success());
-    for file in ["denied.txt", "unanswered.txt"] {
+    for file in ["denied.txt", "over.txt", "unanswered.txt"] {
         assert!(!setup.shop.join(file).exists(), "{file}");
     }
     println!("a real session ran");

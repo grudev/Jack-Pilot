@@ -923,6 +923,16 @@ impl Recorder {
         let _ = self.queue.send(Queued::Item(item));
     }
 
+    /// Adds a message of the daemon's own, without waiting.
+    pub fn pilot(&self, message: &PilotMessage) {
+        let item = Item {
+            entry: Entry::pilot(message),
+            tell: None,
+            _room: None,
+        };
+        let _ = self.queue.send(Queued::Item(item));
+    }
+
     /// Adds a prompt. When this returns, it is on disk with its id. After an error it can still get there
     /// later, but only as one that Jack did not get.
     pub async fn prompt(&self, prompt: &Prompt) -> Result<(), Error> {
@@ -1096,7 +1106,10 @@ mod tests {
     }
 
     fn started() -> Entry {
-        Entry::pilot(&PilotMessage::SessionStarted { resumed: false })
+        Entry::pilot(&PilotMessage::SessionStarted {
+            resumed: false,
+            approvals: None,
+        })
     }
 
     fn stopped() -> Entry {

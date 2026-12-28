@@ -88,8 +88,19 @@ fn daemon(author: Option<&str>, message: &PilotMessage) -> Option<String> {
             format!("> [{author}] {}", paragraph(text))
         }
         PilotMessage::TurnLost => "[Jack ended in the middle of this turn]".into(),
-        PilotMessage::SessionStarted { resumed: false } => "[the session started]".into(),
-        PilotMessage::SessionStarted { resumed: true } => "[the session goes on]".into(),
+        PilotMessage::SessionStarted { resumed, approvals } => {
+            let what = if *resumed { "goes on" } else { "started" };
+            let approvals = match approvals {
+                Some(true) => "; approvals and interrupts are available",
+                Some(false) => "; approvals and interrupts are not available",
+                None => "",
+            };
+            format!("[the session {what}{approvals}]")
+        }
+        PilotMessage::ApprovalsLost => {
+            "[approvals and interrupts are not available any more until the session is resumed]"
+                .into()
+        }
         PilotMessage::SessionStopped { requested: true } => "[the session was stopped]".into(),
         PilotMessage::SessionStopped { requested: false } => "[the session ended]".into(),
         PilotMessage::LineDropped { bytes, .. } => {
@@ -185,6 +196,36 @@ mod tests {
             assert!(!text.contains(bad), "{message}");
             // Nobody but the daemon starts a line like this one.
             assert!(!text.contains("\n> "), "{text}");
+        }
+    }
+
+    #[test]
+    fn client_shows_in_one_line_whether_approvals_work() {
+        let started = |more: Value| {
+            let mut msg = json!({ "type": "pilot_session_started", "resumed": false });
+            msg.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            msg
+        };
+        for (msg, line) in [
+            // From an older daemon.
+            (started(json!({})), "[the session started]"),
+            (
+                started(json!({ "approvals": true })),
+                "[the session started; approvals and interrupts are available]",
+            ),
+            (
+                started(json!({ "approvals": false, "resumed": true })),
+                "[the session goes on; approvals and interrupts are not available]",
+            ),
+            (
+                json!({ "type": "pilot_approvals_lost" }),
+                "[approvals and interrupts are not available any more until the session is resumed]",
+            ),
+        ] {
+            let frame = json!({ "type": "frame", "seq": 1, "ts": 1, "msg": msg });
+            assert_eq!(shown(frame).as_deref(), Some(line), "{msg}");
         }
     }
 
