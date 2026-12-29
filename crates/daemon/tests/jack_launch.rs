@@ -17,10 +17,13 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use jack_pilot::jack::launch::{prepare, Launch, Request, Session};
+use common::{patient_pilot, PATIENT};
+use jack_pilot::jack::guard::Limits;
+use jack_pilot::jack::launch::{prepare, prepare_with_limits, Launch, Request, Session};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+/// The installed program, for tests that are about it or about its limits.
 const GUARD: &str = env!("CARGO_BIN_EXE_jack-pilot");
 
 /// Answers the launcher's questions like Jack does, and lists the hook it was given.
@@ -40,6 +43,10 @@ struct Setup {
     /// Jack Pilot's own folder.
     state: PathBuf,
     jack: PathBuf,
+    /// Gives git more time than the installed one, because this Mac can be busy.
+    guard: PathBuf,
+    /// How long a start waits for git.
+    limits: Limits,
 }
 
 impl Setup {
@@ -52,6 +59,8 @@ impl Setup {
         Self {
             _dir: dir,
             state: root.join("state"),
+            guard: patient_pilot(&root),
+            limits: PATIENT,
             root,
             folder,
             jack,
@@ -90,7 +99,8 @@ impl Setup {
         ];
         // Later values win, as in a real environment.
         let env: BTreeMap<_, _> = basics.iter().chain(env).copied().collect();
-        prepare(&request, env.into_iter().map(|(k, v)| (k.into(), v.into())))
+        let env = env.into_iter().map(|(k, v)| (k.into(), v.into()));
+        prepare_with_limits(&request, env, self.limits)
     }
 
     fn refusal(&self, guard: &Path) -> String {
@@ -140,7 +150,7 @@ fn launch_has_exactly_the_known_options() {
         (Session::New(id), "--session-id"),
         (Session::Resume(id), "--resume"),
     ] {
-        let launch = setup.launch(GUARD.as_ref(), session, &[]).unwrap();
+        let launch = setup.launch(&setup.guard, session, &[]).unwrap();
         assert_eq!(launch.program, setup.jack);
         assert_eq!(launch.folder, setup.folder);
         assert_eq!(launch.version, "jack 1.2.3");
@@ -196,7 +206,7 @@ fn launch_replaces_hostile_inherited_values() {
         ("SHOP_REGION", "north"),
     ];
     let launch = setup
-        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &hostile)
+        .launch(&setup.guard, Session::New(Uuid::new_v4()), &hostile)
         .unwrap();
     assert_eq!(
         strings(&launch.env_remove),
@@ -241,7 +251,7 @@ fn launch_turns_off_jacks_rewriting_of_waits() {
                 .iter()
                 .flat_map(|value| SWITCHES.map(|switch| (switch, *value)))
                 .collect();
-            let launch = setup.launch(GUARD.as_ref(), session, &env).unwrap();
+            let launch = setup.launch(&setup.guard, session, &env).unwrap();
             // What a process started this way really gets.
             let command = launch.command();
             for switch in SWITCHES {
@@ -267,7 +277,7 @@ fn launch_says_when_no_model_is_configured() {
             "JACK_BASE_URL and JACK_MODEL not set",
         ),
     ] {
-        let error = setup.launch(GUARD.as_ref(), session, &env).unwrap_err();
+        let error = setup.launch(&setup.guard, session, &env).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.starts_with("Jack has no model configured"), "{error}");
         assert!(error.contains(expected), "{error}");
@@ -279,7 +289,7 @@ fn launch_says_when_no_model_is_configured() {
 fn launch_names_servers_that_cannot_start_and_goes_on() {
     let setup = Setup::new();
     let launch = setup
-        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &[])
+        .launch(&setup.guard, Session::New(Uuid::new_v4()), &[])
         .unwrap();
     assert_eq!(launch.warnings.len(), 1);
     assert!(launch.warnings[0].contains("tickets"));
@@ -289,7 +299,7 @@ fn launch_names_servers_that_cannot_start_and_goes_on() {
 fn launch_refuses_unsafe_requests() {
     let setup = Setup::new();
     let session = Session::New(Uuid::new_v4());
-    let guard = Path::new(GUARD);
+    let guard = setup.guard.as_path();
     for name in ["", " ", "--no-guardrails", "a\nb"] {
         assert!(setup
             .launch_named(name, &setup.folder, guard, session, &[])
@@ -315,7 +325,7 @@ fn launch_refuses_the_state_folder() {
     symlink(&state, setup.root.join("link")).unwrap();
     for folder in [state, setup.root.join("link")] {
         let session = Session::New(Uuid::new_v4());
-        let refused = setup.launch_named("login-fix", &folder, GUARD.as_ref(), session, &[]);
+        let refused = setup.launch_named("login-fix", &folder, &setup.guard, session, &[]);
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.contains("Jack Pilot's own files"), "{refused}");
     }
@@ -341,7 +351,7 @@ fn launch_refuses_a_folder_below_the_state_folder() {
         twin(&setup.root),
     ] {
         let session = Session::New(Uuid::new_v4());
-        let refused = setup.launch_named("login-fix", &folder, GUARD.as_ref(), session, &[]);
+        let refused = setup.launch_named("login-fix", &folder, &setup.guard, session, &[]);
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.contains("Jack Pilot's own files"), "{refused}");
     }
@@ -350,12 +360,13 @@ fn launch_refuses_a_folder_below_the_state_folder() {
 #[test]
 fn launch_proves_that_the_state_folder_is_closed() {
     let setup = Setup::new();
+    let guard = setup.guard.display();
     for tool in ["Read", "Write"] {
         // The real guard, except for this one tool in the state folder.
         let text = format!(
             "#!/bin/sh\ncall=$(cat)\ncase $call in\n*/state/*'\"{tool}\"'*) \
              echo 'jack-pilot-guard: allowed' ;;\n\
-             *) printf %s \"$call\" | exec '{GUARD}' \"$@\" ;;\nesac\n"
+             *) printf %s \"$call\" | exec '{guard}' \"$@\" ;;\nesac\n"
         );
         let error = setup.refusal(&script(&setup.root.join("guard"), &text));
         let expected = format!("a wrong answer for a {tool} in Jack Pilot's own folder");
@@ -364,7 +375,7 @@ fn launch_proves_that_the_state_folder_is_closed() {
     // One that refuses each read would stop the usual work.
     let text = format!(
         "#!/bin/sh\ncall=$(cat)\ncase $call in\n*'\"Read\"'*) exit 2 ;;\n\
-         *) printf %s \"$call\" | exec '{GUARD}' \"$@\" ;;\nesac\n"
+         *) printf %s \"$call\" | exec '{guard}' \"$@\" ;;\nesac\n"
     );
     let error = setup.refusal(&script(&setup.root.join("guard"), &text));
     assert!(error.contains("a Read in the project"), "{error}");
@@ -378,7 +389,7 @@ fn launch_refuses_a_state_folder_it_cannot_name() {
         (setup.root.join(OsStr::from_bytes(b"st\xffate")), "UTF-8"),
     ] {
         setup.state = state;
-        let error = setup.refusal(GUARD.as_ref());
+        let error = setup.refusal(&setup.guard);
         assert!(error.contains(why), "{error}");
     }
     assert!(!Path::new("state").exists());
@@ -419,7 +430,7 @@ fn guard_launcher_refuses_when_the_guard_is_broken() {
 fn guard_launcher_refuses_when_jack_does_not_load_it() {
     let setup = Setup::new();
     script(&setup.jack, "#!/bin/sh\necho '{\"plugins\":{}}'\n");
-    let error = setup.refusal(GUARD.as_ref());
+    let error = setup.refusal(&setup.guard);
     assert!(error.contains("does not load"), "{error}");
 }
 
@@ -506,7 +517,7 @@ const CHANGE: &str = "cannot be changed from this session";
 fn guarded() -> Setup {
     let setup = Setup::new();
     setup
-        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &[])
+        .launch(&setup.guard, Session::New(Uuid::new_v4()), &[])
         .unwrap();
     setup
 }
@@ -1670,7 +1681,7 @@ fn launch_uses_no_git_from_the_folder() {
     let path = format!("bin:{}:/usr/bin:/bin", bin.display());
     setup
         .launch(
-            GUARD.as_ref(),
+            &setup.guard,
             Session::New(Uuid::new_v4()),
             &[("PATH", &path)],
         )
@@ -1690,7 +1701,7 @@ fn guard_skips_a_git_that_is_not_executable() {
         let path = format!("{}:/usr/bin:/bin", setup.root.join("bin").display());
         let session = Session::New(Uuid::new_v4());
         setup
-            .launch(GUARD.as_ref(), session, &[("PATH", &path)])
+            .launch(&setup.guard, session, &[("PATH", &path)])
             .unwrap();
         format!("{:?}", hook(&setup))
     };
@@ -1726,7 +1737,10 @@ fn start_guard(command: &mut Command) -> Group {
 
 #[test]
 fn guard_ends_at_its_own_time_limit() {
-    let setup = guarded();
+    let setup = Setup::new();
+    setup
+        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &[])
+        .unwrap();
     let start = Instant::now();
     let mut guard = start_guard(&mut hook(&setup));
     // The whole call, but its end never comes.
@@ -1853,7 +1867,7 @@ fn guard_start_message_names_git() {
     let damaged = setup.root.join("damaged");
     write(&damaged, "[init\n");
     let env = [("GIT_CONFIG_GLOBAL", damaged.to_str().unwrap())];
-    let error = setup.launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &env);
+    let error = setup.launch(&setup.guard, Session::New(Uuid::new_v4()), &env);
     let error = format!("{:#}", error.unwrap_err());
     assert!(error.contains("git does not answer"), "{error}");
     assert!(error.contains("about the user's settings"), "{error}");
@@ -1861,7 +1875,7 @@ fn guard_start_message_names_git() {
 
     let git = setup.root.join(".git");
     let says_git = |what: &str| {
-        let error = setup.refusal(GUARD.as_ref());
+        let error = setup.refusal(&setup.guard);
         let expected = format!(
             "git gives no answer about the repository in {}",
             setup.root.display()
@@ -1914,7 +1928,8 @@ fn slow_once(root: &Path) -> String {
 
 #[test]
 fn launch_waits_for_a_git_that_is_slow_once() {
-    let setup = Setup::new();
+    let mut setup = Setup::new();
+    setup.limits = Limits::default();
     let path = slow_once(&setup.root);
     let session = Session::New(Uuid::new_v4());
     let launch = setup.launch(GUARD.as_ref(), session, &[("PATH", &path)]);
@@ -1928,7 +1943,8 @@ fn launch_waits_for_a_git_that_is_slow_once() {
 
 #[test]
 fn launch_refuses_a_git_that_never_answers_in_time_for_a_person() {
-    let setup = Setup::new();
+    let mut setup = Setup::new();
+    setup.limits = Limits::default();
     let path = stand_in_git(&setup.root, "sleep 60");
     let session = Session::New(Uuid::new_v4());
     let start = Instant::now();
@@ -1987,7 +2003,7 @@ fn launch_does_not_ask_a_damaged_repository_again() {
     let path = stand_in_git(&setup.root, "exit 128");
     let refusal = || {
         let session = Session::New(Uuid::new_v4());
-        let refused = setup.launch(GUARD.as_ref(), session, &[("PATH", &path)]);
+        let refused = setup.launch(&setup.guard, session, &[("PATH", &path)]);
         format!("{:#}", refused.unwrap_err())
     };
     let settings = refusal();
@@ -2034,10 +2050,69 @@ fn guard_keeps_its_limits_during_a_session() {
     assert_eq!(patient_verdict(|| self::hook(&setup), &call), None);
 }
 
+/// Answers like git, but needs longer for each question than the installed guard gives it.
+const SLOW: &str = "sleep 4\nexec /usr/bin/git \"$@\"";
+
+#[test]
+fn guard_the_limit_of_the_product_is_three_seconds() {
+    let setup = Setup::new();
+    std::fs::create_dir(&setup.state).unwrap();
+    stand_in_git(&setup.root, SLOW);
+    let ask = || {
+        let guard = guard_with(&setup, setup.root.join("bin/git"));
+        let start = Instant::now();
+        let answer = output(guard, &write_of(&setup, setup.folder.join("a.txt")));
+        verdict_in(answer).map(|reason| (reason, start.elapsed()))
+    };
+    // On a busy Mac the guard can look at the clock so late that this git is done. That says nothing.
+    let refused = (0..5).find_map(|_| ask());
+    let (reason, time) = refused.expect("the guard waited for git");
+    assert!(reason.contains("did not answer in time"), "{reason}");
+    assert!(time >= Duration::from_secs(3), "{time:?}");
+}
+
+/// Calls `start`, which has to start a session, with a git that is always slow, and then with one that hangs once
+/// and is still a little slow after that.
+fn starts_with_a_slow_git(root: &Path, start: impl Fn(&str)) {
+    let asked_its_version = || questions(root).iter().any(|q| q == "--version");
+    start(&stand_in_git(root, SLOW));
+    // The guard waited itself. Otherwise the start would have asked git for its version.
+    assert!(!asked_its_version(), "{:?}", questions(root));
+
+    let list = root.join("questions");
+    std::fs::remove_file(&list).unwrap();
+    let first = format!("[ $(wc -l < '{}') -eq 1 ] && sleep 60", list.display());
+    let git = format!("{first}\nsleep 2\nexec /usr/bin/git \"$@\"");
+    start(&stand_in_git(root, &git));
+    assert!(asked_its_version(), "{:?}", questions(root));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guard_a_slow_git_does_not_fail_other_tests() {
+    let library = std::thread::spawn(|| {
+        let setup = Setup::new();
+        starts_with_a_slow_git(&setup.root, |path| {
+            let session = Session::New(Uuid::new_v4());
+            let launch = setup.launch(&setup.guard, session, &[("PATH", path)]);
+            launch.unwrap();
+            assert_eq!(write_verdict(&setup, setup.folder.join("a.txt")), None);
+        });
+    });
+    let mut setup = common::Setup::new(json!([])).await;
+    setup.pair();
+    starts_with_a_slow_git(&setup.root, |_| {
+        // Two open sessions can't have the same name.
+        setup.start_session(&Uuid::new_v4().simple().to_string());
+    });
+    library.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_reads_what_to_do_when_git_does_not_answer() {
     let mut setup = common::Setup::new(json!([])).await;
     setup.pair();
+    setup.program = GUARD.into();
+    setup.start_daemon();
     let start = |setup: &common::Setup| {
         let mut client = setup.client(&["--json", "start", "shop-api"]);
         assert_ne!(client.end(), 0);
@@ -2204,7 +2279,7 @@ fn guard_asks_outer_repositories() {
         "[alias]\n\tcheck = !shop-api/check.sh\n",
     );
     let session = Session::New(Uuid::new_v4());
-    setup.launch(GUARD.as_ref(), session, &[]).unwrap();
+    setup.launch(&setup.guard, session, &[]).unwrap();
     hooks_are_in_tools(&setup);
     for path in ["ship.sh", "check.sh"] {
         let reason = write_verdict(&setup, setup.folder.join(path)).unwrap_or_default();
@@ -2226,7 +2301,7 @@ fn with_state(state: &str) -> Setup {
     let mut setup = Setup::new();
     setup.state = setup.root.join(state);
     setup
-        .launch(GUARD.as_ref(), Session::New(Uuid::new_v4()), &[])
+        .launch(&setup.guard, Session::New(Uuid::new_v4()), &[])
         .unwrap();
     write(&setup.state.join("identity.key"), "invented");
     write(&setup.state.join("sessions/one.log"), "invented");

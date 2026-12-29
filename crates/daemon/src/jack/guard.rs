@@ -15,7 +15,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -35,6 +35,31 @@ const TIME_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const ALL_GIT_TIME_LIMIT: Duration = Duration::from_secs(9);
 /// For one question to git, which normally answers in a few hundredths of a second.
 const GIT_TIME_LIMIT: Duration = Duration::from_secs(3);
+
+/// How long the guard waits, and a start for the guard's git. The installed program has no way to take others than [`Limits::default`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// For one question to git.
+    pub question: Duration,
+    /// For all questions to git together. It has to end before `call`.
+    pub all_questions: Duration,
+    /// For the whole check of a call.
+    pub call: Duration,
+    /// How long a start waits in all for a git that is too slow for the guard. `launch` uses it, not the guard.
+    pub before_a_start: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            question: GIT_TIME_LIMIT,
+            all_questions: ALL_GIT_TIME_LIMIT,
+            call: TIME_LIMIT,
+            before_a_start: launch::GIT_PATIENCE,
+        }
+    }
+}
+
 /// Part of the reason when git is the cause of a refusal.
 pub(super) const NO_ANSWER: &str = "git gives no answer";
 
@@ -115,15 +140,16 @@ pub fn command(program: &str, git: &str, state: &str) -> String {
     )
 }
 
-/// Reads one hook call from standard input and answers it. `state` is missing in the command of a session
-/// that an older version started.
-pub fn run(git: &Path, state: Option<&Path>) -> ExitCode {
+/// Reads one hook call from standard input, answers it and returns the exit code. `state` is missing in the
+/// command of a session that an older version started.
+pub fn run(git: &Path, state: Option<&Path>, limits: Limits) -> u8 {
     let git = Git {
         program: git,
-        deadline: Instant::now() + ALL_GIT_TIME_LIMIT,
+        limit: limits.question,
+        deadline: Instant::now() + limits.all_questions,
     };
-    std::thread::spawn(|| {
-        std::thread::sleep(TIME_LIMIT);
+    std::thread::spawn(move || {
+        std::thread::sleep(limits.call);
         // Not `eprintln!`: a panic here would end only this thread.
         let _ = writeln!(std::io::stderr(), "The check of this call took too long.");
         std::process::exit(REFUSED.into());
@@ -136,10 +162,10 @@ pub fn run(git: &Path, state: Option<&Path>) -> ExitCode {
     match answer.and_then(|()| {
         writeln!(std::io::stdout(), "{ALLOWED}").map_err(|e| format!("No answer possible: {e}."))
     }) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(reason) => {
             eprintln!("{reason}");
-            ExitCode::from(REFUSED)
+            REFUSED
         }
     }
 }
@@ -678,6 +704,8 @@ fn follow_git(dir: &Path, found: &mut Vec<Place>) -> std::io::Result<()> {
 
 struct Git<'a> {
     program: &'a Path,
+    /// For one question.
+    limit: Duration,
     /// When the last question has to be answered.
     deadline: Instant,
 }
@@ -700,7 +728,7 @@ impl Git<'_> {
         }
         command.env("GIT_TERMINAL_PROMPT", "0");
         let left = self.deadline.saturating_duration_since(Instant::now());
-        let output = launch::run(command, b"", GIT_TIME_LIMIT.min(left), Stdio::null())
+        let output = launch::run(command, b"", self.limit.min(left), Stdio::null())
             .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
         if output.status.success() {
             Ok(output.stdout)
@@ -1256,5 +1284,8 @@ mod tests {
         // A busy Mac is no reason to raise them: `launch` waits for git before a start.
         let limits = [GIT_TIME_LIMIT, ALL_GIT_TIME_LIMIT, TIME_LIMIT];
         assert_eq!(limits, [3, 9, 10].map(Duration::from_secs));
+        let used = Limits::default();
+        assert_eq!([used.question, used.all_questions, used.call], limits);
+        assert_eq!(used.before_a_start, Duration::from_secs(11));
     }
 }

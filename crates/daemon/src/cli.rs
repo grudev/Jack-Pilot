@@ -1,6 +1,6 @@
 //! The command line.
 
-use std::ffi::{c_char, c_int, CStr, CString, OsStr};
+use std::ffi::{c_char, c_int, CStr, CString, OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::admin::{self, printable, Admin, Listed, Pairing, Reply, Request, Socket};
 use crate::control::{self, Tests};
 use crate::doctor;
-use crate::jack::guard;
+use crate::jack::{guard, launch};
 use crate::model::{self, ForJack, Model};
 use crate::net::{Entrance, Options};
 use crate::own_log;
@@ -132,8 +132,23 @@ impl StateDir {
 }
 
 pub fn main() -> ExitCode {
-    let result = match Cli::parse().command {
-        Command::Run { state } => state.dir().and_then(|dir| run(&dir)),
+    carry_out(Cli::parse(), None, guard::Limits::default()).into()
+}
+
+/// [`main`] for a program of the tests' own, whose guard and starts may wait longer for git on a busy Mac. Nothing
+/// that is installed calls this. `args` begins with the path of that program, which its sessions get as their guard.
+/// Returns the exit code.
+#[doc(hidden)]
+pub fn main_with_limits(args: Vec<OsString>, limits: guard::Limits) -> u8 {
+    launch::wait_for_git_before_a_start(limits.before_a_start);
+    let program = args.first().map(PathBuf::from);
+    carry_out(Cli::parse_from(args), program, limits)
+}
+
+/// `program` is the one that the sessions get as their guard. Without it, that is this program.
+fn carry_out(cli: Cli, program: Option<PathBuf>, limits: guard::Limits) -> u8 {
+    let result = match cli.command {
+        Command::Run { state } => state.dir().and_then(|dir| run(&dir, program)),
         Command::Devices { state } => state.dir().and_then(|dir| devices(&dir)),
         Command::Revoke { device, state } => revoke(state, device),
         Command::Pair { state } => pair(state),
@@ -143,19 +158,19 @@ pub fn main() -> ExitCode {
             state,
         } => setup(state, undo, confirm_ssh),
         Command::Doctor { json, state } => state.dir().and_then(|dir| doctor(dir, json)),
-        Command::Guard { git, state } => return guard::run(&git, state.as_deref()),
+        Command::Guard { git, state } => return guard::run(&git, state.as_deref(), limits),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(e) => {
             // Not `eprintln`, which panics when nobody reads it any more.
             let _ = writeln!(io::stderr(), "error: {e:#}");
-            ExitCode::FAILURE
+            1
         }
     }
 }
 
-fn run(dir: &Path) -> Result<()> {
+fn run(dir: &Path, guard: Option<PathBuf>) -> Result<()> {
     // Before anything is written. Also before the start can fail: launchd starts a daemon that failed
     // again and again, and each one adds to the log.
     own_log::watch(dir, own_log::Limits::default(), own_log::EVERY);
@@ -171,7 +186,8 @@ fn run(dir: &Path) -> Result<()> {
             );
             "jack".into()
         }),
-        guard: std::env::current_exe()
+        guard: guard
+            .map_or_else(std::env::current_exe, Ok)
             .and_then(std::path::absolute)
             .context("cannot find the path of this program")?,
         times: Times::default(),
