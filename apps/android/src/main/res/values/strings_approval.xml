@@ -11,6 +11,7 @@
     <string name="approval_empty">Empty.</string>
     <string name="approval_reason">Jack’s reason</string>
     <string name="approval_marks">The blue signs show what can’t be seen: · a space, ⇥ a tab, ↵ a line break, and \\u{…} any other sign.</string>
+    <string name="approval_order">Shown from left to right, in the order of its characters.</string>
     <string name="approval_end">End of the request</string>
 
     <string name="approval_deny">Deny</string>
