@@ -1,5 +1,6 @@
 package dev.jackpilot.android.push
 
+import dev.jackpilot.android.R
 import dev.jackpilot.android.approval.permission
 import dev.jackpilot.android.notify.FakeTray
 import dev.jackpilot.android.notify.Mac
@@ -542,5 +543,16 @@ class PushOverTlsTest {
         rig.daemon.breakAll()
         phone.until("on") { phone.registration.isRegistered }
         assertNull(phone.registration.problem)
+    }
+
+    @Test
+    fun push_an_app_that_came_later_is_not_called_missing() {
+        val without = PushState(server, isOn = false, isRegistered = false, PushProblem.NoApp, PushApp(isThere = false))
+        assertEquals(R.string.push_no_app, without.words)
+        val since = without.copy(app = PushApp(isThere = true))
+        assertEquals(R.string.push_off, since.words)
+        assertFalse(since.isDone)
+        // What else went wrong stays, whatever is installed.
+        assertEquals(R.string.push_other_server, since.copy(problem = PushProblem.OtherServer).words)
     }
 }

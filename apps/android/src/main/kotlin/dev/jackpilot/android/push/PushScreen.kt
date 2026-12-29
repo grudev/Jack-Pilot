@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.LocalActivity
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -63,7 +64,22 @@ internal data class PushState(
     val isRegistered: Boolean,
     val problem: PushProblem?,
     val app: PushApp,
-)
+) {
+    /** The Mac can push to this phone. */
+    val isDone: Boolean get() = isOn && isRegistered && problem == null
+
+    /** What the last step says. */
+    @get:StringRes
+    val words: Int
+        get() = when {
+            // None could at the last try, and now one is there: step 1 says so.
+            problem == PushProblem.NoApp && app.isThere -> R.string.push_off
+            problem != null -> problem.text
+            !isOn -> R.string.push_off
+            isDone -> R.string.push_on
+            else -> R.string.push_waiting
+        }
+}
 
 /** The way to push, step by step. The app opens neither a shop nor a link by itself. */
 @Composable
@@ -171,13 +187,8 @@ private fun SwitchStep(
     onSwitchOn: () -> Unit,
     onSwitchOff: () -> Unit,
 ) = Step(5, R.string.push_switch_title) {
-    val isDone = state.isOn && state.isRegistered && state.problem == null
-    val words = when {
-        state.problem != null -> state.problem.text
-        !state.isOn -> R.string.push_off
-        isDone -> R.string.push_on
-        else -> R.string.push_waiting
-    }
+    val isDone = state.isDone
+    val words = state.words
     Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) { Check(isDone, words, words) }
     if (!isDone) {
         val label = if (state.isOn) R.string.push_try_again else R.string.push_switch_on

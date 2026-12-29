@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="push_title">Push</string>
-    <string name="push_intro">With push, this phone hears that Jack is done or needs you also while Android has stopped Jack Pilot. The messages are encrypted and go through the server that belongs to your Mac. Another app, ntfy, receives them on this phone.</string>
+    <string name="push_intro">With push, this phone also hears about a session while the app isn’t connected: that Jack is done or hit a problem and, with a Jack that has --bridge-fd, that Jack has a question. The messages are encrypted and go through the server that belongs to your Mac. Another app, ntfy, receives them on this phone.</string>
     <string name="push_no_server">Your Mac has no push server that it can use.</string>
 
     <string name="push_step">%1$d. %2$s</string>
