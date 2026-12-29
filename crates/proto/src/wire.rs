@@ -12,7 +12,7 @@
 //!
 //! **Control**, for everything that is not inside one session:
 //! 1. client: [`ControlHello`];
-//! 2. daemon: [`ControlLink::Ready`];
+//! 2. daemon: [`ControlLink::Ready`]. Its `push` says whether the daemon has a push server;
 //! 3. daemon: [`ControlEvent::Addresses`], then a [`ControlEvent::DevicePaired`] for each device that was
 //!    paired after this one and not long ago, and then each [`ControlEvent::Attention`] that the client
 //!    missed, if its hello named the last one it has;
@@ -20,6 +20,11 @@
 //!    that has the same `id`, not always in order. A [`ControlEvent`] can come at any time. To
 //!    [`ControlEvent::TestMessage`] and [`ControlEvent::TestNotification`] the client answers with
 //!    the request [`ControlOp::ConfirmTest`], once it has shown them.
+//!
+//! **Push**, for a client that isn't connected: the daemon sends each new [`ControlEvent::Attention`] that is
+//! not `handled` also through the owner's ntfy server, to each device that gave it an address with
+//! [`ControlOp::RegisterPush`]. A push can be missing, and nothing is ever answered through it. The facts are
+//! on the connection.
 //!
 //! **Session**, one for each session the client follows:
 //! 1. client: [`ClientFrame::Hello`];
@@ -120,6 +125,9 @@ pub mod error_code {
     /// when Jack could not be started, or was stopped because its first message did not come in time or
     /// is not the one that the daemon expects. Then there is no new session, a resumed one is as before,
     /// and `message` says why.
+    ///
+    /// Also for [`super::ControlOp::RegisterPush`] and [`super::ControlOp::UnregisterPush`] when the daemon has no
+    /// push server.
     pub const NOT_RUNNING: &str = "not_running";
     /// The session cannot do this now, for example because it is still stopping. Try again later.
     pub const BUSY: &str = "busy";
@@ -129,6 +137,8 @@ pub mod error_code {
     ///
     /// Also for a test that this device was not asked to confirm, or not any more.
     pub const NOT_PENDING: &str = "not_pending";
+    /// The push endpoint is not on the daemon's push server, or it is not a topic of ntfy. Nothing was stored.
+    pub const BAD_ENDPOINT: &str = "bad_endpoint";
 }
 
 /// Values of `by` that are not the name of a device. No device can take them: a device name never
@@ -329,6 +339,8 @@ impl Tagged for ControlRequest {
             "revoke_device",
             "list_audit",
             "confirm_test",
+            "register_push",
+            "unregister_push",
         ],
     )];
 }
@@ -381,6 +393,30 @@ pub enum ControlOp {
         /// The `id` of the event. The `id` of the request is its own, as in every request.
         test: String,
     },
+    /// Where to push events for this device. It takes the place of an earlier one. Only if [`ControlLink::Ready`]
+    /// has `push`, and only an endpoint on the server that is named there.
+    RegisterPush(PushSubscription),
+    /// Forget where to push for this device. It is no error if there is nothing to forget.
+    UnregisterPush,
+}
+
+/// What UnifiedPush gives to an app, so that it can be woken. All of it is secret: whoever knows the endpoint can
+/// read and write the topic.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushSubscription {
+    /// The whole URL, with the topic.
+    pub endpoint: String,
+    /// The public key of the app for this subscription: base64url, without padding, of an uncompressed P-256 point.
+    pub public_key: String,
+    /// 16 bytes, encoded like the key.
+    pub auth_secret: String,
+}
+
+// Nothing of it gets into debug output.
+impl fmt::Debug for PushSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PushSubscription(..)")
+    }
 }
 
 /// Daemon to client, on a control connection. Each kind names its type in a field of its own, so an
@@ -414,6 +450,8 @@ impl Tagged for ControlMessage {
                 "revoked",
                 "audit",
                 "confirmed",
+                "push_registered",
+                "push_unregistered",
                 "error",
             ],
         ),
@@ -435,9 +473,24 @@ impl Tagged for ControlMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlLink {
     /// The answer to the hello.
-    Ready { proto: u8 },
+    Ready {
+        proto: u8,
+        /// Absent if the daemon has no push server. Then a client asks nobody for a push address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push: Option<PushInfo>,
+    },
     /// See [`error_code`]. For a request that failed, the daemon sends [`ControlResult::Error`].
     Error { code: String, message: String },
+}
+
+/// The push server of the daemon, and whether this device can be reached through it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushInfo {
+    /// Scheme, host and port, such as `https://ntfy.example.internal`. The usual port is left out.
+    pub server: String,
+    /// The daemon has an address of this device on that server. If not, the client registers, also if it did
+    /// before: the daemon forgets a subscription that the server does not know any more.
+    pub registered: bool,
 }
 
 /// Something the daemon tells the client without being asked.
@@ -533,6 +586,10 @@ pub enum ControlResult {
     },
     /// The daemon has taken the [`ControlOp::ConfirmTest`].
     Confirmed,
+    /// The subscription is saved, and the next new event goes there too.
+    PushRegistered,
+    /// The daemon has no subscription of this device any more.
+    PushUnregistered,
     /// See [`error_code`].
     Error {
         code: String,
@@ -1127,7 +1184,10 @@ mod tests {
         let json = r#"{"type":"ready","proto":1,"result":5}"#;
         assert_eq!(
             serde_json::from_str::<Incoming<ControlMessage>>(json).unwrap(),
-            Incoming::Known(ControlMessage::Link(ControlLink::Ready { proto: 1 }))
+            Incoming::Known(ControlMessage::Link(ControlLink::Ready {
+                proto: 1,
+                push: None
+            }))
         );
     }
 

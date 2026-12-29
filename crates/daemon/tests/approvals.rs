@@ -8,7 +8,7 @@ use std::slice::from_ref;
 
 use common::phone::{accepted, choice, is_request, reply, Phone};
 use common::*;
-use jack_pilot_proto::wire::{ClientFrame, ControlOp, Tagged};
+use jack_pilot_proto::wire::{ClientFrame, ControlOp, PushSubscription, Tagged};
 use jack_pilot_proto::{Fingerprint, Identity};
 use serde_json::{json, Value};
 
@@ -324,6 +324,12 @@ fn every_message(session: &str, request: &Value, device: Fingerprint) -> (Vec<Va
         },
         ControlOp::StopSession { session: session() },
         ControlOp::ResumeSession { session: session() },
+        ControlOp::RegisterPush(PushSubscription {
+            endpoint: RULES.into(),
+            public_key: RULES.into(),
+            auth_secret: RULES.into(),
+        }),
+        ControlOp::UnregisterPush,
     ];
     // Whoever adds a type here has to add it above too, or the count is wrong.
     for frame in &frames {
@@ -346,7 +352,9 @@ fn every_message(session: &str, request: &Value, device: Fingerprint) -> (Vec<Va
             | ControlOp::ListDevices
             | ControlOp::RevokeDevice { .. }
             | ControlOp::ListAudit { .. }
-            | ControlOp::ConfirmTest { .. } => {}
+            | ControlOp::ConfirmTest { .. }
+            | ControlOp::RegisterPush(_)
+            | ControlOp::UnregisterPush => {}
         }
     }
     let with_rules = |message: Value| {

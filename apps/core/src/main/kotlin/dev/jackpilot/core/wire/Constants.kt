@@ -32,6 +32,9 @@ object ErrorCode {
 
     /** Show it as "already answered", not as a failure. */
     const val NOT_PENDING = "not_pending"
+
+    /** The push endpoint is not on the daemon's push server, or it is not a topic of ntfy. */
+    const val BAD_ENDPOINT = "bad_endpoint"
 }
 
 /** Values of `by` that are not the name of a device. No device name starts with `@`. */

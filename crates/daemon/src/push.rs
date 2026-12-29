@@ -4,6 +4,9 @@
 //! to the origin the owner configured. The endpoint comes from a phone, and all that is taken from it
 //! is the name of a topic; the address to connect to is always the configured one.
 //!
+//! [`Push`] sends each new event of `events.rs` to every device that gave an address. A session never waits for
+//! it: each device has a task of its own, which looks for the next event when it is done with the last one.
+//!
 //! Three things here are secret: the access token, the subscription's auth secret, and the endpoint,
 //! because whoever knows a topic's name can read or write it. None of them gets into an error, and
 //! [`Server`] and [`Subscription`] have no `Debug`.
@@ -18,12 +21,14 @@
 //! # }
 //! ```
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::pending;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -35,6 +40,8 @@ use hyper::client::conn::http1;
 use hyper::header::{HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use jack_pilot_proto::wire::{Attention, ControlEvent, ControlMessage, PushInfo, PushSubscription};
+use jack_pilot_proto::Fingerprint;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, NONCE_LEN};
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
 use ring::hkdf::{KeyType, Prk, Salt, HKDF_SHA256};
@@ -42,10 +49,19 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{CertificateError, ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 use tokio_rustls::TlsConnector;
+
+use crate::admin::printable;
+use crate::control::encode;
+use crate::devices::Devices;
+use crate::events::{Events, Follower};
+use crate::session::note;
+use crate::state::{PushConfig, State};
 
 /// For everything together: name lookup, connection, TLS and the answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,6 +79,16 @@ const SECRET_LEN: usize = 16;
 const HEADER_LEN: usize = SECRET_LEN + 4 + 1 + PUBLIC_KEY_LEN;
 /// Largest payload: what is left after the header, the byte that ends the record and the tag.
 pub const MAX_PAYLOAD: usize = MAX_MESSAGE - HEADER_LEN - 1 - 16;
+
+/// Every event gets this long, so that the length doesn't tell the server which kind it is. More than any event
+/// has: a session name is at most 32 characters.
+const EVENT_LEN: usize = 1024;
+/// How long to wait before each further try of the same event.
+const WAITS: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(25),
+];
 
 /// Why a push was not delivered to the server. None of these says which phone it was for.
 #[derive(Debug)]
@@ -196,6 +222,18 @@ impl Server {
         })
     }
 
+    /// [`Server::new`] for the daemon, which refuses `http` where others could read along.
+    pub(crate) fn configured(config: &PushConfig, token: &str) -> Result<Self> {
+        let server = Self::new(&config.server, token, config.ca_file.as_deref())?;
+        ensure!(
+            server.origin.https || server.origin.host.is_loopback() || config.plain_http,
+            "the address of the ntfy server is http, and not a loopback address like 127.0.0.1. The access \
+             token and the topics would cross the network in the clear. Use https. Only for a network that \
+             encrypts by itself, write \"plain_http\": true into the part `push` of config.json by hand"
+        );
+        Ok(server)
+    }
+
     /// Encrypts `payload` for one phone and posts it, once. `Ok` means that the server took it, not
     /// that the phone got it.
     pub async fn send(&self, to: &Subscription, payload: &[u8]) -> Result<(), PushError> {
@@ -213,6 +251,20 @@ impl Server {
             status @ 300..=399 => Err(PushError::Redirect(status)),
             status => Err(PushError::Status(status)),
         }
+    }
+
+    /// What a device sent, in the one form that is stored, if it can be used with this server.
+    fn check(&self, to: &PushSubscription) -> Result<PushSubscription, PushError> {
+        let topic = self.topic(&to.endpoint).map_err(PushError::Endpoint)?;
+        // This also finds a key that is not on the curve.
+        encrypt(
+            &Subscription::new("", &to.public_key, &to.auth_secret)?,
+            b"",
+        )?;
+        Ok(PushSubscription {
+            endpoint: format!("{}/{topic}?up=1", self.origin.url()),
+            ..to.clone()
+        })
     }
 
     /// The topic in an endpoint, if the endpoint is exactly what ntfy's app makes for our server:
@@ -336,6 +388,12 @@ impl Origin {
         Ok((Self { https, host, port }, path))
     }
 
+    /// The usual port is left out.
+    fn url(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        format!("{scheme}://{}", self.authority())
+    }
+
     /// For the `Host` header.
     fn authority(&self) -> String {
         let host = match &self.host {
@@ -350,6 +408,14 @@ impl Origin {
 }
 
 impl Host {
+    /// Only an address: a name like `localhost` can lead anywhere.
+    fn is_loopback(&self) -> bool {
+        match self {
+            Self::Name(name) => name.parse().is_ok_and(|addr: Ipv4Addr| addr.is_loopback()),
+            Self::V6(addr) => addr.is_loopback(),
+        }
+    }
+
     fn server_name(&self) -> Result<ServerName<'static>> {
         match self {
             Self::Name(name) => ServerName::try_from(name.clone())
@@ -479,6 +545,250 @@ fn expand<const N: usize>(prk: &Prk, info: &[&[u8]]) -> Result<[u8; N], ring::er
     Ok(out)
 }
 
+/// Sends the events to the devices that gave an address. A cheap handle.
+///
+/// A push can be missing: the phone gets the facts from its connection.
+#[derive(Clone)]
+pub(crate) struct Push(Arc<Shared>);
+
+struct Shared {
+    server: Server,
+    devices: Devices,
+    events: Events,
+    waits: &'static [Duration],
+    /// The devices that have a task.
+    followed: Mutex<HashSet<Fingerprint>>,
+}
+
+impl Push {
+    /// `None` if there is no push server, or if its settings can't be used: then a line in the log says why. The
+    /// daemon does all else without it. It sends what happens from now on, and nothing older.
+    pub fn open(state: &State) -> Option<Self> {
+        let server = state.config().push().and_then(|config| {
+            let Some(config) = config else {
+                return Ok(None);
+            };
+            Server::configured(&config, &state.push_token()?).map(Some)
+        });
+        match server {
+            Ok(server) => Some(Self::start(server?, state.devices(), state.events(), WAITS)),
+            Err(e) => {
+                note(&printable(&format!("push is off: {e:#}")));
+                None
+            }
+        }
+    }
+
+    fn start(server: Server, devices: Devices, events: Events, waits: &'static [Duration]) -> Self {
+        let this = Self(Arc::new(Shared {
+            server,
+            devices,
+            events,
+            waits,
+            followed: Mutex::default(),
+        }));
+        for device in this.0.devices.list() {
+            if this.subscription(&device.fingerprint).is_some() {
+                this.follow(device.fingerprint);
+            }
+        }
+        this
+    }
+
+    /// What `ready` says to this device.
+    pub fn info(&self, device: &Fingerprint) -> PushInfo {
+        PushInfo {
+            server: self.0.server.origin.url(),
+            registered: self.subscription(device).is_some(),
+        }
+    }
+
+    /// See [`Server::check`].
+    pub fn check(&self, to: &PushSubscription) -> Result<PushSubscription, PushError> {
+        self.0.server.check(to)
+    }
+
+    /// Each event after this goes to the device too. `to` comes from [`Push::check`]. False if the device is not
+    /// paired any more. Waits for the disk.
+    pub fn register(&self, device: &Fingerprint, to: PushSubscription) -> Result<bool> {
+        let paired = self.0.devices.set_push(device, to)?;
+        if paired {
+            self.follow(*device);
+        }
+        Ok(paired)
+    }
+
+    /// `None` also for one that is not on the configured server, because the setting has changed since.
+    fn subscription(&self, device: &Fingerprint) -> Option<(PushSubscription, Subscription)> {
+        let stored = self.0.devices.get(device)?.push?;
+        self.0.server.topic(&stored.endpoint).ok()?;
+        let keys = (&stored.public_key, &stored.auth_secret);
+        let phone = Subscription::new(&stored.endpoint, keys.0, keys.1).ok()?;
+        Some((stored, phone))
+    }
+
+    fn followed(&self) -> MutexGuard<'_, HashSet<Fingerprint>> {
+        // No change here can panic halfway.
+        let lock = self.0.followed.lock();
+        lock.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn follow(&self, device: Fingerprint) {
+        if self.followed().insert(device) {
+            // Not in the task, which can begin later than the next event comes.
+            let events = self.0.events.follow(None);
+            tokio::spawn(self.clone().run(device, events));
+        }
+    }
+
+    /// Ends as soon as the device has no subscription, whatever is going on then.
+    async fn run(self, device: Fingerprint, mut events: Follower) {
+        let mut changed = self.0.devices.push_changed();
+        loop {
+            let gone = async {
+                while self.subscription(&device).is_some() {
+                    // The sender is in the list of devices, so it is never gone.
+                    let _ = changed.changed().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = gone => {}
+                never = self.send_all(&device, &mut events) => match never {},
+            }
+            // Under the lock, so that a new registration either is seen here or finds no task.
+            let mut followed = self.followed();
+            if self.subscription(&device).is_none() {
+                followed.remove(&device);
+                return;
+            }
+        }
+    }
+
+    /// One after the other, so there is never more than one request for a device.
+    async fn send_all(&self, device: &Fingerprint, events: &mut Follower) -> Infallible {
+        // Only what is new, or a server that is away for hours would fill the log.
+        let mut said = None;
+        loop {
+            let event = events.next_open().await;
+            let failed = self.deliver(device, &event, events).await.err();
+            let trouble = failed.as_ref().map(reason);
+            if trouble != said {
+                let to = self.name(device);
+                note(&match &trouble {
+                    Some(why) => format!("an event was not pushed to {to}: {why}"),
+                    None => format!("events are pushed to {to} again"),
+                });
+                said = trouble;
+            }
+        }
+    }
+
+    /// Sends one event, a few times if that can help. It ends early if somebody handles the event meanwhile.
+    async fn deliver(
+        &self,
+        device: &Fingerprint,
+        event: &Attention,
+        events: &Follower,
+    ) -> Result<(), PushError> {
+        let message = event_message(event);
+        let mut waits = self.0.waits.iter();
+        loop {
+            // Anew for each try: the device can have given another address.
+            let Some((stored, phone)) = self.subscription(device) else {
+                return pending().await; // `run` ends this.
+            };
+            let error = match self.0.server.send(&phone, &message).await {
+                Ok(()) => return Ok(()),
+                Err(PushError::Gone) => {
+                    self.forget(device, stored).await;
+                    continue;
+                }
+                Err(e) => e,
+            };
+            let Some(wait) = waits.next().filter(|_| can_pass(&error)) else {
+                return Err(error);
+            };
+            sleep(*wait).await;
+            if !events.is_open(event.id) {
+                return Err(error);
+            }
+        }
+    }
+
+    /// The server doesn't know this subscription any more. The phone hears of it when it connects.
+    async fn forget(&self, device: &Fingerprint, gone: PushSubscription) {
+        note(&format!(
+            "the ntfy server does not know the subscription of {} any more; it is forgotten until the device \
+             registers again",
+            self.name(device)
+        ));
+        let (devices, device) = (self.0.devices.clone(), *device);
+        let forget = move || {
+            if let Err(e) = devices.forget_push(&device, Some(&gone)) {
+                note(&printable(&format!("{e:#}")));
+            }
+        };
+        let _ = spawn_blocking(forget).await;
+    }
+
+    /// For the log.
+    fn name(&self, device: &Fingerprint) -> String {
+        let device = self.0.devices.get(device);
+        device.map_or("a device".into(), |d| printable(&d.name))
+    }
+}
+
+/// The event as a connection sends it, as long as every other one. JSON may have spaces at its end.
+fn event_message(event: &Attention) -> Vec<u8> {
+    let event = ControlMessage::Event(ControlEvent::Attention(event.clone()));
+    let mut message = encode(&event).into_bytes();
+    message.resize(message.len().max(EVENT_LEN), b' ');
+    message
+}
+
+/// Whether the same message can get through a little later.
+fn can_pass(error: &PushError) -> bool {
+    matches!(
+        error,
+        PushError::TimedOut
+            | PushError::Connection(_)
+            | PushError::RateLimited
+            | PushError::Status(500..)
+    )
+}
+
+/// The error for the log, without the server's address, which rustls names when the certificate is for another
+/// one.
+fn reason(error: &PushError) -> String {
+    let PushError::Connection(e) = error else {
+        return error.to_string();
+    };
+    let tls = e.get_ref().and_then(|e| e.downcast_ref());
+    let why = match tls {
+        Some(rustls::Error::InvalidCertificate(bad)) => match bad {
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
+                "its certificate is for another name".into()
+            }
+            CertificateError::UnknownIssuer => {
+                "its certificate is from an authority that is not trusted here".into()
+            }
+            CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
+                "its certificate has expired".into()
+            }
+            _ => "its certificate is not valid".into(),
+        },
+        Some(_) => "there is no TLS connection".into(),
+        None => e.to_string(),
+    };
+    format!("{error}: {why}")
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // No test uses all of it.
+#[path = "../tests/common/ntfy.rs"]
+mod ntfy;
+
 #[cfg(test)]
 mod tests {
     use std::io::{ErrorKind, Read, Write};
@@ -489,6 +799,10 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
+    use crate::devices::Device;
+    use crate::events::{Kind, Teller};
+    use crate::state::tests::private_tempdir;
+    use crate::state::Config;
 
     const TOKEN: &str = "tk_invented0token0for0tests";
     const TOPIC: &str = "upAbCdEf123456";
@@ -1056,6 +1370,204 @@ mod tests {
         assert!(server.authorization.is_sensitive());
     }
 
+    #[test]
+    fn push_the_stand_in_reads_the_example_of_rfc_8291() {
+        let of = |text: &str| B64.decode(text).unwrap();
+        let (key, auth) = (of(RFC_PHONE_KEY), of(RFC_AUTH));
+        let text = ntfy::open_with(&of(RFC_SHARED), &key, &auth, &of(RFC_MESSAGE));
+        assert_eq!(text, RFC_PAYLOAD);
+    }
+
+    #[test]
+    fn push_plain_http_only_for_loopback_or_by_hand() {
+        let open = |push: serde_json::Value| {
+            let config = serde_json::json!({ "version": 1, "push": push });
+            let config: Config = serde_json::from_value(config).unwrap();
+            Server::configured(&config.push()?.unwrap(), TOKEN).map(drop)
+        };
+        for good in [
+            "https://ntfy.example.internal",
+            "https://192.0.2.10:8443",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080/",
+            "http://127.1.2.3:8080",
+            "http://[::1]:8080",
+        ] {
+            let opened = open(serde_json::json!({ "server": good }));
+            opened.unwrap_or_else(|e| panic!("{good}: {e:#}"));
+        }
+        for bad in [
+            "http://192.0.2.10",
+            "http://10.77.0.1:8080",
+            "http://ntfy.example.internal",
+            // Names, or what other programs read as an address.
+            "http://localhost:8080",
+            "http://127.1:8080",
+            "http://127.0.0.1.:8080",
+            "http://127.0.0.1.example.internal",
+            "http://0.0.0.0:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+        ] {
+            for push in [
+                serde_json::json!({ "server": bad }),
+                serde_json::json!({ "server": bad, "plain_http": false }),
+            ] {
+                let error = format!("{:#}", open(push).unwrap_err());
+                assert!(error.contains("in the clear"), "{error}");
+                assert!(error.contains("\"plain_http\": true"), "{error}");
+                assert!(!error.contains(bad), "{error}");
+            }
+            open(serde_json::json!({ "server": bad, "plain_http": true })).unwrap();
+        }
+    }
+
+    const PHONE: Fingerprint = Fingerprint([3; 32]);
+    /// Three tries in all.
+    const SHORT: &[Duration] = &[Duration::from_millis(5), Duration::from_millis(20)];
+
+    /// One paired device that gave an address on a pretend ntfy, and who tells of a session.
+    fn pushing(dir: &Path) -> (State, ntfy::Ntfy, ntfy::Keys, Push, Teller) {
+        let state = crate::state::tests::open(dir).unwrap();
+        let device = Device::new(PHONE, "My Android".into(), "alex".into());
+        state.devices().add(device).unwrap();
+        let (ntfy, keys) = (ntfy::Ntfy::open(), ntfy::Keys::new());
+        let server = server(&ntfy.origin());
+        let push = Push::start(server, state.devices(), state.events(), SHORT);
+        let to = push.check(&subscription(&ntfy, &keys)).unwrap();
+        assert!(push.register(&PHONE, to).unwrap());
+        let teller = teller(&state);
+        (state, ntfy, keys, push, teller)
+    }
+
+    fn subscription(ntfy: &ntfy::Ntfy, keys: &ntfy::Keys) -> PushSubscription {
+        PushSubscription {
+            endpoint: ntfy.endpoint(),
+            public_key: keys.public.clone(),
+            auth_secret: keys.auth.clone(),
+        }
+    }
+
+    fn teller(state: &State) -> Teller {
+        Teller {
+            events: state.events(),
+            session: uuid::Uuid::nil(),
+            name: Arc::new(|| "login-fix".into()),
+        }
+    }
+
+    /// The message to open that each push names.
+    fn seqs(keys: &ntfy::Keys, pushes: &[ntfy::Request]) -> Vec<u64> {
+        let seq = |push| keys.event(push).0["seq"].as_u64().unwrap();
+        pushes.iter().map(seq).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_after_a_few_tries_only_this_event_is_given_up() {
+        let dir = private_tempdir();
+        let (_state, ntfy, keys, push, teller) = pushing(dir.path());
+        let mut expected = Vec::new();
+        let status = |status| vec![ntfy::Answer::Status(status); 3];
+        let broken = vec![ntfy::Answer::Raw("hello\r\n\r\n".into()); 3];
+        // These can pass.
+        for (seq, answers) in (1..).zip([status(507), status(429), status(500), broken]) {
+            ntfy.next(answers);
+            teller.tell(Kind::Done, seq, None);
+            expected.extend([seq; 3]);
+            ntfy.until(expected.len());
+        }
+        // And these can't.
+        let moved = "HTTP/1.1 307 x\r\nLocation: /\r\nContent-Length: 0\r\n\r\n";
+        let moved = ntfy::Answer::Raw(moved.into());
+        let once = [401, 403, 400, 413].map(ntfy::Answer::Status);
+        for (seq, answer) in (5..).zip(once.into_iter().chain([moved])) {
+            ntfy.next([answer]);
+            teller.tell(Kind::Done, seq, None);
+            expected.push(seq);
+            ntfy.until(expected.len());
+        }
+        teller.tell(Kind::Done, 10, None);
+        expected.push(10);
+        assert_eq!(seqs(&keys, &ntfy.until(expected.len())), expected);
+        assert!(push.info(&PHONE).registered);
+        assert_eq!(ntfy.most_open(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_what_is_handled_or_too_old_before_its_turn_is_not_sent() {
+        let dir = private_tempdir();
+        let (_state, ntfy, keys, _push, teller) = pushing(dir.path());
+        // Handled between two tries.
+        ntfy.next([ntfy::Answer::Held(500), ntfy::Answer::Held(200)]);
+        teller.tell(Kind::Question, 1, Some("first"));
+        ntfy.until(1);
+        teller.closed("first");
+        teller.tell(Kind::Done, 2, None);
+        ntfy.release();
+        assert_eq!(seqs(&keys, &ntfy.until(2)), [1, 2]);
+
+        // Handled while another one is on its way, and more than are kept.
+        ntfy.hold_again();
+        ntfy.next([ntfy::Answer::Held(200)]);
+        teller.tell(Kind::Done, 3, None);
+        ntfy.until(3);
+        teller.tell(Kind::Question, 4, Some("second"));
+        teller.closed("second");
+        for seq in 5..=120 {
+            teller.tell(Kind::Done, seq, None);
+        }
+        ntfy.release();
+        let expected: Vec<_> = (1..=3).chain(21..=120).collect();
+        assert_eq!(seqs(&keys, &ntfy.until(expected.len())), expected);
+        assert_eq!(ntfy.most_open(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_what_is_on_its_way_ends_with_the_address() {
+        for revoked in [false, true] {
+            let dir = private_tempdir();
+            let state = crate::state::tests::open(dir.path()).unwrap();
+            let device = Device::new(PHONE, "My Android".into(), "alex".into());
+            state.devices().add(device).unwrap();
+            let (ntfy, keys) = (ntfy::Ntfy::open(), ntfy::Keys::new());
+            ntfy.always(ntfy::Answer::Held(200));
+            // It would wait for longer than the test does.
+            let mut server = server(&ntfy.origin());
+            server.timeout = Duration::from_secs(3600);
+            let push = Push::start(server, state.devices(), state.events(), SHORT);
+            assert!(push.register(&PHONE, subscription(&ntfy, &keys)).unwrap());
+            teller(&state).tell(Kind::Done, 1, None);
+            ntfy.until(1);
+            if revoked {
+                assert!(state.devices().remove(&PHONE).unwrap());
+            } else {
+                state.devices().forget_push(&PHONE, None).unwrap();
+            }
+            ntfy.until_cut(1);
+        }
+    }
+
+    #[test]
+    fn push_every_event_has_the_same_length() {
+        let event = |name: &str, kind: &str| Attention {
+            id: 1 << 53,
+            session: uuid::Uuid::nil().to_string(),
+            name: name.into(),
+            kind: kind.into(),
+            ts: 1 << 53,
+            seq: 1 << 53,
+            handled: false,
+        };
+        // The longest names: four bytes for each character, or two after escaping.
+        for name in ["x", &"\u{1f600}".repeat(32), &"\"".repeat(32)] {
+            for kind in ["done", "problem", "question"] {
+                let (event, message) = (event(name, kind), event_message(&event(name, kind)));
+                assert_eq!(message.len(), EVENT_LEN);
+                let read: ControlMessage = serde_json::from_slice(&message).unwrap();
+                assert_eq!(read, ControlMessage::Event(ControlEvent::Attention(event)));
+            }
+        }
+    }
+
     /// A certificate authority of our own and a TLS server with a certificate from it.
     struct Tls {
         ca_pem: String,
@@ -1129,6 +1641,9 @@ mod tests {
                 result.unwrap();
                 assert!(got.starts_with(b"POST /up"));
             } else {
+                let why = reason(result.as_ref().unwrap_err());
+                assert!(why.contains("its certificate is"), "{why}");
+                assert!(!why.contains("127.0.0."), "{why}");
                 let Err(PushError::Connection(error)) = result else {
                     panic!("{result:?}");
                 };

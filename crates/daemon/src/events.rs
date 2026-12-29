@@ -327,7 +327,7 @@ impl Events {
     }
 }
 
-/// Reads the events for one connection.
+/// Reads the events for one connection, or for the pushes to one device.
 pub(crate) struct Follower {
     events: Events,
     shown: watch::Receiver<u64>,
@@ -350,6 +350,40 @@ impl Follower {
                 std::future::pending().await
             }
         }
+    }
+
+    /// For a push: waits for the next event that is not handled. One at a time and never one from before it began,
+    /// so that the caller gets each as it is when its turn comes, and one that was handled or dropped by then not
+    /// at all.
+    pub async fn next_open(&mut self) -> Attention {
+        loop {
+            if let Some(event) = self.read_open() {
+                return event;
+            }
+            if self.shown.changed().await.is_err() {
+                std::future::pending().await
+            }
+        }
+    }
+
+    fn read_open(&mut self) -> Option<Attention> {
+        let shown = *self.shown.borrow_and_update();
+        let list = self.events.list();
+        let is_new =
+            |kept: &&Kept| kept.change > self.seen && kept.change <= shown && !kept.event.handled;
+        let next = list.kept.iter().filter(is_new).min_by_key(|k| k.change);
+        let next = next.map(|kept| (kept.change, kept.event.clone()));
+        drop(list);
+        self.seen = next.as_ref().map_or(shown, |(change, _)| *change);
+        next.map(|(_, event)| event)
+    }
+
+    /// Whether this event is still kept, and nobody has handled it.
+    pub fn is_open(&self, id: u64) -> bool {
+        let list = self.events.list();
+        list.kept
+            .iter()
+            .any(|k| k.event.id == id && !k.event.handled)
     }
 
     fn read(&mut self) -> Vec<Attention> {

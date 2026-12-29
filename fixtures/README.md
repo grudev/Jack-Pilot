@@ -112,6 +112,24 @@ A client that comes back says in `last_event` of its `hello` which event it has:
 
 A client that does not know `attention` ignores it, like any unknown event.
 
+### Push
+
+A phone in a pocket has no connection. So the daemon can send each new `attention` through an ntfy server too, one that the owner of the Mac runs. The app gets an address there from an app that receives such messages (UnifiedPush), and gives it to the daemon.
+
+- **`push` in `ready`:** only on the control connection, and only if the Mac has a push server that it can use. `server` is its scheme, host and port, without the port if it is the usual one. `registered` says whether the daemon has an address of this device on that server. Without `push` there is nothing to register: both requests get the code `not_running`.
+- **`register_push`:** `endpoint` is the address, `public_key` and `auth_secret` are the keys of the subscription, both in base64url without padding. The reply is `push_registered`. A device has one address, and a new one takes the place of the one before.
+- **What the daemon accepts:** only an address on `server`, as ntfy makes them for UnifiedPush: `<server>/up` with 12 letters or digits, and `?up=1`. Any other gets the code `bad_endpoint`. Keys that cannot be used are a wrong field, code `bad_frame`. In both cases the address from before stays.
+- **`unregister_push`:** the daemon forgets the address. The reply is `push_unregistered`, also if there was none. Revoking a device forgets its address too.
+- **Secrets:** whoever has the address can send something to it, and whoever has the keys can read what is sent. The daemon shows them to no device, not in `list_devices` either, and an app keeps them out of its log.
+- **What is sent:** the `attention` as the control connection has it, with the same `id`, for all kinds. It is encrypted for the device with RFC 8291 (`aes128gcm`), so the ntfy server sees neither the name nor the kind. The JSON has spaces at its end that make each one 1024 bytes long, so that the length tells nothing.
+- **When:** also if the device is connected. The app compares the `id` and shows an event once. A question that was handled before its push was sent is not sent. That a question was handled later is not sent either: the control connection says it.
+- **Nothing old:** the daemon sends what happens after its start and after the registration. A turn that it finds lost at its start is new.
+- **A push can be missing:** the server can be away or refuse it. The daemon tries again a few times and then gives up this event. Pushes can also come late, twice or in another order. The control connection has the facts, so the app connects and says its `last_event`, whatever came by push. That is no reason to raise `last_event`: an event before it can be missing.
+- **A push carries no answer and no command**, in neither direction. An answer to a question goes over a connection to the daemon.
+- **When the address is dead:** if the server says that it doesn't know the address any more, the daemon forgets it, and `registered` is `false` in the next `ready`. The app looks at `registered` each time it connects, and registers again if it wants push.
+
+A daemon that does not know push sends no `push`, and answers both requests with `unknown_op`. An app that does not know it ignores the field.
+
 ### When another device was paired
 
 `device_paired` is a control event that makes each pairing visible on the other devices. The daemon sends it to every control connection of every other paired device, once the new device is saved. The new device itself does not get it.
@@ -173,7 +191,7 @@ These errors close the connection:
 - `no_such_session` on a session connection
 - `bad_frame` for the first message
 
-After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `no_such_device`, `not_running`, `busy` and `not_pending`.
+After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `no_such_device`, `not_running`, `bad_endpoint`, `busy` and `not_pending`.
 
 On the control connection, an error that belongs to a request is a reply with the `id` of that request. This includes `no_such_session`, which does not close a control connection. If the daemon could not read an `id`, it sends the connection's own error (`control_link.error.json`).
 
@@ -215,7 +233,8 @@ A newer app or daemon can send a type that the other side does not know. This mu
 | `no_such_project` | There is no project with this name. |
 | `no_such_session` | There is no session with this id. A session connection closes. |
 | `no_such_device` | No paired device has this fingerprint. |
-| `not_running` | The session exists, but Jack does not run in it. Also an answer to `start_session` and `resume_session`: see below. |
+| `not_running` | The session exists, but Jack does not run in it. Also an answer to `start_session` and `resume_session`: see below. For `register_push` and `unregister_push`: this Mac has no push server that it can use. |
+| `bad_endpoint` | The address in `register_push` is not one on the push server of this Mac. |
 | `busy` | The session or the daemon cannot do this now. Try again later. |
 | `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. For `confirm_test`: this device has no open test with that `id`. |
 

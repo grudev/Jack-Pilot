@@ -20,6 +20,7 @@ use jack_pilot_proto::identity::{check_private, create_private_dir, write_privat
 use jack_pilot_proto::Identity;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::audit::Audit;
 use crate::devices::{self, Devices};
@@ -34,6 +35,8 @@ pub const STATE_DIR: &str = ".jack-pilot";
 const CONFIG: &str = "config.json";
 /// When the logs of old sessions were last looked through.
 pub(crate) const CLEANING: &str = "cleaning.json";
+/// The access token for the ntfy server. It is not in `config.json`, which people open and copy.
+const PUSH_TOKEN: &str = "push-token";
 const IDENTITY: [&str; 2] = ["identity.key", "identity.crt"];
 pub(crate) const TMUTIL: &str = "/usr/bin/tmutil";
 
@@ -61,6 +64,25 @@ pub struct Config {
     /// In millions of bytes, for the logs of all sessions together. Above it, those of ended sessions are
     /// deleted earlier, the oldest first. 0 is refused here too.
     pub keep_logs_mb: u64,
+    /// Read it with [`Config::push`]. Kept as it is in the file, because a mistake in it only switches push off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push: Option<Value>,
+}
+
+/// The owner's ntfy server, through which events also go to a phone that isn't connected.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushConfig {
+    /// Scheme, host and port, such as `https://ntfy.example.internal`.
+    pub server: String,
+    /// PEM file with the authority that signed the server's certificate. Without it, those that this machine
+    /// trusts count.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// Allows `http` to another machine too. Only a person writes this, by hand: the token and the topics then
+    /// cross the network in the clear, unless that network encrypts by itself.
+    #[serde(default)]
+    pub plain_http: bool,
 }
 
 /// Where to listen. The two lists work together, and either may name what is not there yet.
@@ -119,11 +141,30 @@ impl Default for Config {
             projects: Vec::new(),
             keep_logs_days: 30,
             keep_logs_mb: 1000,
+            push: None,
         }
     }
 }
 
 impl Config {
+    /// The push server. `None` if there is none.
+    pub fn push(&self) -> Result<Option<PushConfig>> {
+        let Some(push) = &self.push else {
+            return Ok(None);
+        };
+        // serde_json's own message can quote the address, or a token that somebody wrote here.
+        let push: Option<PushConfig> = PushConfig::deserialize(push).ok();
+        let push = push.context(
+            "the part `push` of config.json needs a `server`, and may have a `ca_file` and `plain_http`, and \
+             nothing else",
+        )?;
+        ensure!(
+            push.ca_file.as_ref().is_none_or(|file| file.is_absolute()),
+            "the `ca_file` in the part `push` of config.json is not an absolute path"
+        );
+        Ok(Some(push))
+    }
+
     fn check(&self) -> Result<()> {
         self.listen.check()?;
         ensure!(self.port != 0 && self.pair_port != 0, "a port is 0");
@@ -244,6 +285,17 @@ impl State {
 
     pub(crate) fn events(&self) -> Events {
         self.events.clone()
+    }
+
+    /// The access token for the ntfy server. An error names the file and nothing that is in it.
+    pub(crate) fn push_token(&self) -> Result<String> {
+        let mut file = self.folder.open_to_read(PUSH_TOKEN)?;
+        let mut token = String::new();
+        file.read_to_string(&mut token).with_context(|| {
+            format!("cannot read {}", self.folder.path_of(PUSH_TOKEN).display())
+        })?;
+        // An editor adds a line break.
+        Ok(token.trim_end().into())
     }
 }
 

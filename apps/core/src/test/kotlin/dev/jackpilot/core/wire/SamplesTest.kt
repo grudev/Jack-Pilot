@@ -142,6 +142,13 @@ class SamplesTest {
             ControlHello(PROTO, "My Android", lastEvent = 1_700_000_000_041),
     )
 
+    private val registerPush = ControlOp.RegisterPush(
+        endpoint = "https://ntfy.example.internal/upAbCdEf123456?up=1",
+        // The byte that begins an uncompressed point, and then one byte again and again. It is on no curve.
+        publicKey = Base64Url.encode(byteArrayOf(4) + ByteArray(64) { 5 }),
+        authSecret = Base64Url.encode(ByteArray(16) { 6 }),
+    )
+
     private val controlRequests: Samples<ControlRequest> = mapOf(
         "control_request.list_projects.json" to request(1, ControlOp.ListProjects),
         "control_request.list_sessions.json" to request(2, ControlOp.ListSessions),
@@ -159,6 +166,8 @@ class SamplesTest {
             request(13, ControlOp.ListAudit(before = 300, limit = 20)),
         "control_request.list_audit.newest.json" to request(14, ControlOp.ListAudit()),
         "control_request.confirm_test.json" to request(15, ControlOp.ConfirmTest("t-0001")),
+        "control_request.register_push.json" to request(16, registerPush),
+        "control_request.unregister_push.json" to request(17, ControlOp.UnregisterPush),
         "control_request.unknown.json" to
             unknown("""{"id": 8, "op": "from_the_future", "detail": "example"}""", requestId = 8),
     )
@@ -167,6 +176,9 @@ class SamplesTest {
 
     private val controlMessages: Samples<ControlMessage> = mapOf(
         "control_link.ready.json" to Known(ControlLink.Ready(PROTO)),
+        "control_link.ready.push.json" to Known(
+            ControlLink.Ready(PROTO, PushInfo("https://ntfy.example.internal", registered = true)),
+        ),
         "control_link.error.json" to
             Known(ControlLink.Error(ErrorCode.PROTO_MISMATCH, "This daemon speaks version 1.")),
         "control_link.unknown.json" to futureType,
@@ -188,6 +200,15 @@ class SamplesTest {
             ),
         ),
         "control_reply.confirmed.json" to reply(15, ControlResult.Confirmed),
+        "control_reply.push_registered.json" to reply(16, ControlResult.PushRegistered),
+        "control_reply.push_unregistered.json" to reply(17, ControlResult.PushUnregistered),
+        "control_reply.error.bad_endpoint.json" to reply(
+            18,
+            ControlResult.Error(
+                ErrorCode.BAD_ENDPOINT,
+                "The push endpoint is not on the configured ntfy server.",
+            ),
+        ),
         "control_reply.error.no_such_device.json" to
             reply(12, ControlResult.Error(ErrorCode.NO_SUCH_DEVICE, "There is no such device.")),
         "control_reply.error.json" to reply(
@@ -456,6 +477,29 @@ class SamplesTest {
             "control_reply.confirmed.json",
         )
         checkAll(messages, ControlMessage::decode)
+    }
+
+    @Test
+    fun push_messages_match_the_samples() {
+        fun <T> Samples<T>.of(vararg names: String): Samples<T> = names.associateWith { getValue(it) }
+        val requests = controlRequests.of(
+            "control_request.register_push.json",
+            "control_request.unregister_push.json",
+        )
+        checkAll(requests, ControlRequest::decode)
+        val messages = controlMessages.of(
+            "control_link.ready.json",
+            "control_link.ready.push.json",
+            "control_reply.push_registered.json",
+            "control_reply.push_unregistered.json",
+            "control_reply.error.bad_endpoint.json",
+        )
+        checkAll(messages, ControlMessage::decode)
+        // The endpoint and the keys are secret.
+        val shown = requests.values.toString()
+        for (secret in listOf("ntfy", "upAbCdEf", registerPush.publicKey, registerPush.authSecret)) {
+            assertEquals(false, secret in shown, shown)
+        }
     }
 
     @Test

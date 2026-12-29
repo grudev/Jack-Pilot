@@ -1,0 +1,8 @@
+{
+  "type": "ready",
+  "proto": 1,
+  "push": {
+    "server": "https://ntfy.example.internal",
+    "registered": true
+  }
+}

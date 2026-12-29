@@ -9,8 +9,8 @@ use jack_pilot_proto::wire::{
     attention_kind, drop_reason, dropped_type, error_code, resolved_by, AgentFrame, Attention,
     AuditDevice, AuditEntry, AuditSession, ClientFrame, ControlEvent, ControlHello, ControlLink,
     ControlMessage, ControlOp, ControlReply, ControlRequest, ControlResult, Decision, DeviceInfo,
-    Incoming, PairReply, PairRequest, PendingRequest, PermissionRequest, PilotMessage, Question,
-    QuestionOption, QuestionRequest, SessionInfo, Tagged,
+    Incoming, PairReply, PairRequest, PendingRequest, PermissionRequest, PilotMessage, PushInfo,
+    PushSubscription, Question, QuestionOption, QuestionRequest, SessionInfo, Tagged,
 };
 use jack_pilot_proto::{Fingerprint, PairingCode, PROTO};
 use serde::de::DeserializeOwned;
@@ -19,6 +19,10 @@ use serde_json::{json, Value};
 use Incoming::{Known, Unknown};
 
 type Samples<T> = Vec<(&'static str, T)>;
+
+/// The byte that begins an uncompressed point, and then one byte again and again. It is on no curve.
+const PUSH_KEY: &str =
+    "BAUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU";
 
 fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
@@ -315,6 +319,21 @@ fn control_requests() -> Samples<Incoming<ControlRequest>> {
             ),
         ),
         (
+            "control_request.register_push.json",
+            request(
+                16,
+                ControlOp::RegisterPush(PushSubscription {
+                    endpoint: "https://ntfy.example.internal/upAbCdEf123456?up=1".into(),
+                    public_key: PUSH_KEY.into(),
+                    auth_secret: "BgYGBgYGBgYGBgYGBgYGBg".into(),
+                }),
+            ),
+        ),
+        (
+            "control_request.unregister_push.json",
+            request(17, ControlOp::UnregisterPush),
+        ),
+        (
             "control_request.unknown.json",
             unknown(json!({"id": 8, "op": "from_the_future", "detail": "example"})),
         ),
@@ -328,7 +347,20 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
     vec![
         (
             "control_link.ready.json",
-            link(ControlLink::Ready { proto: PROTO }),
+            link(ControlLink::Ready {
+                proto: PROTO,
+                push: None,
+            }),
+        ),
+        (
+            "control_link.ready.push.json",
+            link(ControlLink::Ready {
+                proto: PROTO,
+                push: Some(PushInfo {
+                    server: "https://ntfy.example.internal".into(),
+                    registered: true,
+                }),
+            }),
         ),
         (
             "control_link.error.json",
@@ -406,6 +438,24 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
         (
             "control_reply.confirmed.json",
             reply(15, ControlResult::Confirmed),
+        ),
+        (
+            "control_reply.push_registered.json",
+            reply(16, ControlResult::PushRegistered),
+        ),
+        (
+            "control_reply.push_unregistered.json",
+            reply(17, ControlResult::PushUnregistered),
+        ),
+        (
+            "control_reply.error.bad_endpoint.json",
+            reply(
+                18,
+                ControlResult::Error {
+                    code: error_code::BAD_ENDPOINT.into(),
+                    message: "The push endpoint is not on the configured ntfy server.".into(),
+                },
+            ),
         ),
         (
             "control_reply.error.no_such_device.json",
@@ -908,6 +958,34 @@ fn test_messages_match_the_samples() {
 }
 
 #[test]
+fn push_messages_match_the_samples() {
+    let requests = control_requests();
+    for wanted in [
+        "control_request.register_push.json",
+        "control_request.unregister_push.json",
+    ] {
+        let (file, request) = requests.iter().find(|(file, _)| *file == wanted).unwrap();
+        check(file, request);
+        // The endpoint and the keys are secret.
+        let shown = format!("{request:?}");
+        for secret in ["ntfy", "upAbCdEf", PUSH_KEY, "BgYG"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+    let messages = control_messages();
+    for wanted in [
+        "control_link.ready.json",
+        "control_link.ready.push.json",
+        "control_reply.push_registered.json",
+        "control_reply.push_unregistered.json",
+        "control_reply.error.bad_endpoint.json",
+    ] {
+        let (file, message) = messages.iter().find(|(file, _)| *file == wanted).unwrap();
+        check(file, message);
+    }
+}
+
+#[test]
 fn attention_messages_match_the_samples() {
     let hellos = control_hellos();
     let wanted = "control_hello.hello.last_event.json";
@@ -992,6 +1070,8 @@ variants!(ControlOp, control_op, CONTROL_OPS, {
     ControlOp::RevokeDevice { .. } => "revoke_device",
     ControlOp::ListAudit { .. } => "list_audit",
     ControlOp::ConfirmTest { .. } => "confirm_test",
+    ControlOp::RegisterPush(_) => "register_push",
+    ControlOp::UnregisterPush => "unregister_push",
 });
 variants!(ControlLink, control_link, CONTROL_LINKS, {
     ControlLink::Ready { .. } => "ready",
@@ -1008,6 +1088,8 @@ variants!(ControlResult, control_result, CONTROL_RESULTS, {
     ControlResult::Revoked => "revoked",
     ControlResult::Audit { .. } => "audit",
     ControlResult::Confirmed => "confirmed",
+    ControlResult::PushRegistered => "push_registered",
+    ControlResult::PushUnregistered => "push_unregistered",
     ControlResult::Error { .. } => "error",
 });
 variants!(ControlEvent, control_event, CONTROL_EVENTS, {

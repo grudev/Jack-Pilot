@@ -212,7 +212,7 @@ fn daemon() -> impl Fn(Connection) -> BoxFuture<'static, ()> + Clone + Send + Sy
     move |connection| {
         let (manager, dir) = (manager.clone(), dir.clone());
         Box::pin(async move {
-            handle(connection, manager, Tests::default()).await;
+            handle(connection, manager, Tests::default(), None).await;
             drop(dir);
         })
     }

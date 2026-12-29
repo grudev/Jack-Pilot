@@ -25,6 +25,7 @@ use crate::model::{self, ForJack, Model};
 use crate::net::{Entrance, Options};
 use crate::own_log;
 use crate::pair;
+use crate::push::Push;
 use crate::session::{Manager, Settings, Times};
 use crate::setup::{self, Place};
 use crate::state::State;
@@ -182,6 +183,8 @@ fn run(dir: &Path) -> Result<()> {
         // First, because without it no device could be cut off.
         let socket = Socket::bind(&state)?;
         let manager = Manager::open_with(settings, model, &state)?;
+        // Before the first event, which can be a turn that got lost when the last daemon was killed.
+        let push = Push::open(&state);
         // Before a phone can take one of the names.
         manager.recover();
         let events = state.events();
@@ -189,8 +192,10 @@ fn run(dir: &Path) -> Result<()> {
         manager.clean_logs(state.config());
         let tests = Tests::default();
         let for_devices = tests.clone();
-        let handler =
-            move |connection| control::handle(connection, manager.clone(), for_devices.clone());
+        let handler = move |connection| {
+            let (manager, tests) = (manager.clone(), for_devices.clone());
+            control::handle(connection, manager, tests, push.clone())
+        };
         let entrance = Entrance::open(&state, Options::new(state.config(), handler)).await?;
         let (live, listening) = (entrance.live(), entrance.listening());
         let admin = Admin::open(socket, &state, live, listening, tests)?;
