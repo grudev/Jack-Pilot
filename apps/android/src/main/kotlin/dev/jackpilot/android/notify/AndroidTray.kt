@@ -50,7 +50,7 @@ internal class AndroidTray(private val context: Context) : Tray {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(builder(note, note.publicTitle).build())
             .setContentIntent(open(note.tag, note.target))
-            .setAutoCancel(true)
+            .setAutoCancel(note.goesWithTap)
         note.text?.let {
             val text = words(it)
             builder.setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))

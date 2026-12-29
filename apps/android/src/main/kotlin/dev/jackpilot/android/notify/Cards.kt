@@ -17,6 +17,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -40,10 +41,12 @@ import dev.jackpilot.core.wire.ControlEvent
 @Composable
 internal fun MessageCard(notifier: Notifier) {
     val message = notifier.message ?: return
-    LaunchedEffect(message) {
+    // A sheet is a window of its own, over this card.
+    val isInFront = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(message, isInFront) {
         // The Mac is told only once it can be seen.
         withFrameNanos {}
-        notifier.messageShown(message)
+        notifier.messageShown(message, isInFront)
     }
     val note = Note.test(message.text)
     // It takes no touches beside the card.

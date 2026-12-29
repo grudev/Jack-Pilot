@@ -259,10 +259,7 @@ class ServiceRig : AutoCloseable {
                 life.onState(state)
             }
 
-            override fun onRuns(session: String, runs: Boolean) {
-                sessions.heard(session, runs)
-                life.decide()
-            }
+            override fun onRuns(session: String, runs: Boolean) = life.heard(session, runs)
 
             override fun onEvent(event: ControlEvent) = notifier.onEvent(event)
             override val lastEvent get() = notifier.lastEvent

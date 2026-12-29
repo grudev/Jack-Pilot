@@ -60,6 +60,7 @@ internal class Notifier(
     /** The test message that the app shows now. */
     var message by mutableStateOf<ControlEvent.TestMessage?>(null)
         private set
+    private var confirmedMessage: String? = null
 
     /** The new devices that the home screen tells of. */
     var cards by mutableStateOf(saved.cards)
@@ -243,9 +244,11 @@ internal class Notifier(
         if (tray.show(Note.test(text))) confirm(id)
     }
 
-    /** The card of [message] is on the screen. */
-    fun messageShown(shown: ControlEvent.TestMessage) {
-        if (message == shown) confirm(shown.id)
+    /** The card of [message] is drawn. It can be seen only if nothing lies over the app's window. */
+    fun messageShown(shown: ControlEvent.TestMessage, isInFront: Boolean) {
+        if (!isInFront || message != shown || confirmedMessage == shown.id) return
+        confirmedMessage = shown.id
+        confirm(shown.id)
     }
 
     fun closeMessage() {

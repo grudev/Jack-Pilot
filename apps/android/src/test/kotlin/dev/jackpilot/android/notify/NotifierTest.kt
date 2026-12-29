@@ -12,8 +12,10 @@ import dev.jackpilot.core.wire.AttentionKind.PROBLEM
 import dev.jackpilot.core.wire.AttentionKind.QUESTION
 import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlOp
+import java.io.File
 import java.time.Duration
 import java.time.ZoneOffset
+import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -90,6 +92,32 @@ class NotifierTest {
         assertEquals(expected, notes.map { it.publicWords })
         // There is no place in them for anything else.
         for (note in notes) assertEquals(emptyList(), note.publicTitle.args)
+    }
+
+    @Test
+    fun `a tap on a bundle takes no notification of a session away`() {
+        for (kind in listOf(DONE, PROBLEM, QUESTION, "new kind")) {
+            assertFalse(Note.ofSession(attention(1, kind)).goesWithTap, kind)
+        }
+        // Nothing else would take these away.
+        assertTrue(Note.unreachable().goesWithTap && Note.test("Hello").goesWithTap)
+
+        // The chat takes its own away, and leaves those of other sessions.
+        val (mine, other) = attention(1, DONE) to attention(2, QUESTION, session = "s2")
+        rig.tell(mine, other)
+        rig.isInFront = true
+        rig.notifier.looksAt(mine.session)
+        assertEquals(listOf(Note.tagOf(other)), tray.now.map { it.tag })
+    }
+
+    /** Two would be there after a tap on a notification without the app, Home, and a tap on its icon. */
+    @Test
+    fun `no second copy of the app opens over a chat`() {
+        val activities = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(File("src/main/AndroidManifest.xml")).getElementsByTagName("activity")
+        val main = List(activities.length) { activities.item(it).attributes }
+            .single { it.getNamedItem("android:name").nodeValue == ".MainActivity" }
+        assertEquals("singleTop", main.getNamedItem("android:launchMode")?.nodeValue)
     }
 
     @Test
@@ -242,10 +270,10 @@ class NotifierTest {
         assertEquals(2, tray.told.size)
         assertEquals(message, rig.notifier.message)
         assertEquals(2, rig.asked.size)
-        rig.notifier.messageShown(message)
+        rig.notifier.messageShown(message, isInFront = true)
         assertEquals(ControlOp.ConfirmTest("t-3"), rig.asked.last())
         rig.notifier.closeMessage()
-        rig.notifier.messageShown(message)
+        rig.notifier.messageShown(message, isInFront = true)
         assertEquals(3, rig.asked.size)
 
         // Android shows nothing, so there is nothing to confirm.
@@ -253,6 +281,22 @@ class NotifierTest {
         tray.isAllowed = false
         rig.tell(ControlEvent.TestNotification("t-4", "x"), ControlEvent.TestMessage("t-5", "x"))
         assertEquals(3, rig.asked.size)
+    }
+
+    @Test
+    fun `a test message under a sheet is confirmed once the sheet is gone`() {
+        rig.lastSeen = 1
+        rig.isInFront = true
+        val message = ControlEvent.TestMessage("t-1", "Messages arrive here.")
+        rig.tell(message)
+        rig.notifier.messageShown(message, isInFront = false)
+        assertEquals(emptyList(), rig.asked)
+        rig.notifier.messageShown(message, isInFront = true)
+        assertEquals(listOf<ControlOp>(ControlOp.ConfirmTest("t-1")), rig.asked)
+        // Another sheet over the same card, and gone again.
+        rig.notifier.messageShown(message, isInFront = false)
+        rig.notifier.messageShown(message, isInFront = true)
+        assertEquals(1, rig.asked.size)
     }
 
     @Test

@@ -430,7 +430,7 @@ class ConnectionService : Service() {
         }
 
         override fun onRuns(session: String, runs: Boolean) {
-            sessions.heard(session, runs)
+            life.heard(session, runs)
             settle()
         }
 

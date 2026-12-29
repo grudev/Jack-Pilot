@@ -115,7 +115,9 @@ internal fun ApprovalSheet(model: ApprovalModel) {
 private fun Watch(model: ApprovalModel, open: OpenRequest, look: SheetLook) {
     // Another sheet of ours or Android's own windows can lie over this one, and then nobody sees it.
     val isInFront = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(model, open, isInFront) { if (isInFront) model.uncovered(open) }
+    LaunchedEffect(model, open, isInFront) {
+        if (isInFront) model.uncovered(open) else model.covered(open)
+    }
     LaunchedEffect(model, open, look, open.look, isInFront) {
         if (!isInFront) return@LaunchedEffect
         withFrameNanos {}

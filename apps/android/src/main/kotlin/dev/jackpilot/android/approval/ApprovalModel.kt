@@ -140,11 +140,19 @@ internal class ApprovalModel(
     }
 
     /**
-     * The sheet's window has come to the front. Whatever lay over it, nobody saw the sheet under it, and a
-     * second tap may still be for what was there. Only Android's question for this yes changes nothing:
-     * its success can come after its window has gone.
+     * Something lies over the sheet's window now. It begins anew at once, and not only in [uncovered]:
+     * when the other window goes, a tap can come before this one hears that it is in front.
      */
-    fun uncovered(open: OpenRequest) {
+    fun covered(open: OpenRequest) = beginAnew(open)
+
+    /**
+     * The sheet's window has come to the front. Whatever lay over it, nobody saw the sheet under it, and a
+     * second tap may still be for what was there.
+     */
+    fun uncovered(open: OpenRequest) = beginAnew(open)
+
+    /** Not for Android's question for this yes: its success can come after its window has gone. */
+    private fun beginAnew(open: OpenRequest) {
         if (sheet === open && yes == null) open.lookAnew()
     }
 

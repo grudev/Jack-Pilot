@@ -266,6 +266,23 @@ class NotifyOverTlsTest {
     }
 
     @Test
+    fun `a problem that ends the last session is told although the chat hears of the end first`() {
+        rig.sessions["s1"] = true
+        history.started()
+        val phone = rig.Phone().isAway()
+        phone.openChat("s1")
+        phone.until("the chat is here") { phone.isInForeground && history.connections.get() == 1 }
+        phone.aWhile()
+
+        history.add("""{"type":"pilot_session_stopped","requested":false}""")
+        phone.until("the session is over") { rig.active.values["sessions"] != setOf("s1") }
+        rig.tell(attention(1, PROBLEM))
+        phone.until("told") { phone.tray.now.size == 1 }
+        assertEquals("login-fix: Jack hit a problem", phone.tray.now.single().words)
+        phone.until("ended") { phone.hasEnded }
+    }
+
+    @Test
     fun `a Deny without an answer makes no notification over the open chat`() {
         val phone = rig.Phone().isAway()
         history.started(approvals = true)

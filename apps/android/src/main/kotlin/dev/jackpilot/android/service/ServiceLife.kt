@@ -106,6 +106,18 @@ internal class ServiceLife(
         decide()
     }
 
+    /**
+     * What the open chat hears about its session. When Jack ends, the chat can hear it before the event
+     * with the problem has come over the other connection, so there is a moment left for that.
+     */
+    fun heard(session: String, runs: Boolean) {
+        if (!runs && isStaying && !hasScreen && look == null && sessions.isActive(session)) {
+            look = host.after(LAST_EVENT, ::endLook)
+        }
+        sessions.heard(session, runs)
+        decide()
+    }
+
     /** There is nothing to connect with, so nothing is a reason to stay. */
     fun giveUp() {
         hasGivenUp = true
@@ -186,6 +198,9 @@ internal class ServiceLife(
     companion object {
         /** Long enough to connect. */
         val LOOK: Duration = Duration.ofSeconds(30)
+
+        /** For the event about a session that has just ended. */
+        val LAST_EVENT: Duration = Duration.ofSeconds(10)
 
         /** A night, or a day away from the Mac. */
         val LONGEST_SILENCE: Duration = Duration.ofHours(12)

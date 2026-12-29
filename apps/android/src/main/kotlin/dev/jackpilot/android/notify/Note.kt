@@ -70,6 +70,13 @@ internal data class Note private constructor(
     val target: Target = Target.App,
     val button: NoteButton? = null,
 ) {
+    /**
+     * Whether a tap takes it away. The chat that a tap opens takes away those of its session itself. If
+     * each went by a tap, Android would do the same with a bundle of them: a tap on one of its lines
+     * opens only the app, and all in it would be gone, open questions too.
+     */
+    val goesWithTap: Boolean get() = target !is Target.Session
+
     companion object {
         const val UNREACHABLE = "unreachable"
         private const val TEST = "test"

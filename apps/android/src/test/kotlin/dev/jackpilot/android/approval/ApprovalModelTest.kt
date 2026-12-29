@@ -135,6 +135,30 @@ class ApprovalModelTest {
         assertEquals(listOf(first to Decision.Allow), line.decisions)
     }
 
+    @Test
+    fun approval_a_sheet_begins_anew_as_soon_as_it_is_covered() {
+        line.open(first)
+        val open = rig.sheet()
+        rig.seeTheEnd(open)
+        rig.clock += DEAF_MS
+
+        // The other sheet goes, and its last tap comes twice before this one hears that it is in front.
+        model.covered(open)
+        model.deny(open)
+        model.approve(open, prompt)
+        assertTrue(line.decisions.isEmpty() && prompt.asked.isEmpty(), "the tap was for the other one")
+        assertFalse(open.isEndSeen, "nobody saw it under the other one")
+
+        // Android's own question covers it, too, and that is no reason to forget who says yes.
+        model.uncovered(open)
+        model.shown(open)
+        rig.clock += DEAF_MS
+        val asked = rig.askForYes(open)
+        model.covered(open)
+        asked.step(YesStep.Succeeded)
+        assertEquals(listOf(first to Decision.Allow), line.decisions)
+    }
+
     /** In dp, with letters twice as large as usual. */
     @Test
     fun approval_the_texts_above_the_buttons_leave_room_for_the_end() {
