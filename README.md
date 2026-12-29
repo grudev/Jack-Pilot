@@ -11,6 +11,7 @@ Jack is a coding agent for the command line. Jack Pilot adds a small daemon on t
 - **A Mac** with Jack. Jack Pilot is tested with Jack 0.2.5175. It also starts other versions, but if the first message of one doesn't have the expected form, it stops that Jack and says that this version isn't supported yet.
 - **An Android phone** with Android 13 or newer. There is no app for iPhones. A second computer can stand in for the phone, with the terminal client.
 - **The same network for both**, or a WireGuard VPN that somebody already runs. Jack Pilot makes no VPN keys and sets up no VPN server.
+- **For push (optional):** an ntfy server of your own, and the ntfy app on the phone. See [Push](#push).
 - **To build:** Rust 1.89 or newer. For the app also a JDK (our checks use 21) and the Android SDK with platform 36.
 
 ## Install
@@ -81,8 +82,9 @@ Each step says what it will do, and nothing changes without your yes. Only the l
 3. **SSH** (optional). See [below](#the-ssh-step). First the setup asks whether you will need to reach this Mac when you are away. After a no, it leaves out this step and the next one.
 4. **Sleep** (optional). Keeps the Mac from going to sleep by itself while it is on power. Nothing changes on battery, and closing the lid can still put it to sleep.
 5. **Project folders.** You choose the folders in which the phone may start sessions. If Jack doesn't trust one yet, the setup asks whether it should. Read [what trust means](#what-trust-means) first.
-6. **Daemon.** Installs a launchd agent that starts the daemon at each login, and again after a crash. It runs a copy of the program in `~/.jack-pilot/bin`. A daemon that starts at login doesn't get the variables of your terminal, so the setup offers to keep the three model settings in a file that only your user can read. At the end it checks that the daemon answers on its addresses. If the firewall of macOS is on, macOS may ask whether `jack-pilot` may accept incoming connections: the answer is Allow, or no phone gets through.
-7. **Pair a device and test it.** Shows a pairing code, asks before the device is trusted, and sends it a test message and a test notification. See [Pairing](#pairing).
+6. **Push** (optional). Asks whether you want push through your own ntfy server. Everything else works without it. See [Push](#push).
+7. **Daemon.** Installs a launchd agent that starts the daemon at each login, and again after a crash. It runs a copy of the program in `~/.jack-pilot/bin`. A daemon that starts at login doesn't get the variables of your terminal, so the setup offers to keep the three model settings in a file that only your user can read. At the end it checks that the daemon answers on its addresses. If the firewall of macOS is on, macOS may ask whether `jack-pilot` may accept incoming connections: the answer is Allow, or no phone gets through.
+8. **Pair a device and test it.** Shows a pairing code, asks before the device is trusted, and sends it a test message and a test notification. See [Pairing](#pairing).
 
 Three things to know:
 
@@ -122,11 +124,11 @@ jack-pilot devices          # the paired devices, with their names and fingerpri
 jack-pilot revoke <name>    # its connections close, and it can't connect again
 ```
 
-You can also do this in the app of another paired phone. If the lost phone had access to your VPN, ask its administrator to take that away.
+You can also do this in the app of another paired phone. If the lost phone had access to your VPN, ask its administrator to take that away. If it had push, switch off its account on your ntfy server too.
 
 ## What the app does
 
-- **Sessions:** it starts, resumes, renames and stops sessions in the folders that you chose on the Mac. You send prompts and read what Jack does.
+- **Sessions:** it starts, resumes, renames and stops sessions in the folders that you chose on the Mac. You send prompts and read what Jack does. With a Jack that has `--bridge-fd`, a command can go on after its session was stopped: see [End a command that still runs](#end-a-command-that-still-runs).
 - **Devices and audit log:** it lists the paired devices, removes one, and shows the audit log.
 - **Notifications:** it tells you when Jack is done or hit a problem. See [below](#notifications).
 - **Approve, deny, answer, and stop a turn:** only [with a Jack that has `--bridge-fd`](#with-a-jack-that-has---bridge-fd), and no released one has it. With the Jack that you can get today, Jack refuses by itself what would need a yes.
@@ -141,11 +143,39 @@ Approvals, answers, stopping a turn and notifications have **not been tried on a
 
 **When none comes:**
 
-- **The app isn't connected.** It stays connected only while it is open on the screen or has an active session: one that this phone started, resumed or opened, and that still runs. There is no push yet that could wake it. When it connects again, it tells you what it missed, as far as the Mac still has it: about the last 100 events.
+- **The app isn't connected.** It stays connected only while it is open on the screen or has an active session: one that this phone started, resumed or opened, and that still runs. Without [push](#push), you hear nothing until it connects again. Then it tells you what it missed, as far as the Mac still has it: about the last 100 events.
+- **With push, Android can stop the ntfy app.** Set its battery setting to "Unrestricted". Push brings only the notifications about a session, not the one about a new device.
 - **Android can cut the connection** while the phone sleeps. The app asks whether it may stay connected then.
 - **The Mac was away for too long.** After about 12 hours in which it didn't answer, the app stops trying and says so.
 - **Notifications aren't allowed** for the app in Android's settings, or the session is muted in its menu on the home screen.
 - **The chat of that session is on the screen.**
+- **Somebody stopped the turn or the session.** That makes no notification.
+
+### Push
+
+Push is optional. With it, the phone also hears about a session while the app isn't connected: that Jack is done or hit a problem and, with a Jack that has `--bridge-fd`, that Jack has a question. This goes through an ntfy server of your own, for example `https://ntfy.example.internal`. Jack Pilot uses neither Google's push service nor the public ntfy server.
+
+**Nobody has tried push with a real phone yet.**
+
+**What you need:**
+
+- **An ntfy server of your own** that both the Mac and the phone can reach, over https with TLS 1.3. It needs no anonymous write access.
+- **An account for the Mac** on that server, with an access token. It only has to write to topics that begin with `up`.
+- **An account for the phone**, with a name and a password. It only has to read these topics.
+- **The ntfy app from F-Droid** on the phone. It receives the messages for Jack Pilot.
+
+**Switch it on:**
+
+1. On the Mac, run `jack-pilot setup` and say yes to push. It asks for the address and the token of the Mac's account, and tries them before it saves them. The token isn't shown while you type it.
+2. Once the app is connected, open the menu on its home screen and tap **Push**. It leads you through the rest: install ntfy, set your server in it, sign in there, let ntfy run in the background, and tap **Switch on**.
+
+If this Mac doesn't trust the authority that signed the server's certificate, write `"ca_file"` with the full path of that authority's PEM file into the part `push` of `~/.jack-pilot/config.json`. The daemon reads it when it starts.
+
+**What the server sees:** the Mac encrypts each event for the phone, so the server can read neither the name of the session nor what happened. It still sees that something was sent, when, and to which topic.
+
+**A push decides nothing.** It answers no question and starts nothing on the Mac. The app shows the notification and tries to connect, and then the Mac tells it how things are. A push can be late or missing, for example when the ntfy server is away. The app catches up when it connects again.
+
+**Going back to an older version of Jack Pilot:** one from before push can't read `config.json` once push is set up, nor `devices.json` once a phone has switched push on. So do this before you install it: on each phone with push, tap **Switch off** under **Push** while the app is connected. Then delete the part `push` from `config.json`. `jack-pilot setup --undo` takes that part out too if the setup added it, but it also takes back the rest of the setup, and it doesn't replace the step on the phone. If you no longer have such a phone, remove it with `jack-pilot revoke`.
 
 ## See what is set up
 
@@ -153,7 +183,7 @@ Approvals, answers, stopping a turn and notifications have **not been tried on a
 jack-pilot doctor
 ```
 
-This reports the state of each part and what to do next. It changes nothing. `--json` gives the same report for programs.
+This reports the state of each part and what to do next. It changes nothing. If push is set up, it sends one message to a random topic on your ntfy server. That tries the server and the token, not whether a phone gets a push. `--json` gives the same report for programs.
 
 ## Undo the setup
 
@@ -165,10 +195,12 @@ This takes back what the setup changed, the newest first. You can stop it and ru
 
 Two things stay, and the undo says so on the way, not at the end:
 
-- **Paired devices** stay trusted: they can connect as soon as a daemon runs. The undo only mentions those that the setup itself paired. See all of them with `jack-pilot devices` and remove one with `jack-pilot revoke`.
+- **Paired devices** stay trusted: they can connect as soon as a daemon runs. The undo only mentions those that the setup itself paired. See all of them with `jack-pilot devices` and remove one with `jack-pilot revoke`. If a phone has switched push on, its address for push stays with it in `devices.json`. Without a push server, nothing is sent there.
 - **The key of this Mac, the logs, `config.json` and `events.json`** stay in `~/.jack-pilot`. `events.json` has the latest events for notifications, with the names of the sessions. When the undo removes the daemon, it says so and shows how to delete them.
 
 So the last line can say that nothing is left to undo, although your phone is still paired.
+
+**Push:** the undo takes the address of the ntfy server out of `config.json`, or puts back the one from before the setup. It asks before it deletes the access token. A token from before the setup can't come back, because the setup didn't keep it.
 
 At the end the undo lists what else is left, for example a change that you chose to keep, or **files of an SSH change that never began**, after a stopped setup. For these files it shows, where that is safe, the command that deletes them. Run it right then, and don't keep it for later.
 
@@ -180,10 +212,10 @@ If you stopped the setup while it had the daemon off for a moment, the next `set
 - **Both sides prove their key** on every connection, with TLS 1.3. The phone knows the key of the Mac from the pairing code.
 - **A new pairing is told to the other paired devices.** Any program that runs as your user can pair a device and confirm that itself, and the Mac can't tell this from your `y`. So the app and `jack-pilot-client listen` show each new device with its name, its key and the time. One that wasn't connected hears of it when it connects again, if the new device is still in the list and was paired in the last 30 days. This makes such a pairing visible, not impossible. If you don't know a device, remove it.
 - **Private addresses only.** The daemon refuses to listen on a public address or on all interfaces at once.
-- **No outside service.** Jack Pilot contacts none while it runs: no account, no relay, no telemetry. Jack itself still talks to the model that you gave it.
+- **No outside service.** Jack Pilot contacts none while it runs: no account, no relay, no telemetry. If you set up push, it goes through [an ntfy server of your own](#push). Jack itself still talks to the model that you gave it.
 - **Shell commands are refused in these sessions.** Jack asks before it runs one, and a released Jack can't pass that question on. That needs a Jack with the option `--bridge-fd`: see [below](#with-a-jack-that-has---bridge-fd).
 - **Files and MCP tools:** Jack changes files in the folder of the session without asking, and it uses the tools of its MCP servers without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.git` and `.jack`. It also keeps these tools out of `~/.jack-pilot`. The guard refuses before Jack asks anybody, so no answer lifts that.
-- **Every paired device has the same rights.** Each can start and stop sessions, send prompts and remove any other device. With a Jack that has `--bridge-fd`, each may also answer what Jack asks. So revoke a lost phone at once.
+- **Every paired device has the same rights.** Each can start and stop sessions, send prompts and remove any other device. With a Jack that has `--bridge-fd`, each may also answer what Jack asks, and a command [can outlast the stop of its session](#end-a-command-that-still-runs). So revoke a lost phone at once.
 - **The audit log** in `~/.jack-pilot` keeps each prompt from a device in full, with a password if you typed one into it. An answer of a device to a request is written there too, with the whole command or question, before Jack gets it. An answer that Jack did not get can be missing, for example one that came too late. Jack Pilot shortens neither prompts nor answers there.
 
 ### What trust means
@@ -198,8 +230,9 @@ No released Jack has this option. With a released one, `jack-pilot-client chat` 
 - **Approvals in the terminal client:** in `jack-pilot-client chat`, or with its commands `approve` and `deny`. Questions that Jack asks are answered in that chat too, or with `answer`.
 - **Several devices:** the first answer that Jack takes counts. It is in the audit log with the whole command or question.
 - **One yes runs the shown shell command once**, in sessions that Jack Pilot starts. Jack has two features that would run it again, or run a loop made out of it, without asking. Jack Pilot turns both off. A test with a real Jack and a scripted model tried this for commands that begin with a long `sleep`, and for the same command approved twice in a row. One case is open: Jack's own text says that a resumed session can start some commands again that only watch something, if Jack had ended suddenly before. Two tries didn't show it.
-- **Interrupting:** Stop in the app's chat, Ctrl-C in the terminal client's chat, or `jack-pilot-client interrupt` stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device. In a turn that Jack began by itself, an interrupt has no effect. Jack begins one when a command in the background has ended. Deny still closes an open request there, and so does stopping the session.
-- **What stopping doesn't end:** Jack can move an approved command that has run for about 15 seconds to the background, and there it goes on, also after an interrupt. So does one in a turn that Jack began by itself. Stopping the whole session doesn't end a running command either, not even one that Jack still waits for. It goes on until it ends by itself.
+- **Interrupting:** Stop in the app's chat, Ctrl-C in the terminal client's chat, or `jack-pilot-client interrupt` stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device.
+- **When a stop has no effect:** the Jack that this was tried with doesn't stop a turn that it began by itself. It can begin one when a command in the background has ended, and Jack Pilot knows of that turn once Jack says or asks something in it. This Jack may also refuse a stop for a moment right after a prompt. Another one works then. After a stop without effect, the app and the terminal client say so, and a request that was open is denied, unless somebody has answered it. Jack may ask again. Stopping the session ends the turn, but a command that runs may go on: see [End a command that still runs](#end-a-command-that-still-runs).
+- **What stopping doesn't end:** Jack can move an approved command that has run for about 15 seconds to the background, and there it goes on, also after an interrupt. So does one in a turn that Jack began by itself. Stopping the whole session doesn't end a running command either, not even one that Jack still waits for. It goes on until it ends by itself, or until you [end it](#end-a-command-that-still-runs).
 - **Not fully tested yet:** nobody has tried this with the app on a real phone. For the terminal client, tests approve, deny, answer and interrupt with the terminal client, the daemon and a real Jack that has this option. They use a scripted model, everything runs on one Mac as the same user, and a plain `cargo test` leaves them out. The check with the terminal client on another account or another machine is still open: a person has to do it. A check with a real model is still open too.
 
 **A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. The other paired devices would hear of the new one, but not that another program uses a key that is already paired. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
@@ -224,9 +257,9 @@ An approved command can go on after its session was stopped. To end it, stop the
 ## What doesn't work yet
 
 - **Approvals and questions:** you can't allow a shell command or answer a question. The app and the terminal client can do it, but only [with a Jack that has `--bridge-fd`](#with-a-jack-that-has---bridge-fd), and no released one has it.
-- **Interrupting:** you can stop a session, but not a single turn. That needs such a Jack too.
-- **Notifications while the app isn't connected:** there is no push yet, see [Notifications](#notifications).
-- **On a real phone** nobody has tried approvals, answers, stopping a turn or notifications yet.
+- **Interrupting:** you can stop a session, but not a single turn. That needs such a Jack too. With one, a command can go on after either: see [End a command that still runs](#end-a-command-that-still-runs).
+- **Notifications while the app isn't connected** need [push](#push), and so an ntfy server of your own.
+- **On a real phone** nobody has tried approvals, answers, stopping a turn, notifications or push yet.
 - **Away from home** you need a WireGuard that somebody else runs. Without one, phone and Mac have to be in the same network.
 - **After a restart** of the Mac nothing runs until you have logged in.
 

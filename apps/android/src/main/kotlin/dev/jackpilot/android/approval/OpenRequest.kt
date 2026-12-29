@@ -71,6 +71,10 @@ internal class Choice(val question: Question) {
         OptionText(marked(it.label), marked(it.description), marked(it.preview.orEmpty()))
     }
 
+    /** One line above the question says that its texts are in the order of their characters. */
+    val explainsOrder: Boolean = header.canTurn || text.canTurn ||
+        options.any { it.label.canTurn || it.description.canTurn || it.preview.canTurn }
+
     private val chosen = mutableStateListOf<Int>()
 
     /** The person's own words. */

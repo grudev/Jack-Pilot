@@ -122,7 +122,19 @@ internal class Notifier(
     private fun attention(event: ControlEvent.Attention) {
         val isNews = saved.receive(event)
         if (event.handled) tray.takeAway(Note.tagOf(event))
-        if (!isNews || event.session in saved.muted) return
+        if (isNews) tell(event)
+    }
+
+    /**
+     * The same from a push, which is only a hint: it can be late, and others can be missing. So it
+     * takes nothing away, and the connection still has to say what is so.
+     */
+    fun hint(event: ControlEvent.Attention) {
+        if (saved.hint(event)) tell(event)
+    }
+
+    private fun tell(event: ControlEvent.Attention) {
+        if (event.session in saved.muted) return
         if (isOnScreen(event.session)) {
             if (event.kind == AttentionKind.QUESTION) saved.hold(listOf(event.id))
         } else {

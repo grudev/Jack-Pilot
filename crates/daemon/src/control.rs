@@ -4,7 +4,8 @@
 //! `events.rs`, and which other device was paired, see [`Devices::follow`].
 //!
 //! What changes something is in the audit log first, with the device that asked. If that fails, it does not
-//! happen. A client names a project by a name from the list and a session by its id, and never a path.
+//! happen. A client names a project by a name from the list and a session by its id, and never a path. Where to
+//! push events for a device is not in that log: it is about nobody but the device that asks, and it is secret.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use jack_pilot_proto::wire::{
     error_code, ControlEvent, ControlLink, ControlMessage, ControlOp, ControlReply, ControlRequest,
-    ControlResult, DeviceInfo, Incoming, SessionInfo,
+    ControlResult, DeviceInfo, Incoming, PushSubscription, SessionInfo,
 };
 use jack_pilot_proto::{Fingerprint, PROTO};
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,22 @@ use crate::admin::printable;
 use crate::audit::{self, Action, Recorded, Who};
 use crate::devices::{Device, Devices, Revoked};
 use crate::net::{last_event, Connection, Live, Outgoing, Path, SendError};
+use crate::push::{Push, PushError};
 use crate::session::{self, blocking, note, session_id, Error, ErrorKind, Manager, Session, State};
 
 /// Requests of one connection that run at a time. The next one waits. A start or a stop can take many
 /// seconds, and a person does not have more of them going than leaves room for a list.
 const AT_ONCE: usize = 8;
 
-/// Serves any connection of a paired device, by its path.
-pub(crate) async fn handle(connection: Connection, manager: Manager, tests: Tests) {
+/// Serves any connection of a paired device, by its path. `push` is `None` without a push server.
+pub(crate) async fn handle(
+    connection: Connection,
+    manager: Manager,
+    tests: Tests,
+    push: Option<Push>,
+) {
     match connection.path {
-        Path::Control => serve(connection, manager, tests).await,
+        Path::Control => serve(connection, manager, tests, push).await,
         Path::Session(_) => session::serve(connection, manager).await,
     }
 }
@@ -231,9 +238,10 @@ struct Here {
     devices: Devices,
     live: Live,
     tests: Tests,
+    push: Option<Push>,
 }
 
-async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
+async fn serve(mut connection: Connection, manager: Manager, tests: Tests, push: Option<Push>) {
     let Some(hello) = connection.incoming.next().await else {
         return;
     };
@@ -242,6 +250,7 @@ async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
         devices: connection.devices,
         live: connection.live,
         tests,
+        push,
     };
     let to_client = here.to_client.clone();
     let mut listening = connection.listening;
@@ -255,7 +264,11 @@ async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
     // From here on, so that a client which knows that it is connected misses nothing.
     let mut events = manager.events().follow(last);
     let (missed, mut pairings) = here.devices.follow(&connection.device);
-    let ready = ControlMessage::Link(ControlLink::Ready { proto: PROTO });
+    let push = here.push.as_ref();
+    let ready = ControlMessage::Link(ControlLink::Ready {
+        proto: PROTO,
+        push: push.map(|push| push.info(&connection.device)),
+    });
     if send(&to_client, &ready).await.is_err()
         || send_addresses(&to_client, &mut listening).await.is_err()
     {
@@ -342,7 +355,7 @@ async fn send(to_client: &Outgoing, message: &ControlMessage) -> Result<(), Send
     to_client.send(encode(message)).await
 }
 
-fn encode(message: &ControlMessage) -> String {
+pub(crate) fn encode(message: &ControlMessage) -> String {
     serde_json::to_string(message).expect("strings and numbers always encode")
 }
 
@@ -504,7 +517,61 @@ async fn carry_out(
                 false => error(error_code::NOT_PENDING, "this test is not open"),
             })
         }
+        ControlOp::RegisterPush(to) => register_push(device.fingerprint, to, here).await,
+        ControlOp::UnregisterPush => unregister_push(device.fingerprint, here).await,
     }
+}
+
+fn no_push() -> ControlResult {
+    let message = "this Mac has no push server";
+    error(error_code::NOT_RUNNING, message)
+}
+
+/// The path and what else is in the error is only for the log on this Mac.
+fn push_not_saved(e: &anyhow::Error) -> ControlResult {
+    note(&printable(&format!("{e:#}")));
+    let message = "the Mac could not save this; try again";
+    error(error_code::BUSY, message)
+}
+
+async fn register_push(
+    device: Fingerprint,
+    to: PushSubscription,
+    here: &Here,
+) -> Result<ControlResult, Error> {
+    let Some(push) = here.push.clone() else {
+        return Ok(no_push());
+    };
+    // Before anything is stored. None of these errors quotes what the device sent.
+    let to = match push.check(&to) {
+        Ok(to) => to,
+        Err(e) => {
+            let code = match e {
+                PushError::Endpoint(_) => error_code::BAD_ENDPOINT,
+                _ => error_code::BAD_FRAME,
+            };
+            return Ok(error(code, &e.to_string()));
+        }
+    };
+    Ok(
+        match blocking(move || Ok(push.register(&device, to))).await? {
+            Ok(true) => ControlResult::PushRegistered,
+            Ok(false) => error(error_code::NO_SUCH_DEVICE, "there is no such device"),
+            Err(e) => push_not_saved(&e),
+        },
+    )
+}
+
+async fn unregister_push(device: Fingerprint, here: &Here) -> Result<ControlResult, Error> {
+    if here.push.is_none() {
+        return Ok(no_push());
+    }
+    let devices = here.devices.clone();
+    let forget = move || Ok(devices.forget_push(&device, None));
+    Ok(match blocking(forget).await? {
+        Ok(()) => ControlResult::PushUnregistered,
+        Err(e) => push_not_saved(&e),
+    })
 }
 
 /// The names go out as they are stored, and the client makes them safe to show.

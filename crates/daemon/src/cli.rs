@@ -1,6 +1,6 @@
 //! The command line.
 
-use std::ffi::{c_char, CStr, OsStr};
+use std::ffi::{c_char, c_int, CStr, CString, OsStr};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ use crate::model::{self, ForJack, Model};
 use crate::net::{Entrance, Options};
 use crate::own_log;
 use crate::pair;
+use crate::push::Push;
 use crate::session::{Manager, Settings, Times};
 use crate::setup::{self, Place};
 use crate::state::State;
@@ -95,6 +96,8 @@ enum Command {
         state: StateDir,
     },
     /// Report every step of the setup, what needs attention and what to do next. It changes nothing.
+    ///
+    /// If a push server is set up, it gets one message to a random topic, to try the server and the token.
     Doctor {
         /// For programs
         #[arg(long)]
@@ -182,6 +185,8 @@ fn run(dir: &Path) -> Result<()> {
         // First, because without it no device could be cut off.
         let socket = Socket::bind(&state)?;
         let manager = Manager::open_with(settings, model, &state)?;
+        // Before the first event, which can be a turn that got lost when the last daemon was killed.
+        let push = Push::open(&state);
         // Before a phone can take one of the names.
         manager.recover();
         let events = state.events();
@@ -189,8 +194,10 @@ fn run(dir: &Path) -> Result<()> {
         manager.clean_logs(state.config());
         let tests = Tests::default();
         let for_devices = tests.clone();
-        let handler =
-            move |connection| control::handle(connection, manager.clone(), for_devices.clone());
+        let handler = move |connection| {
+            let (manager, tests) = (manager.clone(), for_devices.clone());
+            control::handle(connection, manager, tests, push.clone())
+        };
         let entrance = Entrance::open(&state, Options::new(state.config(), handler)).await?;
         let (live, listening) = (entrance.live(), entrance.listening());
         let admin = Admin::open(socket, &state, live, listening, tests)?;
@@ -521,6 +528,44 @@ pub(crate) fn drop_what_was_typed() -> Result<()> {
     Ok(())
 }
 
+/// Asks in this terminal and reads one line, of which the terminal shows nothing. Empty at the end of the input.
+pub(crate) fn ask_unseen(question: &str) -> Result<String> {
+    extern "C" {
+        fn readpassphrase(
+            question: *const c_char,
+            line: *mut c_char,
+            size: usize,
+            flags: c_int,
+        ) -> *mut c_char;
+    }
+    /// `RPP_REQUIRE_TTY`
+    const ONLY_A_TERMINAL: c_int = 2;
+    // The terminal takes no longer line.
+    let mut line = [0_u8; 1024];
+    let question = CString::new(question)?;
+    // This function of the system, because it lets the terminal show again what is typed also if Ctrl-C ends this
+    // process. And it drops what was typed before the question.
+    // SAFETY: the question ends with a zero byte, and the line has the size that is given.
+    let read = unsafe {
+        readpassphrase(
+            question.as_ptr(),
+            line.as_mut_ptr().cast(),
+            line.len(),
+            ONLY_A_TERMINAL,
+        )
+    };
+    ensure!(!read.is_null(), "cannot ask in this terminal");
+    let line = CStr::from_bytes_until_nul(&line).context("cannot read from this terminal")?;
+    // What is longer is cut off.
+    ensure!(
+        line.count_bytes() < 1000,
+        "this is too long for what was asked"
+    );
+    // The error of the standard library would say where the mistake is.
+    let line = line.to_str().ok();
+    Ok(line.context("what was typed is not UTF-8")?.into())
+}
+
 /// Only this one letter. `Y` and `yes` are a no, like everything else: whoever meant it can start again,
 /// and whoever did not has lost nothing.
 pub(crate) fn is_yes(line: &str) -> bool {
@@ -715,6 +760,8 @@ fn text(chars: &[c_char]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
+
     use super::*;
 
     #[test]
@@ -737,6 +784,147 @@ mod tests {
         assert_eq!(quoted("A\" wants"), "\"A\\\" wants\"");
         let long = quoted(&"a".repeat(64));
         assert_eq!(long, format!("\"{}…\"", "a".repeat(40)));
+    }
+
+    /// A terminal of its own for the test below in a second process. Returns that process and this end of it.
+    fn asks_in_a_terminal(answer: &Path) -> (std::process::Child, std::fs::File) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+
+        let (mut ours, mut theirs) = (0, 0);
+        let null = std::ptr::null_mut::<libc::c_void>();
+        // SAFETY: both numbers are valid places, and nothing else is asked for.
+        let opened = unsafe {
+            libc::openpty(
+                &mut ours,
+                &mut theirs,
+                null.cast(),
+                null.cast(),
+                null.cast(),
+            )
+        };
+        assert_eq!(opened, 0);
+        // SAFETY: both were just opened, and nothing else owns them.
+        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+        // SAFETY: as above, and it only takes numbers.
+        unsafe { libc::fcntl(ours.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "cli::tests::child_asks_unseen",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(ANSWER, answer)
+            .stdin(theirs.try_clone().unwrap())
+            .stdout(theirs.try_clone().unwrap())
+            .stderr(theirs);
+        // SAFETY: all calls are allowed between fork and exec. The terminal becomes the one of the new process.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                interrupts(libc::SIG_BLOCK);
+                match libc::ioctl(0, libc::TIOCSCTTY.into(), 0) {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            });
+        }
+        let child = command.spawn().unwrap();
+        (child, ours.into())
+    }
+
+    const ANSWER: &str = "JACK_PILOT_TEST_ANSWER";
+    const UNSEEN: &str = "tk_invented0token0for0tests";
+
+    /// Lets this thread, and those that it starts, take Ctrl-C or not.
+    fn interrupts(how: c_int) {
+        // SAFETY: the set has only numbers, for which zero is valid, and it is valid during the calls.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::pthread_sigmask(how, &set, std::ptr::null_mut());
+        }
+    }
+
+    /// Whether the terminal shows what is typed.
+    fn shows(terminal: &std::fs::File) -> bool {
+        // SAFETY: the struct has only numbers, for which zero is valid, and the place is valid during the call.
+        unsafe {
+            let mut now: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), &mut now), 0);
+            now.c_lflag & libc::ECHO != 0
+        }
+    }
+
+    /// What the terminal shows up to this text.
+    fn read_up_to(terminal: &mut std::fs::File, text: &str) -> String {
+        let mut shown = Vec::new();
+        while !String::from_utf8_lossy(&shown).contains(text) {
+            let mut byte = [0];
+            io::Read::read_exact(terminal, &mut byte).unwrap();
+            shown.push(byte[0]);
+        }
+        String::from_utf8_lossy(&shown).into_owned()
+    }
+
+    /// Without this the process can't end: macOS lets it wait until somebody has read what it wrote.
+    fn read_to_the_end(mut terminal: std::fs::File) -> String {
+        let mut shown = Vec::new();
+        // The end can be an error here.
+        let _ = io::Read::read_to_end(&mut terminal, &mut shown);
+        String::from_utf8_lossy(&shown).into_owned()
+    }
+
+    #[test]
+    fn setup_what_is_typed_unseen_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = dir.path().join("answer");
+        let (mut child, mut terminal) = asks_in_a_terminal(&answer);
+        read_up_to(&mut terminal, "The token: ");
+        assert!(!shows(&terminal));
+        terminal
+            .write_all(format!("{UNSEEN}\n").as_bytes())
+            .unwrap();
+        let shown = read_to_the_end(terminal);
+        assert!(child.wait().unwrap().success());
+        assert!(shown.contains("asked"), "{shown}");
+        assert_eq!(std::fs::read_to_string(&answer).unwrap(), UNSEEN);
+        assert!(!shown.contains("tk_"), "{shown}");
+    }
+
+    #[test]
+    fn setup_ctrl_c_at_an_unseen_question_leaves_a_terminal_that_shows() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let answer = dir.path().join("answer");
+        let (mut child, mut terminal) = asks_in_a_terminal(&answer);
+        read_up_to(&mut terminal, "The token: ");
+        assert!(!shows(&terminal));
+        terminal.write_all(b"tk_\x03").unwrap();
+        let same = terminal.try_clone().unwrap();
+        let shown = thread::spawn(move || read_to_the_end(terminal));
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGINT));
+        assert!(shows(&same), "it still hides what is typed");
+        assert!(!answer.exists());
+        let shown = shown.join().unwrap();
+        assert!(!shown.contains("tk_"), "{shown}");
+    }
+
+    #[test]
+    #[ignore = "runs in a second process, started by the tests above"]
+    fn child_asks_unseen() {
+        let Some(answer) = std::env::var_os(ANSWER) else {
+            return;
+        };
+        end_with_the_terminal();
+        // The setup asks in its only thread, which gets the signal of Ctrl-C. Here the others don't take it.
+        interrupts(libc::SIG_UNBLOCK);
+        let typed = ask_unseen("The token: ").unwrap();
+        std::fs::write(answer, typed).unwrap();
+        say("asked");
     }
 
     #[test]

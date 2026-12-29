@@ -492,7 +492,7 @@ p{max-width:34em;text-wrap:pretty}
 
 <section class="alerts wrap" id="alerts" data-bg="#142250">
   <h2>If the app is asleep</h2>
-  <p class="soft" style="margin-top:1.2rem">Android may shut the app down to save battery. Alerts then take a second private route, on servers your team runs. Google’s push service isn’t involved. This route isn’t built yet.</p>
+  <p class="soft" style="margin-top:1.2rem">Android may shut the app down to save battery. Alerts then take a second private route, on servers your team runs. Google’s push service isn’t involved. This route is optional, and nobody has tried it on a real phone yet.</p>
   <div class="relay" id="relay"><div class="prog"></div>
     <div class="node" style="--c:var(--blue)"><h4>Your Mac</h4><p>Encrypts the alert so only your phone can read it.</p></div>
     <div class="node" style="--c:var(--mint)"><h4>Your ntfy server</h4><p>Passes it on unread, and keeps it for up to 12 hours if the phone is offline.</p></div>
@@ -516,7 +516,7 @@ p{max-width:34em;text-wrap:pretty}
 <section class="scene homing" id="done" data-bg="#0b2a4a" aria-label="How your phone hears that Jack is done">
   <div class="pin wrap">
     <div class="caps">
-      <div data-at="0" data-out=".16"><h2>Jack finishes the job</h2><p class="soft">Your phone is in your pocket and the app is asleep. Here’s how the news will reach you once that route is built.</p></div>
+      <div data-at="0" data-out=".16"><h2>Jack finishes the job</h2><p class="soft">Your phone is in your pocket and the app is asleep. If you’ve set up push, this is how the news reaches you.</p></div>
       <div data-at=".16" data-out=".34"><h2>Your Mac seals the news</h2><p class="soft">It writes a short alert, then encrypts it. Only Jack Pilot on your phone can open it.</p></div>
       <div data-at=".34" data-out=".6"><h2>Your own server passes it on</h2><p class="soft">The alert crosses the private network to ntfy, which your team runs. Google’s push service isn’t involved.</p></div>
       <div data-at=".6" data-out=".74"><h2>The phone catches it</h2><p class="soft">The ntfy app keeps one quiet connection open. It hands the sealed alert to Jack Pilot, which wakes up and opens it.</p></div>
@@ -560,7 +560,7 @@ p{max-width:34em;text-wrap:pretty}
     <li><b>The connection</b>Daemon, pairing and guided setup. Built, and still early.</li>
     <li><b>Approvals</b>Built, but they need a small addition to Jack that no released version has.</li>
     <li class="now"><b>The Android app</b>Chat, approvals with a fingerprint, and alerts while it’s connected. Built, but approvals and alerts haven’t been tried on a real phone.</li>
-    <li><b>Alerts while asleep</b>Planned: ntfy running on your own server.</li>
+    <li><b>Alerts while asleep</b>Built, through ntfy on your own server. Optional, and not tried on a real phone yet.</li>
     <li><b>Teams</b>Planned: separate permissions to view, steer and approve.</li>
   </ol>
   <p class="fine">This page shows the planned design. The README says what works today. Projects, keys and commands on it are examples.</p>

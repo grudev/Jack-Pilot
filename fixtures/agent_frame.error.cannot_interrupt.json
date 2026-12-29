@@ -1,0 +1,6 @@
+{
+  "type": "error",
+  "code": "cannot_interrupt",
+  "ref": "i-0001",
+  "message": "Jack did not take this stop."
+}

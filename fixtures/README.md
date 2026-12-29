@@ -71,7 +71,7 @@ In the last two cases, an `oldest_seq` above 1 in `ready` means that older histo
 - **`limit`:** 1 to 100 entries, 50 without it. More means 100, and 0 means 1. A page also ends before its entries pass 256 KiB together, so it can have fewer entries than `limit` and still have a `next`. It always has at least one, unless there is none left.
 - **`id`, `before`, `next`:** numbers that only the daemon understands. An `id` is unique and larger for a newer entry. If the daemon answers a `before` with `bad_frame`, the log is another one now: load it again from the newest entry.
 - **`action`:** `log_created`, `paired`, `pairing_refused`, `connected`, `refused_key`, `refused_keys_left_out`, `started`, `resumed`, `stopped`, `renamed`, `prompt`, `interrupt`, `approved`, `denied`, `answered`, `answer_failed`, `revoked` or `unreadable`. More will come: show an unknown one with its name. An entry says that something was about to happen, not that it worked.
-- **`approved`, `denied`, `answered`:** what a device answered to a request, written before Jack gets the answer. `text` has the whole request: the tool and each field of its input, or the questions with what was chosen for them. If a device wanted to answer no question, it says `(declined)`. What the daemon denies by itself is only in the messages of the session.
+- **`approved`, `denied`, `answered`:** what a device answered to a request, written before Jack gets the answer. `text` has the whole request: the tool and each field of its input, or the questions with what was chosen for them. If a device wanted to answer no question, it says `(declined)`. An entry with a `reason` was no answer by hand: the device sent an `interrupt` without effect, and the daemon denied for it what was open then. What the daemon denies by itself for another reason is only in the messages of the session.
 - **`answer_failed`:** the answer in an earlier entry of the same session did not count, or the daemon cannot know whether it did. `reason` says why. The daemon writes it, so it has no `by`.
 - **`by`:** the device that did it. Absent means at the Mac itself. A `paired` entry has the new device in `by`. The yes to it came from the Mac, but not always from a person: a program that runs there as the same user can pair a key too, and the entry looks the same.
 - **`unreadable`:** the line in the log is damaged or cut off. It has no other field, and its `ts` is 0, so show no time and no device for it.
@@ -107,10 +107,28 @@ A client that comes back says in `last_event` of its `hello` which event it has:
 - **With `last_event`:** after `ready` and `addresses` it gets the events after that one, and then new ones as they come. One that was handled meanwhile comes only as handled. It also gets the earlier questions that were handled when the event in `last_event` was the newest one, or later. The client may know that already, for example if it lost the connection while it was catching up. So an update with `handled` `true` can come again. No other `attention` does, as long as the daemon has the one in `last_event`.
 - **Without `last_event`:** nothing old, only new ones. A client that has no event yet sends none. With `0` it gets all that are kept.
 - **How many are kept:** 100, for all sessions together, also over a restart of the daemon. When there are more, the oldest goes. An event stays as long as its question is open, however old it is, and once it is handled it counts as new again. So a client that is connected hears that a question was handled, however many events came since it was asked. A client that was away for too many events can miss it: `pending` in the `ready` of the session says what is still open. If the daemon is killed or the disk is full, the newest can be missing.
-- **If the daemon does not have the event in `last_event`:** it is too old, or from another list because the state folder is a new one, or it was sent but never saved, because the disk was full and the daemon was killed then. The client gets all that are kept, and it can have some of them already: questions that were open for long, and after a full disk and a kill also turns that have finished or ended with a problem. The client cannot know which case it is. So it compares the `id` of **every** event with those that it has, and not only with the largest one. One that it has is not new: it takes only `handled` from it.
+- **If the daemon does not have the event in `last_event`:** it is too old, or from another list because the state folder is a new one, or it was sent but never saved: the disk was full, and then the daemon was killed, or it ended in good order while the disk was still full. The client gets all that are kept, and it can have some of them already: questions that were open for long, and in the last case also turns that have finished or ended with a problem. The client cannot know which case it is. So it compares the `id` of **every** event with those that it has, and not only with the largest one. One that it has is not new: it takes only `handled` from it.
 - **A client that takes its messages slowly:** it holds up no session. It gets each event in its last state, and misses those that are not kept any more by then.
 
 A client that does not know `attention` ignores it, like any unknown event.
+
+### Push
+
+A phone in a pocket has no connection. So the daemon can send each new `attention` through an ntfy server too, one that the owner of the Mac runs. The app gets an address there from an app that receives such messages (UnifiedPush), and gives it to the daemon.
+
+- **`push` in `ready`:** only on the control connection, and only if the Mac has a push server that it can use. `server` is its scheme, host and port, without the port if it is the usual one. `registered` says whether the daemon has an address of this device on that server. Without `push` there is nothing to register: both requests get the code `not_running`.
+- **`register_push`:** `endpoint` is the address, `public_key` and `auth_secret` are the keys of the subscription, both in base64url without padding. The reply is `push_registered`. A device has one address, and a new one takes the place of the one before.
+- **What the daemon accepts:** only an address on `server`, as ntfy makes them for UnifiedPush: `<server>/up` with 12 letters or digits, and `?up=1`. Any other gets the code `bad_endpoint`. Keys that cannot be used are a wrong field, code `bad_frame`. In both cases the address from before stays.
+- **`unregister_push`:** the daemon forgets the address. The reply is `push_unregistered`, also if there was none. Revoking a device forgets its address too.
+- **Secrets:** whoever has the address can send something to it, and whoever has the keys can read what is sent. The daemon shows them to no device, not in `list_devices` either, and an app keeps them out of its log.
+- **What is sent:** the `attention` as the control connection has it, with the same `id`, for all kinds. It is encrypted for the device with RFC 8291 (`aes128gcm`), so the ntfy server sees neither the name nor the kind. The JSON has spaces at its end that make each one 1024 bytes long, so that the length tells nothing.
+- **When:** also if the device is connected. The app compares the `id` and shows an event once. A question that was handled before its push was sent is not sent. That a question was handled later is not sent either: the control connection says it.
+- **Nothing old:** the daemon sends what happens after its start and after the registration. A turn that it finds lost at its start is new.
+- **A push can be missing:** the server can be away or refuse it. The daemon tries again a few times and then gives up this event. Pushes can also come late, twice or in another order. The control connection has the facts, so the app connects and says its `last_event`, whatever came by push. That is no reason to raise `last_event`: an event before it can be missing.
+- **A push carries no answer and no command**, in neither direction. An answer to a question goes over a connection to the daemon.
+- **When the address is dead:** if the server says that it doesn't know the address any more, the daemon forgets it, and `registered` is `false` in the next `ready`. The app looks at `registered` each time it connects, and registers again if it wants push.
+
+A daemon that does not know push sends no `push`, and answers both requests with `unknown_op`. An app that does not know it ignores the field.
 
 ### When another device was paired
 
@@ -138,9 +156,9 @@ Jack waits until somebody answers a `permission_request` or a `question_request`
 - **A request that is too long to be recorded whole, or that cannot be shown:** the daemon denies it at once, so its end comes right after it. Its `input` is empty and `reason` says why; for a question, the text of its only question says it.
 - **`timeout_ms`:** advice for a countdown. When it is over, the request is still open. The phone must not take that as an answer.
 - **`answers`:** from the `id` of a question to a list of strings, also for a single choice.
-- **`by`:** the name of the device that answered, `@mac` for the person at the Mac, or `@daemon` when nobody could answer. `@daemon` always comes with `deny` or `declined`. The daemon fills `by` in from the key of the connection. A reply has no field for it, and no device name starts with `@`.
+- **`by`:** the name of the device that answered, `@mac` for the person at the Mac, or `@daemon` when nobody could answer. After an `interrupt` without effect it is the device that sent that. `@daemon` always comes with `deny` or `declined`. The daemon fills `by` in from the key of the connection. A reply has no field for it, and no device name starts with `@`.
 
-The daemon answers every `say`, `interrupt`, `permission_reply` and `question_reply` with one `accepted` or one `error`. Its `ref` is the `id` of that message. An `interrupt` when no turn runs is `accepted`, and nothing happens. A reply to a request that is no longer open gets the code `not_pending`: show it as "already answered", not as a failure.
+The daemon answers every `say`, `interrupt`, `permission_reply` and `question_reply` with one `accepted` or one `error`. Its `ref` is the `id` of that message. An `interrupt` when no turn runs is `accepted`, and nothing happens. The answer to an `interrupt` during a turn can take some seconds, and what the client sends meanwhile is carried out. A reply to a request that is no longer open gets the code `not_pending`: show it as "already answered", not as a failure.
 
 ### Whether approvals and interrupts work
 
@@ -148,7 +166,21 @@ They need a line between the daemon and Jack. Only a Jack with the option `--bri
 
 - **`approvals` in `pilot_session_started`:** with `true`, Jack asks the daemon before it does something that needs a yes, and a turn can be interrupted. With `false`, neither works in this session: Jack denies by itself what it would have to ask. If the field is absent, it is not known, because an older daemon wrote the message. It counts until the next `pilot_session_started`: after a resume, Jack can be another one.
 - **`pilot_approvals_lost`:** the line has ended, and Jack goes on without it. Until the next `pilot_session_started`, nothing can be approved or interrupted, and Jack denies what it would have to ask. It comes at most once for each `pilot_session_started`, and only after one with `approvals` `true`. When Jack itself ends, `pilot_session_stopped` says that, and this message comes before it only if Jack closes the line first and then needs more than a second to end.
-- **`interrupt` during a turn:** `accepted` means that the daemon told Jack to stop. An `interrupt` names no turn: it stops the one that runs when it reaches Jack. If the turn that the person meant has just ended by itself and the turn of the next prompt has begun, that next turn is stopped, also if another device sent its prompt. If no turn runs at that moment, because the last one has ended or the next one has not begun, the answer is `accepted` too, and nothing is stopped. A stopped turn is over when its `result` comes. Prompts that still wait then get their turns all the same. Without the line, the answer is `busy`, and `message` says why.
+- **`interrupt` during a turn:** the daemon tells Jack to stop, and waits. `accepted` means that the turn is over. It does not mean that the interrupt ended it: the `result` says how it ended. An `interrupt` names no turn: it stops the one that runs when it reaches Jack. If the turn that the person meant has just ended by itself and the turn of the next prompt has begun, that next turn is stopped, also if another device sent its prompt. If the daemon knows of no turn that runs, the answer is `accepted` too, and nothing is stopped. Prompts that still wait get their turns all the same. Without the line, the answer is `busy`, and `message` says why.
+- **`cannot_interrupt`:** the `interrupt` had no effect, and as far as the daemon knows, the turn goes on. Either Jack refused it and the turn did not end within two seconds after that, or nothing was heard from Jack for ten seconds. `message` says which. Jack may ask again in this turn. Stopping the session ends it, but a command that runs may go on. If the turn ends later, its `result` comes as always.
+- **An `interrupt` right after a prompt:** for the daemon a turn runs as soon as Jack is given its prompt, or as soon as the turn before it is over if the prompt waited. Jack begins to work on it a moment later, after its `init`, and until then it refuses an `interrupt`. So the answer is `cannot_interrupt`, although this turn can be interrupted: another `interrupt` a moment later can stop it.
+- **What was open when that `interrupt` came:** the daemon denies it, or declines it for a question, as if the device had answered. It does that before it answers `cannot_interrupt`, and `message` says so, or that the request may still be open if that failed. The daemon touches nothing that Jack asked later, and no request that somebody has answered. If that answer was an `allow`, the request may still be carried out, and `message` says that. If it was an answer to a question, `message` says that somebody answered it. After a `deny` by hand it says nothing about the request.
+- **More than one `interrupt` for a turn:** one that comes while another waits for its answer, from whichever device, is not sent to Jack. It gets the same answer. At most 64 of one connection wait at a time, and the next one gets `busy`.
+
+### A turn that Jack begins by itself
+
+When a command that Jack had moved to the background ends, Jack can go on without a prompt. The daemon sends `pilot_turn_started` before the first message or request of such a turn. From then until the next `result`, or until Jack ends, a turn runs: `running` in `ready` is `true`, and an `interrupt` is for this turn.
+
+- **How the daemon knows:** each turn for a prompt begins with Jack's `system` message of subtype `init`. So after a `result`, an `assistant` message or a request without an `init` before it is the beginning of such a turn.
+- **One that is not announced:** if Jack says and asks nothing in it, its `result` is the first that can be seen. Then there is no `pilot_turn_started`, and that `result` ends no turn.
+- **Prompts:** it answers none. One that was sent meanwhile waits and gets its own turn, with an `init`.
+- **An `interrupt`:** the Jack that the daemon was tested with refuses one in such a turn, so the answer is `cannot_interrupt`.
+- **An older daemon** does not send this message.
 
 ### Lines that could not be passed on
 
@@ -162,7 +194,7 @@ When a line from Jack cannot be passed on, the daemon sends `pilot_line_dropped`
 
 When Jack ends in the middle of a turn, the daemon sends `pilot_turn_lost`. It stands for the running turn **and** for every accepted prompt that waited behind it. Their answers never come, and nobody sends them again by itself. "Lost" is about the answer: Jack may have done a part of the work already.
 
-Jack runs the prompts one after the other, one turn each, so the lost ones are those after the prompt of the last turn that ended. A prompt can be sent during an earlier turn, so go by their order and not by where the end of a turn stands: among the `pilot_prompt` messages since `pilot_session_started`, one is answered for each turn that has ended. A turn begins with Jack's `system` message of subtype `init` and ends with a `result`; a `result` without a new `init` before it is about work in the background and ends no further turn. A prompt whose `say` got an `error` can be in the history too; it never ran and does not count.
+Jack runs the prompts one after the other, one turn each, so the lost ones are those after the prompt of the last turn that ended. A prompt can be sent during an earlier turn, so go by their order and not by where the end of a turn stands: among the `pilot_prompt` messages since `pilot_session_started`, one is answered for each turn with an `init` that has ended. Such a turn begins with Jack's `system` message of subtype `init` and ends with a `result`; a `result` without a new `init` before it is about work in the background and answers no prompt. If Jack ends in a turn that it began by itself, `pilot_turn_lost` comes too, also when no prompt is without its answer. A prompt whose `say` got an `error` can be in the history too; it never ran and does not count.
 
 ### After an error
 
@@ -173,7 +205,7 @@ These errors close the connection:
 - `no_such_session` on a session connection
 - `bad_frame` for the first message
 
-After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `no_such_device`, `not_running`, `busy` and `not_pending`.
+After any other error the connection stays open. This includes `bad_frame` for a later message, `unknown_op`, `no_such_device`, `not_running`, `bad_endpoint`, `busy`, `not_pending` and `cannot_interrupt`.
 
 On the control connection, an error that belongs to a request is a reply with the `id` of that request. This includes `no_such_session`, which does not close a control connection. If the daemon could not read an `id`, it sends the connection's own error (`control_link.error.json`).
 
@@ -215,9 +247,11 @@ A newer app or daemon can send a type that the other side does not know. This mu
 | `no_such_project` | There is no project with this name. |
 | `no_such_session` | There is no session with this id. A session connection closes. |
 | `no_such_device` | No paired device has this fingerprint. |
-| `not_running` | The session exists, but Jack does not run in it. Also an answer to `start_session` and `resume_session`: see below. |
+| `not_running` | The session exists, but Jack does not run in it. Also an answer to `start_session` and `resume_session`: see below. For `register_push` and `unregister_push`: this Mac has no push server that it can use. |
+| `bad_endpoint` | The address in `register_push` is not one on the push server of this Mac. |
 | `busy` | The session or the daemon cannot do this now. Try again later. |
 | `not_pending` | The request is not open: it was already answered, its turn or session ended, or it never existed. For `confirm_test`: this device has no open test with that `id`. |
+| `cannot_interrupt` | An `interrupt` had no effect, and as far as the daemon knows, the turn goes on. |
 
 `start_session` and `resume_session` get `not_running` for one of three reasons, and `message` says which. What Jack wrote first is not what the daemon expects, so this version of Jack isn't supported. Or Jack did not write its first message in time. In both cases the daemon has stopped it. Or the daemon can't use its file with the model settings, and its environment has not all that Jack needs. Then Jack was not started, and this stays so until the daemon is started again. Each time there is no new session, and a resumed one is as before; don't try again by itself. A Jack that ends by itself without writing anything is not this error: the reply is `started` or `resumed`, and `pilot_session_stopped` with `requested` false follows in the session.
 

@@ -46,6 +46,7 @@ internal fun piecesOf(request: PermissionRequest): List<RequestPiece> {
     val pieces = ArrayList<RequestPiece>()
     fun exact(text: String) {
         val parts = marked(text)
+        if (parts.canTurn) pieces += RequestPiece.Note(R.string.approval_order)
         parts.mapTo(pieces) { RequestPiece.Exact(it) }
         if (parts.isEmpty()) pieces += RequestPiece.Note(R.string.approval_empty)
     }
@@ -59,7 +60,9 @@ internal fun piecesOf(request: PermissionRequest): List<RequestPiece> {
         }
         input.isEmpty() -> pieces += RequestPiece.Note(R.string.approval_no_input)
         else -> for ((name, value) in ordered(input)) {
-            marked(name.ifEmpty { "\"\"" }).mapTo(pieces) { RequestPiece.Name(it) }
+            val names = marked(name.ifEmpty { "\"\"" })
+            if (names.canTurn) pieces += RequestPiece.Note(R.string.approval_order)
+            names.mapTo(pieces) { RequestPiece.Name(it) }
             exact(textOf(value))
         }
     }

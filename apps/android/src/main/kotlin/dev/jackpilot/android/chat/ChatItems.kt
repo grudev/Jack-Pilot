@@ -7,6 +7,7 @@ import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.chat.ROW_TEXT
 import dev.jackpilot.core.chat.Ref
 import dev.jackpilot.core.session.Prompt
+import dev.jackpilot.core.wire.ResolvedBy
 
 /** The most characters of one line that the Mac or Jack wrote into a text of ours. */
 private const val LINE = 300
@@ -216,6 +217,14 @@ private fun askedNote(key: String, asked: ChatRow.Kind.Asked): ChatItem.Note {
             null -> R.string.chat_asked
         }
         return ChatItem.Note(key, text, listOf(subject))
+    }
+    if (asked.by == ResolvedBy.DAEMON) {
+        // Not a device that said no: the turn or the session ended first.
+        return if (asked.isQuestion == null) {
+            ChatItem.Note(key, R.string.chat_request_nobody)
+        } else {
+            ChatItem.Note(key, R.string.chat_nobody_answered, listOf(subject))
+        }
     }
     return when (asked.isQuestion) {
         true -> ChatItem.Note(

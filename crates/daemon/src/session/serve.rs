@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::task::JoinSet;
 
 use super::approvals::Reply;
+use super::interrupt::{self, Outcome};
 use super::log::note;
 use super::manager::{blocking, session_id};
 use super::{Error, ErrorKind, Follower, Manager, Prompt, Session};
@@ -16,8 +17,9 @@ use crate::audit::{self, Action, Who};
 use crate::devices::Device;
 use crate::net::{check_hello, Connection, Outgoing, Path, Refusal, SendError, NO_HELLO};
 
-/// How many answers of one client may wait for the disk and for Jack at a time. The next one is refused.
-const MAX_ANSWERS: usize = 64;
+/// How many answers of one client may wait for the disk and for Jack at a time, and how many interrupts. The
+/// next one is refused.
+const MAX_WAITING: usize = 64;
 
 /// Serves a session connection until it is over. Other connections are not for this function, and it
 /// closes them.
@@ -51,6 +53,8 @@ pub async fn serve(mut connection: Connection, manager: Manager) {
     // Beside the others too: an answer waits until Jack has confirmed it, and an interrupt must not wait for
     // that. One that has not begun ends with the connection, and then nobody has answered.
     let mut answers = JoinSet::new();
+    // Those that Jack was told of. They have a set of their own, so that no number of answers holds one up.
+    let mut interrupts = JoinSet::new();
     loop {
         let message = tokio::select! {
             message = connection.incoming.next() => message,
@@ -71,6 +75,20 @@ pub async fn serve(mut connection: Connection, manager: Manager) {
             )) if is_full(&mut answers) => {
                 let what = "too many answers of this connection wait; this one changed nothing";
                 error(Some(id), error_code::BUSY, what)
+            }
+            // Jack is told before the next message is read, so nothing overtakes it.
+            Ok(Some(ClientFrame::Interrupt { id })) if !is_full(&mut interrupts) => {
+                match interrupt(&session, &manager, device).await {
+                    Ok(done) => {
+                        let to_client = to_client.clone();
+                        interrupts.spawn(async move {
+                            let reply = outcome(id, "an interrupt", interrupt::known(done).await);
+                            let _ = send(&to_client, &reply).await;
+                        });
+                        continue;
+                    }
+                    Err(e) => outcome(id, "an interrupt", Err(e)),
+                }
             }
             Ok(Some(message)) if is_answer(&message) => {
                 let (manager, to_client) = (manager.clone(), to_client.clone());
@@ -163,9 +181,9 @@ fn read(message: &str) -> Result<Option<ClientFrame>, Option<String>> {
 }
 
 /// Without a wait: the client could not interrupt meanwhile.
-fn is_full(answers: &mut JoinSet<()>) -> bool {
-    while answers.try_join_next().is_some() {}
-    answers.len() >= MAX_ANSWERS
+fn is_full(waiting: &mut JoinSet<()>) -> bool {
+    while waiting.try_join_next().is_some() {}
+    waiting.len() >= MAX_WAITING
 }
 
 fn is_answer(message: &ClientFrame) -> bool {
@@ -190,9 +208,10 @@ async fn carry_out(
             let done = say(session, manager, device, &id, text).await;
             outcome(id, "a prompt", done)
         }
+        // Only if as many as may be wait already.
         ClientFrame::Interrupt { id } => {
-            let done = interrupt(session, manager, device).await;
-            outcome(id, "an interrupt", done)
+            let what = "too many interrupts of this connection wait; this one changed nothing";
+            error(Some(id), error_code::BUSY, what)
         }
         ClientFrame::PermissionReply {
             request_id,
@@ -258,9 +277,13 @@ async fn say(
     session.prompt(prompt, record).await
 }
 
-async fn interrupt(session: &Arc<Session>, manager: &Manager, device: Device) -> Result<(), Error> {
+async fn interrupt(
+    session: &Arc<Session>,
+    manager: &Manager,
+    device: Device,
+) -> Result<Outcome, Error> {
     let (this, audit) = (session.clone(), manager.audit().clone());
-    let by = device.name.clone();
+    let (by, is_paired) = (device.clone(), is_paired(manager, &device));
     let record = move || {
         let id = this.id().to_string();
         let session = audit::Session {
@@ -269,7 +292,7 @@ async fn interrupt(session: &Arc<Session>, manager: &Manager, device: Device) ->
         };
         audit.record(Who::device(&device), Action::Interrupt { session })
     };
-    session.interrupt(by, record).await
+    session.interrupt(by, is_paired, record).await
 }
 
 async fn answer(
@@ -279,9 +302,14 @@ async fn answer(
     request: String,
     reply: Reply,
 ) -> Result<(), Error> {
-    let (manager, key) = (manager.clone(), device.fingerprint);
-    let is_paired = move || manager.device(&key).is_some();
+    let is_paired = is_paired(manager, &device);
     session.answer(request, reply, device, is_paired).await
+}
+
+/// Asks each time whether the device is still trusted.
+fn is_paired(manager: &Manager, device: &Device) -> impl Fn() -> bool + Clone + Send + Sync {
+    let (manager, key) = (manager.clone(), device.fingerprint);
+    move || manager.device(&key).is_some()
 }
 
 fn error(reference: Option<String>, code: &str, message: &str) -> AgentFrame {

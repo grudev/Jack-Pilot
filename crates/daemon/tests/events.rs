@@ -200,8 +200,10 @@ async fn events_none_for_an_interrupted_turn() {
 
     phone.says("Work").await;
     phone.until_said("Working").await;
-    assert_eq!(phone.interrupts().await, accepted());
+    let stop = phone.stops(&setup, 1).await;
+    setup.until_stops_are_done(1);
     setup.let_go("one");
+    assert_eq!(phone.outcome(&stop).await, accepted());
     phone.until_turns(1).await;
     let result = phone
         .until_frames(1, |f| f["msg"]["type"] == "result")
@@ -610,4 +612,47 @@ async fn pairing_before_this_device_or_long_ago_is_not_told() {
         let names: Vec<_> = events.iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, told, "{events:?}");
     }
+}
+
+/// Its end is told once, and so is that of the turn for the prompt behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_with_a_waiting_prompt_is_counted_once() {
+    let own = json!([{ "ask": "touch a.txt" }, { "wait": "own" }]);
+    let script = json!([
+        [{ "say": "Hello" }, { "own": own }],
+        [{ "say": "Working" }, { "wait": "two" }],
+    ]);
+    let (setup, keys) = paired(script).await;
+    let mut news = Phone::control(&setup, &keys[1]).await;
+    let (session, mut phone) = begin(&setup, &keys[0], "login-fix").await;
+    phone.says("Say hello").await;
+    let first = expect(&mut news, &setup, &session, "done", "result").await;
+    let asked = expect(
+        &mut news,
+        &setup,
+        &session,
+        "question",
+        "permission_request",
+    )
+    .await;
+    let request = phone.request(1).await;
+    phone.says("Work").await;
+    assert_eq!(phone.decides(&request, "allow").await, accepted());
+    expect_handled(&mut news, &asked).await;
+    setup.let_go("own");
+    let own = expect(&mut news, &setup, &session, "done", "result").await;
+    assert_eq!(opened(&setup, &own)["msg"]["result"], "own turn");
+    assert!(id(&own) > id(&first));
+
+    // The prompt has not had its answer with that.
+    phone.until_said("Working").await;
+    let late = Phone::follow_as(&setup, &keys[1], &session).await;
+    assert_eq!(late.ready["running"], true);
+    setup.let_go("two");
+    let last = expect(&mut news, &setup, &session, "done", "result").await;
+    assert_eq!(opened(&setup, &last)["msg"]["result"], "turn 2");
+    let late = Phone::follow_as(&setup, &keys[1], &session).await;
+    assert_eq!(late.ready["running"], false);
+    let began = |m: &&Value| m["msg"]["type"] == "pilot_turn_started";
+    assert_eq!(setup.log(&session).iter().filter(began).count(), 1);
 }

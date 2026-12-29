@@ -216,7 +216,11 @@ internal class ApprovalModel(
         }
         val mine = Yes(open, request)
         yes = mine
-        val question = YesQuestion(open.title, shown(request.tool), startOf(request))
+        val question = YesQuestion(
+            open.title,
+            inNumbers(shown(request.tool)),
+            inNumbers(startOf(request)),
+        )
         mine.takeBack = prompt.ask(question, lock) { step -> onStep(mine, step) }
     }
 

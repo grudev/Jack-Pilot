@@ -76,6 +76,9 @@ const LIMITS: Limits = Limits {
 /// the background ends after a turn, Jack reports about it with one more `result`. Only a real turn has
 /// a `system`/`init` message, the first one already when Jack starts. So a result answers the turn of
 /// the last `init`, however many there are.
+///
+/// Jack's own turn, about work in the background, has no `init`. If anything comes before its result, the
+/// daemon has written down that it began, and it runs from there to that result. It answers no prompt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Turns {
     /// Those in the log.
@@ -85,18 +88,21 @@ struct Turns {
     unsent: u64,
     begun: u64,
     answered: u64,
+    /// Jack has begun a turn by itself, and its result is not there yet.
+    #[serde(default)]
+    own: bool,
     /// The last thing in the log about Jack is that it ended.
     stopped: bool,
 }
 
 impl Turns {
     fn running(&self) -> bool {
-        self.answered + self.unsent < self.prompts
+        self.own || self.answered + self.unsent < self.prompts
     }
 
-    /// Whether a prompt in the log has no answer, also one that Jack never got.
+    /// Whether a prompt in the log has no answer, also one that Jack never got, or Jack's own turn no end.
     fn owes(&self) -> bool {
-        self.answered < self.prompts
+        self.own || self.answered < self.prompts
     }
 
     fn add(&mut self, effect: &Effect) {
@@ -105,7 +111,11 @@ impl Turns {
             Effect::Started => *self = Self::default(),
             Effect::Stopped => self.stopped = true,
             Effect::Init => self.begun += 1,
-            Effect::Result => self.answered = self.begun,
+            Effect::OwnTurn => self.own = true,
+            Effect::Result => {
+                self.answered = self.begun;
+                self.own = false;
+            }
             Effect::Prompt { .. } => {
                 self.prompts += 1;
                 self.unsent += 1;
@@ -121,8 +131,13 @@ pub(super) enum Effect {
     Started,
     Stopped,
     Init,
+    /// A turn begins that no prompt asked for.
+    OwnTurn,
     Result,
-    Prompt { id: Arc<str>, text: [u8; 32] },
+    Prompt {
+        id: Arc<str>,
+        text: [u8; 32],
+    },
 }
 
 impl Effect {
@@ -136,6 +151,7 @@ impl Effect {
             DROPPED if text("was") == dropped_type::RESULT => Self::Result,
             "pilot_session_started" => Self::Started,
             "pilot_session_stopped" => Self::Stopped,
+            "pilot_turn_started" => Self::OwnTurn,
             "pilot_prompt" => Self::Prompt {
                 id: text("id").into(),
                 text: hash(text("text")),
@@ -397,6 +413,8 @@ pub(super) struct History {
     held: Mutex<Held>,
     newest: watch::Sender<u64>,
     in_turn: watch::Sender<bool>,
+    /// How many turns have ended since this daemon has the log.
+    over: watch::Sender<u64>,
     /// The daemon ended in the middle of a turn, and this is the first look at the log since then.
     cut_off: bool,
 }
@@ -419,6 +437,18 @@ impl History {
 
     pub fn in_turn(&self) -> watch::Receiver<bool> {
         self.in_turn.subscribe()
+    }
+
+    /// The number of the turn that runs, or `None`. It is over when [`History::over`] has another one.
+    pub fn turn(&self) -> Option<u64> {
+        // Held, so that it does not end in between.
+        let held = self.held();
+        (!held.ended && held.turns.running()).then(|| *self.over.borrow())
+    }
+
+    /// Changes when a turn ends, once its result can be read, and when Jack ends.
+    pub fn over(&self) -> watch::Receiver<u64> {
+        self.over.subscribe()
     }
 
     pub fn known(&self, id: &str) -> Option<Known> {
@@ -493,6 +523,7 @@ impl History {
     fn end(&self) -> bool {
         let mut held = self.held();
         held.ended = true;
+        self.over.send_modify(|over| *over += 1);
         self.show(&held);
         held.turns.owes()
     }
@@ -637,6 +668,7 @@ impl Writer {
             held: Mutex::new(held),
             newest: watch::Sender::new(0),
             in_turn: watch::Sender::new(false),
+            over: watch::Sender::new(0),
             cut_off: false,
         });
         // Also looks for an access list that the folder has inherited.
@@ -741,6 +773,7 @@ impl Writer {
             dir: dir.into(),
             newest: watch::Sender::new(held.newest),
             in_turn: watch::Sender::new(false),
+            over: watch::Sender::new(0),
             held: Mutex::new(held),
             cut_off: !turns.stopped && turns.owes(),
         });
@@ -823,6 +856,11 @@ impl Writer {
         // Before the turn, so that whoever waits for its end finds the answer here.
         self.history.newest.send_replace(held.newest);
         self.history.show(&held);
+        let results = entries.iter().filter(|e| e.effect == Effect::Result);
+        let results = results.count() as u64;
+        if results > 0 {
+            self.history.over.send_modify(|over| *over += results);
+        }
         drop(held);
         // Last, so that whoever hears of a message finds it.
         if let Some(teller) = &self.teller {

@@ -21,9 +21,9 @@ use super::approvals::{By, Reply};
 use super::folder::Identity;
 use super::log::Writer;
 use super::process::{Failed, Process, Start};
-use super::tests::{again, within, Setup, CHILD_DIR, TIMES};
-use super::{End, Error, ErrorKind, Follower, Times};
-use crate::audit::{Action, Audit};
+use super::tests::{again, named, turn_is_over, within, Setup, CHILD_DIR, TIMES};
+use super::{interrupt, End, Error, ErrorKind, Follower, Times};
+use crate::audit::{Action, Audit, Who};
 use crate::devices::Device;
 use crate::jack::bridge::Author;
 use crate::jack::launch;
@@ -107,6 +107,7 @@ impl Jack {
             session: ("a session".into(), "login-fix".into()),
             audit: self.audit.clone(),
             is_paired: Box::new(|| true),
+            after_stop: false,
         };
         let id = request["request_id"].as_str().unwrap().to_string();
         let approvals = self.process.approvals();
@@ -529,4 +530,61 @@ fn real_bridge_a_shell_child_has_no_end() {
     let said = [out.stdout, out.stderr].map(|s| String::from_utf8_lossy(&s).into_owned());
     assert!(out.status.success(), "{}{}", said[0], said[1]);
     assert!(said[0].contains("a real session ran"), "{}", said[0]);
+}
+
+/// Nobody meant the next turn, so Jack hears nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_is_not_sent_if_its_turn_ends_while_it_is_recorded() {
+    let script = json!([[{ "ask": "touch a.txt" }], [{ "ask": "touch b.txt" }]]);
+    let setup = Setup::new(script, TIMES);
+    let session = setup.start().await;
+    let (_, mut follower) = session.follow(0).unwrap();
+    let mut request = async || {
+        within(async {
+            loop {
+                for frame in follower.read().unwrap() {
+                    let frame: Value = serde_json::from_str(&frame).unwrap();
+                    if frame["type"] == "permission_request" {
+                        return frame["request_id"].as_str().unwrap().to_string();
+                    }
+                }
+                assert!(follower.wait().await);
+            }
+        })
+        .await
+    };
+    setup.prompt(&session, "One").await.unwrap();
+    setup.prompt(&session, "Two").await.unwrap();
+    let first = request().await;
+
+    let key = jack_pilot_proto::Identity::generate().unwrap();
+    let phone = Device::new(key.fingerprint, "Phone 1".into(), "alex".into());
+    let (begins, has_begun) = tokio::sync::oneshot::channel();
+    let (go_on, goes_on) = std::sync::mpsc::channel();
+    let (id, audit) = (session.id().to_string(), setup.state.audit());
+    let record = move || {
+        begins.send(()).unwrap();
+        goes_on.recv_timeout(Duration::from_secs(60))?;
+        let session = named(&id);
+        audit.record(Who::ThisMachine, Action::Interrupt { session })
+    };
+    let (this, device) = (session.clone(), phone.clone());
+    let stop = tokio::spawn(async move { this.interrupt(device, || true, record).await });
+    within(has_begun).await.unwrap();
+    let no = Reply::Decision(Decision::Deny);
+    let denied = session.answer(first, no, phone, || true);
+    within(denied).await.unwrap();
+    let second = request().await;
+    go_on.send(()).unwrap();
+    let outcome = within(stop).await.unwrap().unwrap();
+    within(interrupt::known(outcome)).await.unwrap();
+
+    // Jack takes everything on its line in order. So the interrupt would be there before this answer.
+    let phone = Device::new(key.fingerprint, "Phone 1".into(), "alex".into());
+    let yes = Reply::Decision(Decision::Allow);
+    within(session.answer(second, yes, phone, || true))
+        .await
+        .unwrap();
+    assert!(!setup.root.join("came").exists());
+    turn_is_over(&session).await;
 }

@@ -14,6 +14,7 @@ import dev.jackpilot.core.wire.ErrorCode
 import dev.jackpilot.core.wire.Incoming
 import dev.jackpilot.core.wire.PendingRequest
 import dev.jackpilot.core.wire.PermissionRequest
+import dev.jackpilot.core.wire.PushInfo
 import java.net.InetAddress
 import java.time.Duration
 import kotlinx.serialization.json.buildJsonObject
@@ -221,6 +222,9 @@ class FakeNetwork(val scheduler: ManualScheduler) : Transport {
 
     fun of(path: String) = sockets.filter { it.path == path }
 
+    /** What the Mac says about push. */
+    var push: PushInfo? = null
+
     override fun open(
         address: InetAddress,
         port: Int,
@@ -251,7 +255,7 @@ class FakeNetwork(val scheduler: ManualScheduler) : Transport {
             if (socket.isServed) return
             socket.isServed = true
             ControlHello.decode(text)
-            socket.toPhone += ControlLink.Ready(PROTO).encode()
+            socket.toPhone += ControlLink.Ready(PROTO, push).encode()
             socket.toPhone += ControlEvent.Addresses(announced).encode()
             return
         }
@@ -295,6 +299,13 @@ class MacRecorder : MacClient.Listener {
     }
 
     override fun lastEvent() = stored
+
+    /** What the Mac said about push, and the state then. */
+    val pushes = mutableListOf<Pair<PushInfo?, LinkState>>()
+
+    override fun onPush(push: PushInfo?) {
+        pushes += push to states.last()
+    }
 
     override fun onState(state: LinkState) {
         states += state

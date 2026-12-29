@@ -33,6 +33,9 @@ on the line. The steps:
   {"unsaved": 0.5}        only as the first: this many seconds before the prompt is in the conversation
   {"result": {}}          these fields in the turn's own `result`, in place of its own or besides them
   {"background": "text"}  one more `result` after the turn's own, as for work in the background
+  {"own": []}             after the turn, one more with these steps that Jack begins by itself. It has no `init`, and
+                          of what it does only the requests and the `result` can be seen, unless a step says
+                          something. Like Jack it is not busy then, so it refuses an interrupt
   {"ask": "command"}      a request to run this command, and what became of it. Nothing runs
   {"write": "path"}       a request to write this file, and what became of it. Nothing is written
   {"tool": ["Name", {}]}  a request to use this tool with this input, and what became of it. Nothing runs
@@ -41,7 +44,9 @@ on the line. The steps:
                           more than one option, and the labels of its options
   {"hang_up": true}       the end of the line, as when Jack cannot write to it
   {"line": "text"}        text for the line alone, as it is
-  {"over": true}          from now on no turn runs for an interrupt, as when one comes just after the end
+  {"over": true}          from now on no turn runs for an interrupt, as when one comes just after the end. With
+                          false, one does
+  {"deaf": true}          from now on Jack does nothing with an interrupt, and says nothing to it
   {"ignore": 1}           this many of the next answers get nothing at all, as if Jack still had them to read
   {"refuse": 1}           this many of the next answers, after those to ignore, get an error in place of what
                           they ask for
@@ -55,8 +60,9 @@ on only with one that is there, and begins only one that is not.
 Every prompt that arrives is added to `received` beside the script, one JSON string per line. Every Jack
 that runs a session is added to `started`, with its number and whether it goes on with one, its arguments and
 the tools for which it has to ask. One that refuses the line is added to `refused` in the same way. Every
-interrupt is added to `interrupts` once Jack has done what it does with it: who it came from, and whether it
-stopped a turn. Every answer to a request is added to `answers` as it came, before anything is done with it.
+interrupt is added to `came` as soon as it is on the line, as it came. It is added to `interrupts` once Jack has
+done what it does with it: who it came from, and whether it stopped a turn. Every answer to a request is added to
+`answers` as it came, before anything is done with it.
 """
 
 import argparse
@@ -105,10 +111,13 @@ class Line:
         self.greeted = self.closed = self.busy = self.interrupted = False
         self.requests = 0
         # What the script does with answers.
-        self.ignores, self.refuses, self.slow, self.look = 0, 0, None, None
+        self.ignores, self.refuses, self.slow, self.look, self.deaf = 0, 0, None, None, False
         # From the id of each open request to its answer.
         self.open = {}
+        # Read ahead, so that a test can see what came while Jack is still slow with something else.
+        self.came = queue.Queue()
         threading.Thread(target=self.listen, daemon=True).start()
+        threading.Thread(target=self.work, daemon=True).start()
 
     def write(self, text):
         try:
@@ -139,9 +148,18 @@ class Line:
     def listen(self):
         try:
             for line in self.socket.makefile("rb"):
-                self.take(json.loads(line.decode()))
+                frame = json.loads(line.decode())
+                if frame["type"] == "interrupt":
+                    with open(os.path.join(HERE, "came"), "a") as file:
+                        file.write(json.dumps(frame) + "\n")
+                self.came.put(frame)
         except (OSError, ValueError):
             pass
+        self.came.put(None)
+
+    def work(self):
+        while (frame := self.came.get()) is not None:
+            self.take(frame)
         self.close()
 
     def take(self, frame):
@@ -158,12 +176,13 @@ class Line:
         elif kind == "interrupt":
             if self.slow is not None:
                 time.sleep(self.slow)
-            stops = self.busy
+            stops = self.busy and not self.deaf
             if stops:
                 self.interrupted = True
                 self.cancel()
-            else:
-                self.refuse("busy", "no turn in flight to interrupt", frame)
+            elif not self.deaf:
+                # Jack does not name the message here.
+                self.refuse("busy", "no turn in flight to interrupt", {})
             with open(os.path.join(HERE, "interrupts"), "a") as file:
                 file.write(json.dumps({"author": frame["author"], "stopped": stops}) + "\n")
         elif kind in ("permission_reply", "question_reply"):
@@ -237,12 +256,16 @@ class Line:
 
 # Only with `--bridge-fd`.
 LINE = None
+# In a turn that Jack began by itself: nobody hears then which tool it uses.
+IS_OWN = False
 # In place of an answer when nobody gave one.
 CANCELLED = {"decision": "cancelled", "author": "cancelled", "declined": True}
 
 
 def tool(number, name, given, output, is_error):
     """Jack says first what it wants to do. `output` waits for the answer and returns what became of it."""
+    if IS_OWN:
+        return output()
     call = {"type": "tool_use", "id": f"call-{number}", "name": name, "input": given}
     emit({"type": "assistant", "message": {"role": "assistant", "content": [call]}})
     text = output()
@@ -309,6 +332,26 @@ def result(text, subtype="success", fields={}):
     emit({**message, **fields})
 
 
+def end_of_turn(text, fields):
+    if LINE and LINE.interrupted:
+        emit({
+            "type": "result", "subtype": "error", "is_error": True, "result": "",
+            "stop_reason": "interrupted",
+        })
+    else:
+        result(text, fields=fields)
+    if LINE:
+        LINE.busy = LINE.interrupted = False
+
+
+def own_turn(steps):
+    global IS_OWN
+    IS_OWN = True
+    fields, _ = play(steps)
+    IS_OWN = False
+    end_of_turn("own turn", fields)
+
+
 def open_files():
     found = []
     for fd in sorted(map(int, os.listdir("/dev/fd"))):
@@ -333,7 +376,8 @@ def serve(seconds):
 
 
 def play(steps):
-    """Returns the fields for the result of the turn, and the texts of the results that come after it."""
+    """Returns the fields for the result of the turn, and what comes after it: the text of a result, or the steps of a
+    turn that Jack begins by itself."""
     fields, later = {}, []
     for number, step in enumerate(steps, 1):
         if LINE and LINE.interrupted:
@@ -368,7 +412,7 @@ def play(steps):
             os._exit(value)
         elif what == "result":
             fields.update(value)
-        elif what == "background":
+        elif what in ("background", "own"):
             later.append(value)
         elif what == "ask":
             ask(number, "Bash", {"command": value, "description": "Run it"})
@@ -386,7 +430,9 @@ def play(steps):
             with LINE.changed:
                 LINE.write(value)
         elif what == "over":
-            LINE.busy = False
+            LINE.busy = not value
+        elif what == "deaf":
+            LINE.deaf = value
         elif what == "ignore":
             LINE.ignores = value
         elif what == "refuse":
@@ -535,18 +581,14 @@ def session(args, files):
             LINE.busy = True
         fields, later = play(steps)
         if LINE and LINE.interrupted:
-            emit({
-                "type": "result", "subtype": "error", "is_error": True, "result": "",
-                "stop_reason": "interrupted",
-            })
             later = []
-        else:
-            result(f"turn {turn}", fields=fields)
-        if LINE:
-            LINE.busy = LINE.interrupted = False
-        for text in later:
-            time.sleep(0.2)
-            result(text)
+        end_of_turn(f"turn {turn}", fields)
+        for more in later:
+            if isinstance(more, list):
+                own_turn(more)
+            else:
+                time.sleep(0.2)
+                result(more)
 
 
 def main():

@@ -131,6 +131,10 @@ impl Outside for Pretend {
         Ok(Some(format!("{answer}\n")))
     }
 
+    fn ask_unseen(&mut self, question: &str) -> Result<Option<String>> {
+        self.ask(question)
+    }
+
     fn run(&mut self, command: Command, limit: Duration) -> Result<Output> {
         let words = words(&command);
         self.moment(format!("run {}", words.join("|")));

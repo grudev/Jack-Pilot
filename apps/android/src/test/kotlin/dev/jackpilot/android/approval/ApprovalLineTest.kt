@@ -95,10 +95,12 @@ class ApprovalLineTest {
         mac.resolve("r-0", Decision.Deny, "@daemon")
         mac.ask("r-1")
         val phone = rig.Phone()
-        val session = phone.open()
         var clock = 0L
         val model = ApprovalModel { clock }
-        phone.onMain { model.attach(session) }
+        // In one step, as the app does it: what the Mac says before the model listens is lost.
+        val session = phone.onMain {
+            checkNotNull(phone.link.openSession("s1", "login-fix", rig.folder)).also(model::attach)
+        }
 
         fun sheetOf(id: String): OpenRequest {
             phone.until("the sheet of $id") { model.sheet?.request?.requestId == id }

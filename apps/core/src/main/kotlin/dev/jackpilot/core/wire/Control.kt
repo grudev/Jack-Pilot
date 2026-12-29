@@ -95,6 +95,27 @@ sealed interface ControlOp {
      */
     data class ConfirmTest(val test: String) : ControlOp
 
+    /**
+     * Where to push events for this phone. It takes the place of an earlier one. Only if [ControlLink.Ready] has
+     * `push`, and only an endpoint on the server that is named there. All of it is secret: whoever knows the
+     * endpoint can read and write the topic.
+     *
+     * @property endpoint the whole URL, as UnifiedPush gives it to the app
+     * @property publicKey base64url, without padding, of an uncompressed P-256 point
+     * @property authSecret 16 bytes, encoded like the key
+     */
+    data class RegisterPush(
+        val endpoint: String,
+        val publicKey: String,
+        val authSecret: String,
+    ) : ControlOp {
+        // Nothing of it gets into logs.
+        override fun toString(): String = "RegisterPush(..)"
+    }
+
+    /** Forget where to push for this phone. It is no error if there is nothing to forget. */
+    data object UnregisterPush : ControlOp
+
     companion object {
         internal fun read(fields: Fields, name: String): ControlOp? = with(fields) {
             when (name) {
@@ -108,6 +129,9 @@ sealed interface ControlOp {
                 "revoke_device" -> RevokeDevice(fingerprint())
                 "list_audit" -> ListAudit(optionalNumber("before"), optionalNumber("limit"))
                 "confirm_test" -> ConfirmTest(text("test"))
+                "register_push" ->
+                    RegisterPush(text("endpoint"), text("public_key"), text("auth_secret"))
+                "unregister_push" -> UnregisterPush
                 else -> null
             }
         }
@@ -150,6 +174,13 @@ private fun ControlOp.write(json: JsonObjectBuilder) = with(json) {
             put("op", "confirm_test")
             put("test", op.test)
         }
+        is ControlOp.RegisterPush -> {
+            put("op", "register_push")
+            put("endpoint", op.endpoint)
+            put("public_key", op.publicKey)
+            put("auth_secret", op.authSecret)
+        }
+        ControlOp.UnregisterPush -> put("op", "unregister_push")
     }
 }
 
@@ -173,11 +204,16 @@ sealed interface ControlMessage : WireMessage {
 
 /** About the control connection itself, not about one request. */
 sealed interface ControlLink : ControlMessage {
-    /** The answer to the hello. */
-    data class Ready(val proto: Int) : ControlLink {
+    /**
+     * The answer to the hello.
+     *
+     * @property push null if the daemon has no push server. Then ask nobody for a push address.
+     */
+    data class Ready(val proto: Int, val push: PushInfo? = null) : ControlLink {
         override fun toJson() = buildJsonObject {
             put("type", "ready")
             put("proto", proto)
+            push?.let { put("push", it.toJson()) }
         }
     }
 
@@ -193,10 +229,30 @@ sealed interface ControlLink : ControlMessage {
     companion object {
         internal fun read(fields: Fields, name: String): ControlLink? = with(fields) {
             when (name) {
-                "ready" -> Ready(proto())
+                "ready" -> Ready(proto(), optionalInner("push", PushInfo::read))
                 "error" -> Error(text("code"), text("message"))
                 else -> null
             }
+        }
+    }
+}
+
+/**
+ * The push server of the daemon, and whether this phone can be reached through it.
+ *
+ * @property server scheme, host and port, such as `https://ntfy.example.internal`. The usual port is left out
+ * @property registered the daemon has an address of this phone on that server. If not, register, also if the
+ * phone did before: the daemon forgets a subscription that the server does not know any more
+ */
+data class PushInfo(val server: String, val registered: Boolean) : WireMessage {
+    override fun toJson(): JsonObject = buildJsonObject {
+        put("server", server)
+        put("registered", registered)
+    }
+
+    companion object {
+        internal fun read(fields: Fields) = with(fields) {
+            PushInfo(server = text("server"), registered = flag("registered"))
         }
     }
 }
@@ -358,6 +414,12 @@ sealed interface ControlResult {
     /** The daemon has taken the [ControlOp.ConfirmTest]. */
     data object Confirmed : ControlResult
 
+    /** The subscription is saved, and the next new event goes there too. */
+    data object PushRegistered : ControlResult
+
+    /** The daemon has no subscription of this phone any more. */
+    data object PushUnregistered : ControlResult
+
     /** See [ErrorCode]. */
     data class Error(val code: String, val message: String) : ControlResult
 
@@ -374,6 +436,8 @@ sealed interface ControlResult {
                 "revoked" -> Revoked
                 "audit" -> Audit(innerList("entries", AuditEntry::read), optionalNumber("next"))
                 "confirmed" -> Confirmed
+                "push_registered" -> PushRegistered
+                "push_unregistered" -> PushUnregistered
                 "error" -> Error(text("code"), text("message"))
                 else -> null
             }
@@ -415,6 +479,8 @@ private fun ControlResult.write(json: JsonObjectBuilder) = with(json) {
             result.next?.let { put("next", it) }
         }
         ControlResult.Confirmed -> put("result", "confirmed")
+        ControlResult.PushRegistered -> put("result", "push_registered")
+        ControlResult.PushUnregistered -> put("result", "push_unregistered")
         is ControlResult.Error -> {
             put("result", "error")
             put("code", result.code)

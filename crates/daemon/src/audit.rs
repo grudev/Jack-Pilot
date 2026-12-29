@@ -176,6 +176,9 @@ pub enum Action<'a> {
         request: &'a str,
         tool: &'a str,
         input: &'a Value,
+        /// Only if it was no answer by hand.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
     },
     /// Jack's questions, and what was chosen.
     Answered {
@@ -186,6 +189,9 @@ pub enum Action<'a> {
         declined: bool,
         /// From the id of a question.
         answers: &'a BTreeMap<String, Vec<String>>,
+        /// As in `Denied`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
     },
     /// The answer that an earlier entry has for this request did not count, or nobody knows whether it did.
     AnswerFailed {
@@ -762,8 +768,20 @@ mod tests {
                     request,
                     tool,
                     input: &input,
+                    reason: None,
                 },
                 json!({"action": "denied", "session": in_session, "request": "r-1", "tool": "Bash", "input": input}),
+            ),
+            (
+                Action::Denied {
+                    session,
+                    request,
+                    tool,
+                    input: &input,
+                    reason: Some(reason),
+                },
+                json!({"action": "denied", "session": in_session, "request": "r-1", "tool": "Bash", "input": input,
+                    "reason": "wrong code"}),
             ),
             (
                 Action::Answered {
@@ -772,6 +790,7 @@ mod tests {
                     questions: &questions,
                     declined: false,
                     answers: &chosen,
+                    reason: None,
                 },
                 json!({"action": "answered", "session": in_session, "request": "r-1",
                     "questions": questions, "declined": false, "answers": {"q0": ["login-fix"]}}),
@@ -835,6 +854,7 @@ mod tests {
             questions,
             declined: true,
             answers: &none,
+            reason: None,
         };
         assert_eq!(shown(declined), "Which one?\n(declined)");
         let chosen = vec!["login-fix".into(), "a\n= b".into()];
@@ -845,6 +865,7 @@ mod tests {
             questions,
             declined: false,
             answers: &answers,
+            reason: None,
         };
         assert_eq!(shown(answered), "Which one?\n= login-fix\n= a\n\t= b");
     }

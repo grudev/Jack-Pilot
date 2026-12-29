@@ -1,0 +1,7 @@
+{
+  "id": 16,
+  "op": "register_push",
+  "endpoint": "https://ntfy.example.internal/upAbCdEf123456?up=1",
+  "public_key": "BAUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU",
+  "auth_secret": "BgYGBgYGBgYGBgYGBgYGBg"
+}

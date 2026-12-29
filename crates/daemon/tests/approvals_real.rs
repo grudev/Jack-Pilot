@@ -404,3 +404,39 @@ async fn real_bridge_one_yes_runs_a_command_once() {
     switched.end();
     repeating.end();
 }
+
+/// A command in the background ends, and Jack goes on by itself. This Jack refuses an interrupt then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a real Jack that takes a line"]
+async fn real_bridge_an_interrupt_in_jacks_own_turn_says_what_happened() {
+    let input = json!({ "command": "sleep 2", "description": "Wait", "run_in_background": true });
+    let script = vec![Some(("Bash", input)), None, run("touch own.txt"), None];
+    let Some((setup, key, session)) = real(script).await else {
+        return;
+    };
+    let mut phone = Phone::follow_as(&setup, &key, &session).await;
+    phone.says("Try it").await;
+    let command = phone.request(1).await;
+    assert_eq!(phone.decides(&command, "allow").await, accepted());
+    let request = phone.request(2).await;
+    assert_eq!(request["input"]["command"], "touch own.txt");
+    let kinds: Vec<_> = phone.frames.iter().rev().take(3).collect();
+    assert_eq!(kinds[1]["msg"]["type"], "pilot_turn_started", "{kinds:?}");
+    assert_eq!(kinds[2]["msg"]["type"], "result", "{kinds:?}");
+
+    let refused = phone.interrupts().await;
+    assert_eq!(refused["code"], "cannot_interrupt", "{refused}");
+    let why = refused["message"].as_str().unwrap();
+    assert!(why.starts_with("Jack did not take this stop."), "{why}");
+    assert!(why.contains("The open request was denied."), "{why}");
+    let end = phone.resolved(&request).await;
+    assert_eq!(
+        (&end["decision"], &end["by"]),
+        (&json!("deny"), &json!("Phone 1"))
+    );
+    phone.until_turns(2).await;
+    assert!(!setup.root.join("alex/shop-api/own.txt").exists());
+    // And nothing runs now.
+    assert_eq!(phone.interrupts().await, accepted());
+    println!("a real session ran");
+}

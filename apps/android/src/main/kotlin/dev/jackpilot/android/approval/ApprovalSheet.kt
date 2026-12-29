@@ -41,9 +41,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -200,6 +197,7 @@ private fun Piece(piece: RequestPiece) {
 }
 
 private fun LazyListScope.question(model: ApprovalModel, open: OpenRequest, choice: Choice) {
+    if (choice.explainsOrder) item { Quiet(stringResource(R.string.approval_order)) }
     items(choice.header) { Exact(it, Modifier.padding(top = 10.dp), JackColors.SecondaryText) }
     items(choice.text) { Exact(it) }
     val isMulti = choice.question.multiSelect
@@ -275,26 +273,6 @@ private fun Exact(
     )
 }
 
-/** With the signs that are not in the text itself in a colour of their own. */
-@Composable
-private fun Written(text: Marked, color: Color, style: TextStyle, modifier: Modifier = Modifier) {
-    val drawn = remember(text) {
-        buildAnnotatedString {
-            append(text.text)
-            for (mark in text.marks) {
-                addStyle(SpanStyle(color = JackColors.Machine), mark.first, mark.last + 1)
-            }
-        }
-    }
-    Text(
-        drawn,
-        modifier.clearAndSetSemantics { this.text = AnnotatedString(text.spoken) },
-        color = color,
-        // A command begins at the left, whatever its first letter is.
-        style = style.copy(textDirection = TextDirection.Ltr),
-    )
-}
-
 @Composable
 private fun Heading(text: String) {
     Text(
@@ -349,17 +327,20 @@ private fun Texts(problem: Word?, notice: Word?, reason: String?) {
     }
 }
 
-/** Also read out when it appears. */
+/** Also read out when it appears. It can name what a request is about, so it keeps the order too. */
 @Composable
 private fun Problem(text: String) {
     Text(
-        text,
+        inOrder(text),
         Modifier
             .fillMaxWidth()
             .background(JackPairs.Deny.container, JackShapes.Row)
-            .semantics { liveRegion = LiveRegionMode.Polite }
+            .clearAndSetSemantics {
+                this.text = AnnotatedString(text)
+                liveRegion = LiveRegionMode.Polite
+            }
             .padding(horizontal = 15.dp, vertical = 12.dp),
         color = JackPairs.Deny.content,
-        style = JackType.Body,
+        style = JackType.Body.copy(textDirection = TextDirection.Ltr),
     )
 }

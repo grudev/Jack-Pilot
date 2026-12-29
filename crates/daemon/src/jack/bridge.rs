@@ -295,8 +295,9 @@ impl Line {
 
     /// Stops the turn that runs, with every request that is open in it. `by` is who did.
     ///
-    /// False if nothing was sent, because the line has ended. Jack does not confirm it, and says `busy` if no
-    /// turn runs any more.
+    /// False if nothing was sent, because the line has ended. Jack does not confirm it. It says `busy` if no
+    /// turn runs any more or it has not begun to work on the prompt yet, and in a turn that it began by itself. It
+    /// names no message with that.
     pub fn interrupt(&self, _: Recorded, by: Author<'_>) -> bool {
         // Held, so that the line cannot end in between.
         let open = self.requests();

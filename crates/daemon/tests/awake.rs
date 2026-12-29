@@ -320,3 +320,23 @@ async fn awake_until_the_last_turn_ends() {
     assert!(alone > 0, "the turns did not overlap as planned");
     wait_for(me, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_keeps_the_mac_awake() {
+    let script = json!([[{ "own": [{ "say": "by itself" }, { "wait": 3 }] }]]);
+    let Some(daemon) = Daemon::here("own_turn_keeps_the_mac_awake", &script) else {
+        return;
+    };
+    let me = std::process::id();
+    let session = daemon.start().await;
+    daemon.prompt(&session).await;
+    // The turn of the prompt is over by then.
+    has_said(&session, "by itself").await;
+    let mut turn = session.in_turn();
+    let begun = turn.wait_for(|running| *running);
+    tokio::time::timeout(LIMIT, begun).await.unwrap().unwrap();
+    wait_for(me, 1);
+    assert!(in_turn(&session), "the assertion came too late");
+    turn_is_over(&session).await;
+    wait_for(me, 0);
+}

@@ -12,6 +12,7 @@ import dev.jackpilot.core.wire.ControlRequest
 import dev.jackpilot.core.wire.ControlResult
 import dev.jackpilot.core.wire.ErrorCode
 import dev.jackpilot.core.wire.Incoming
+import dev.jackpilot.core.wire.PushInfo
 import dev.jackpilot.core.wire.WireException
 import dev.jackpilot.core.wire.WirePath
 import dev.jackpilot.core.wire.numberOrNull
@@ -74,6 +75,9 @@ class MacClient(
          * stored. The Mac sends again what came after it.
          */
         fun lastEvent(): Long? = null
+
+        /** Once for each connection, after [LinkState.Live]. Null if the Mac has no push server. */
+        fun onPush(push: PushInfo?) = Unit
     }
 
     private val mac = Mac(
@@ -249,10 +253,16 @@ class MacClient(
             }
         }
 
-        private fun onReady(ready: ControlLink.Ready) = when {
-            ready.proto != PROTO -> mac.refused(LinkState.WrongVersion)
-            control.isReady -> control.complain()
-            else -> control.ready()
+        private fun onReady(ready: ControlLink.Ready) {
+            when {
+                ready.proto != PROTO -> mac.refused(LinkState.WrongVersion)
+                control.isReady -> control.complain()
+                else -> {
+                    control.ready()
+                    // Whoever heard of the state may have ended it.
+                    if (control.isReady) listener.onPush(ready.push)
+                }
+            }
         }
 
         private fun onError(error: ControlLink.Error) {

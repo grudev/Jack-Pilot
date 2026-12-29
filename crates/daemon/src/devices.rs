@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::tls::Trust;
+use jack_pilot_proto::wire::PushSubscription;
 use jack_pilot_proto::Fingerprint;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::audit::{Action, Audit, Recorded, Who};
 use crate::net::Live;
@@ -19,7 +20,7 @@ pub(crate) const FILE: &str = "devices.json";
 /// How long after a pairing a device that was away still hears of it, in milliseconds.
 const TOLD_FOR: u64 = 30 * 24 * 60 * 60 * 1000;
 
-/// No `Debug`: names of devices and people stay out of logs.
+/// No `Debug`: names of devices and people stay out of logs, and so does where to push.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
@@ -31,6 +32,10 @@ pub struct Device {
     pub paired_by: String,
     /// `None` until it connects for the first time.
     pub last_seen: Option<u64>,
+    /// Where to push events for it. Secret, so it is in nothing that lists devices. It is here so that one write
+    /// forgets it together with the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) push: Option<PushSubscription>,
 }
 
 impl Device {
@@ -42,6 +47,7 @@ impl Device {
             paired_at: now(),
             paired_by,
             last_seen: None,
+            push: None,
         }
     }
 }
@@ -74,6 +80,8 @@ struct Shared {
     revoking: Mutex<()>,
     /// The connections that hear of each new pairing, with their own device: see [`Devices::follow`].
     followers: Mutex<Vec<(Fingerprint, mpsc::UnboundedSender<Device>)>>,
+    /// Told when a device got a push subscription, or has none any more.
+    push_changed: watch::Sender<()>,
 }
 
 struct List {
@@ -134,6 +142,7 @@ impl Devices {
             changing: Mutex::new(()),
             revoking: Mutex::new(()),
             followers: Mutex::default(),
+            push_changed: watch::Sender::default(),
         })))
     }
 
@@ -156,6 +165,11 @@ impl Devices {
     pub fn list(&self) -> Vec<Device> {
         let list = self.0.list.read().unwrap_or_else(PoisonError::into_inner);
         sorted(&list.known)
+    }
+
+    pub(crate) fn get(&self, device: &Fingerprint) -> Option<Device> {
+        let list = self.0.list.read().unwrap_or_else(PoisonError::into_inner);
+        list.known.get(device).cloned()
     }
 
     fn has(&self, device: &Fingerprint) -> bool {
@@ -230,6 +244,61 @@ impl Devices {
         (missed, new)
     }
 
+    /// Where to push events for a device from now on. It is on disk when this returns, and after an error the
+    /// device keeps what it had. False if the device is not paired.
+    pub(crate) fn set_push(&self, device: &Fingerprint, push: PushSubscription) -> Result<bool> {
+        let _changing = self.changing();
+        let mut known = {
+            let mut list = self.list_mut();
+            if !list.known.contains_key(device) {
+                return Ok(false);
+            }
+            list.take_unsaved()
+        };
+        if let Some(entry) = known.get_mut(device) {
+            entry.push = Some(push.clone());
+        }
+        if let Err(e) = self.save(&known) {
+            // The file may have it all the same, if only the last sync failed.
+            self.list_mut().unsaved = true;
+            return Err(e);
+        }
+        // Only this one field: the device may have been seen or removed in the meantime.
+        let mut list = self.list_mut();
+        let Some(entry) = list.known.get_mut(device) else {
+            return Ok(false);
+        };
+        entry.push = Some(push);
+        drop(list);
+        self.0.push_changed.send_replace(());
+        Ok(true)
+    }
+
+    /// Nothing more is pushed to this device, even if saving fails. With `only`, a newer subscription stays.
+    pub(crate) fn forget_push(
+        &self,
+        device: &Fingerprint,
+        only: Option<&PushSubscription>,
+    ) -> Result<()> {
+        {
+            // So that it is clear which came last, this or a `set_push`.
+            let _changing = self.changing();
+            let mut list = self.list_mut();
+            if let Some(entry) = list.known.get_mut(device) {
+                let is_it = only.is_none_or(|only| entry.push.as_ref() == Some(only));
+                if is_it && entry.push.take().is_some() {
+                    list.unsaved = true;
+                }
+            }
+        }
+        self.0.push_changed.send_replace(());
+        self.flush()
+    }
+
+    pub(crate) fn push_changed(&self) -> watch::Receiver<()> {
+        self.0.push_changed.subscribe()
+    }
+
     /// Stop trusting a device. It is refused from this moment, even if saving fails; after such an
     /// error, call this again or [`Self::flush`], because the file still lists the device. Closing
     /// its open connections is up to the caller. False if it was not paired.
@@ -240,6 +309,7 @@ impl Devices {
             list.unsaved |= removed;
             removed
         };
+        self.0.push_changed.send_replace(());
         self.flush().context(
             "the device is refused now, but it is still in the file and would be let in after a restart",
         )?;
@@ -388,6 +458,7 @@ mod tests {
             paired_at: 1_700_000_000_000 + u64::from(n),
             paired_by: "alex".into(),
             last_seen: None,
+            push: None,
         }
     }
 

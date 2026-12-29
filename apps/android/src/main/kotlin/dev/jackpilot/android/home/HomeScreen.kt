@@ -89,6 +89,7 @@ internal fun HomeScreen(
     onAddress: () -> Unit,
     @StringRes refused: Int? = null,
     notifier: Notifier? = null,
+    onPush: (() -> Unit)? = null,
 ) {
     LaunchedEffect(model, connection) { model.connection(connection) }
     val owner = LocalLifecycleOwner.current
@@ -108,7 +109,7 @@ internal fun HomeScreen(
         JackTopBar(
             stringResource(R.string.home_title),
             statusOf(connection),
-            actions = { TopMenu(onDevices, onAudit) },
+            actions = { TopMenu(onDevices, onAudit, onPush) },
         )
         Column(
             modifier = Modifier
@@ -137,7 +138,7 @@ internal fun HomeScreen(
 }
 
 @Composable
-private fun TopMenu(onDevices: () -> Unit, onAudit: () -> Unit) {
+private fun TopMenu(onDevices: () -> Unit, onAudit: () -> Unit, onPush: (() -> Unit)?) {
     Menu(stringResource(R.string.home_menu), enabled = true) { close ->
         MenuItem(R.string.devices_title) {
             close()
@@ -146,6 +147,12 @@ private fun TopMenu(onDevices: () -> Unit, onAudit: () -> Unit) {
         MenuItem(R.string.audit_title) {
             close()
             onAudit()
+        }
+        if (onPush != null) {
+            MenuItem(R.string.push_title) {
+                close()
+                onPush()
+            }
         }
     }
 }

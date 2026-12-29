@@ -7,8 +7,8 @@
 //! - a stop at a point where the Mac is as it was at the point before. It would leave the same Mac.
 //! - on the Mac with an older agent, each stop of a kind that was there before in the same round. Two are of one kind if
 //!   the same was just done, and launchd has the daemon or not, the note of its stop is there or not, and the copy of
-//!   the older agent is there or not, in both. So the second change of `config.json` in the undo is left out, and most
-//!   of the commands for SSH and of the writes of the record. On the Mac without an older agent none is left out.
+//!   the older agent is there or not, in both. So of the changes of `config.json` in the undo only the first is tried,
+//!   and few of the commands for SSH and of the writes of the record. On the Mac without an older agent none is left out.
 //!
 //! And of the stops with another run of the setup, only each seventh is tried: the tests of the single steps try them
 //! all.
@@ -26,38 +26,42 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
+use common::ntfy::{Ntfy, TOKEN};
 use common::service::{mode, private_state, program, Launchd, ENDS, LAUNCHCTL, STAND_IN, TMUTIL};
 use common::ssh::{usual, Ended, Mac, Stopped, NEW};
 use common::{eventually, folders::trust_workspace};
 use jack_pilot::net::Present;
 use jack_pilot::service::launchd::{Agent, Status};
 use jack_pilot::setup::{
-    self, Folders, Outside, PairDevice, Place, Programs, ProjectFolders, Service, Sleep, Ssh, Step,
-    System, WireGuard,
+    self, Folders, Outside, PairDevice, Place, Programs, ProjectFolders, PushServer, Service,
+    Sleep, Ssh, Step, System, WireGuard,
 };
 use jack_pilot_proto::Fingerprint;
 use serde_json::{json, Value as Json};
 use tempfile::TempDir;
 
-/// Invented model settings, and a key in the plist of the older agent. None may be said or written elsewhere.
-const SECRETS: [&str; 5] = [
+/// Invented model settings, a key in the plist of the older agent, and the token for push. None may be said or
+/// written elsewhere.
+const SECRETS: [&str; 6] = [
     "url-of-the-model",
     "name-of-the-model",
     "key-of-the-model",
     "provider-of-the-model",
     "key-of-the-older-agent",
+    TOKEN,
 ];
 /// What a change of each step looks like. A run without one of them has not done everything.
-const NEEDED: [&str; 9] = [
+const NEEDED: [&str; 10] = [
     "ask Do you know this key",
     "point after the change of config.json",
     "root /bin/mv|",
     "after pmset",
     "after trust",
+    "after the token was typed",
     "point after the model settings are saved",
     "point after the copy of the program got its name",
     "point after the agent is installed",
@@ -120,6 +124,9 @@ fn shared_programs() -> Arc<TempDir> {
     new
 }
 
+/// One push server for all pretend Macs. It takes every message.
+static NTFY: LazyLock<Ntfy> = LazyLock::new(Ntfy::open);
+
 #[derive(Clone)]
 struct Outer {
     ssh: Mac,
@@ -166,6 +173,12 @@ impl Outside for Outer {
 
     fn ask(&mut self, question: &str) -> Result<Option<String>> {
         self.ssh.ask(question)
+    }
+
+    fn ask_unseen(&mut self, question: &str) -> Result<Option<String>> {
+        self.ssh.moment(&format!("ask {question}"));
+        self.ssh.moment("after the token was typed");
+        Ok(Some(format!("{TOKEN}\n")))
     }
 
     fn run(&mut self, command: Command, limit: Duration) -> Result<Output> {
@@ -312,6 +325,9 @@ impl Outside for Outer {
 
 /// A Mac for all steps, with a folder for the projects and a Jack.
 struct World {
+    /// The first field, because fields are dropped in this order: it ends before `outer` deletes the folder in which
+    /// it writes.
+    _launchd: Launchd,
     outer: Outer,
     folders: Folders,
     programs: Programs,
@@ -319,7 +335,6 @@ struct World {
     writes_over: Rc<Cell<bool>>,
     /// Whether the folder was typed in this run.
     typed: Rc<Cell<bool>>,
-    _launchd: Launchd,
     _programs: Arc<TempDir>,
     _turn: Turn,
 }
@@ -335,6 +350,7 @@ struct Picture {
     trusted: Json,
     projects: Json,
     listen: Json,
+    push: Json,
     agents: Vec<(String, String)>,
     /// Whether launchd has the daemon.
     runs: bool,
@@ -445,6 +461,7 @@ impl World {
                 _ if is("Change this list") => "y",
                 _ if is("Full path of a folder") && !typed.replace(true) => shop.to_str().unwrap(),
                 _ if is("Full path of a folder") => "",
+                _ if is("Address of your ntfy server") => return Some(NTFY.origin()),
                 _ => return usual(question),
             };
             Some(answer.into())
@@ -517,6 +534,7 @@ impl World {
             Box::new(Ssh),
             Box::new(Sleep),
             Box::new(ProjectFolders::default()),
+            Box::new(PushServer::pretend(root.join("tools/tmutil"))),
             Box::new(service),
             Box::new(PairDevice::pretend(Duration::ZERO, Duration::ZERO)),
         ]
@@ -649,6 +667,7 @@ impl World {
             )),
             projects: or_none(&config["projects"]),
             listen: or_none(&config["listen"]["addresses"]),
+            push: config["push"].clone(),
             agents: agents.collect(),
             runs: self.runs(),
             own,
@@ -671,7 +690,8 @@ impl World {
                     folders.push(path);
                 } else if meta.is_file() {
                     let name = path.file_name().unwrap().to_str().unwrap();
-                    let kept = name == "model.json" || name.starts_with("setup-agent-");
+                    let kept = ["model.json", "push-token"].contains(&name)
+                        || name.starts_with("setup-agent-");
                     if kept {
                         assert_eq!(meta.permissions().mode() & 0o77, 0, "{name}");
                     }
@@ -703,7 +723,10 @@ impl World {
         assert_eq!(now.trusted.as_array().unwrap().len(), 1, "{now:?}");
         assert_eq!(now.listen, json!(["10.77.0.10"]));
         assert_eq!(self.outer.ssh.conf().as_deref(), Some(NEW));
-        assert!(now.own.contains(&"model.json".into()), "{now:?}");
+        assert_eq!(now.push, json!({ "server": NTFY.origin() }));
+        for kept in ["model.json", "push-token"] {
+            assert!(now.own.contains(&kept.into()), "{now:?}");
+        }
         assert!(!now.own.contains(&"setup-ssh".into()), "{now:?}");
         assert!(!now.own.contains(&"setup-stopped.json".into()), "{now:?}");
     }

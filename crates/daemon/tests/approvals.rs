@@ -8,7 +8,7 @@ use std::slice::from_ref;
 
 use common::phone::{accepted, choice, is_request, reply, Phone};
 use common::*;
-use jack_pilot_proto::wire::{ClientFrame, ControlOp, Tagged};
+use jack_pilot_proto::wire::{ClientFrame, ControlOp, PushSubscription, Tagged};
 use jack_pilot_proto::{Fingerprint, Identity};
 use serde_json::{json, Value};
 
@@ -324,6 +324,12 @@ fn every_message(session: &str, request: &Value, device: Fingerprint) -> (Vec<Va
         },
         ControlOp::StopSession { session: session() },
         ControlOp::ResumeSession { session: session() },
+        ControlOp::RegisterPush(PushSubscription {
+            endpoint: RULES.into(),
+            public_key: RULES.into(),
+            auth_secret: RULES.into(),
+        }),
+        ControlOp::UnregisterPush,
     ];
     // Whoever adds a type here has to add it above too, or the count is wrong.
     for frame in &frames {
@@ -346,7 +352,9 @@ fn every_message(session: &str, request: &Value, device: Fingerprint) -> (Vec<Va
             | ControlOp::ListDevices
             | ControlOp::RevokeDevice { .. }
             | ControlOp::ListAudit { .. }
-            | ControlOp::ConfirmTest { .. } => {}
+            | ControlOp::ConfirmTest { .. }
+            | ControlOp::RegisterPush(_)
+            | ControlOp::UnregisterPush => {}
         }
     }
     let with_rules = |message: Value| {
@@ -740,7 +748,7 @@ async fn approvals_an_answer_behind_an_interrupt_does_not_count() {
     } = two_phones(json!([turn])).await;
     phone.says("Go on").await;
     let request = other.request(1).await;
-    assert_eq!(phone.interrupts().await, accepted());
+    let stop = phone.stops(&setup, 1).await;
     let answer = other.begin(reply(&request, "allow")).await;
     eventually("the entry about the answer", || {
         (audited(&setup).len() == 1).then_some(())
@@ -751,6 +759,7 @@ async fn approvals_an_answer_behind_an_interrupt_does_not_count() {
     setup.let_go("go");
     assert_not_open(&other.outcome(&answer).await);
     assert_decided(&phone.resolved(&request).await, "deny", NOBODY);
+    assert_eq!(phone.outcome(&stop).await, accepted());
     phone.until_turns(1).await;
     assert_ne!(output(&phone), "allowed");
     let entries = audited(&setup);
@@ -1080,7 +1089,7 @@ async fn approvals_an_interrupt_does_not_wait_for_many_answers() {
     assert_eq!(refused["code"], "busy", "{refused}");
     let text = refused["message"].as_str().unwrap();
     assert!(text.contains("too many answers"), "{text}");
-    assert_eq!(phone.interrupts().await, accepted());
+    let stop = phone.stops(&setup, 1).await;
     assert!(!waiting.iter().any(|id| phone.has_outcome(id)));
     let late = Phone::follow_as(&setup, &keys[1], &session).await;
     assert_eq!(late.pending(), from_ref(&request));
@@ -1097,6 +1106,7 @@ async fn approvals_an_interrupt_does_not_wait_for_many_answers() {
     }
     assert_eq!(taken, 1);
     assert_decided(&phone.resolved(&request).await, "allow", PHONES[0]);
+    assert_eq!(phone.outcome(&stop).await, accepted());
     // Nothing is written about those that did not come to Jack.
     assert_eq!(actions(&audited(&setup)), ["approved"]);
     assert_eq!(answers(&setup).len(), 1);
@@ -1179,4 +1189,259 @@ async fn approvals_a_revoked_device_cannot_answer() {
         assert_decided(&end, "allow", PHONES[1]);
     }
     assert_eq!(answers(&setup).len(), 1);
+}
+
+/// What a person reads after an interrupt without effect, with what became of the request that was open.
+fn no_effect(is_refused: bool, request: &str) -> Value {
+    let turn = if is_refused {
+        "Jack did not take this stop. This turn goes on, and Jack may ask again. If it had only just begun, \
+         another stop may work."
+    } else {
+        "nothing was heard from Jack, so this turn may go on, and Jack may ask again."
+    };
+    let end = "Stopping the session ends the turn, but commands that still run may go on.";
+    let message = format!("{turn}{request} {end}");
+    // An app cuts it there.
+    assert!(message.len() <= 300, "{message}");
+    json!({ "type": "error", "code": "cannot_interrupt", "message": message })
+}
+
+const DENIED: &str = " The open request was denied.";
+const ALLOWED: &str = " The open request had a yes, so it may still be carried out.";
+const ANSWERED: &str = " Somebody answered the open question.";
+const AFTER_STOP: &str = "Jack was asked to stop and did not end its turn";
+
+/// The devices that have pressed Stop, as the audit log has them.
+fn stopped_by(setup: &Setup) -> Vec<String> {
+    let log = std::fs::read_to_string(setup.root.join("state/audit.log")).unwrap();
+    let entries = log.lines().map(|line| serde_json::from_str(line).unwrap());
+    let stops = entries.filter(|entry: &Value| entry["action"] == "interrupt");
+    stops
+        .map(|entry| entry["who"]["device"]["name"].as_str().unwrap().into())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_a_refused_interrupt_is_an_error_and_denies_the_open_request() {
+    let command = json!([{ "ask": "touch new.txt" }, { "wait": "one" }]);
+    let question = json!([{ "question": "Which one?" }, { "wait": "two" }]);
+    let Pair {
+        setup,
+        keys,
+        session,
+        phones: [mut phone, mut other],
+    } = two_phones(json!([[{ "own": command }, { "own": question }]])).await;
+    phone.says("Go on").await;
+    for (number, file) in [(1, "one"), (2, "two")] {
+        let request = phone.request(number).await;
+        assert_eq!(phone.interrupts().await, no_effect(true, DENIED));
+        let end = other.resolved(&request).await;
+        assert_eq!(end["by"], PHONES[0], "{end}");
+        let is_no = end["decision"] == "deny" || end["declined"] == true;
+        assert!(is_no, "{end}");
+        // The turn goes on, and nobody was told anything else.
+        let late = Phone::follow_as(&setup, &keys[1], &session).await;
+        assert_eq!(late.ready["running"], true);
+        setup.let_go(file);
+        phone.until_turns(number + 1).await;
+    }
+    let entries = audited(&setup);
+    assert_eq!(actions(&entries), ["denied", "answered"]);
+    for entry in &entries {
+        assert_eq!(entry["reason"], AFTER_STOP, "{entry}");
+        assert_eq!(entry["who"]["device"]["name"], PHONES[0], "{entry}");
+    }
+    assert_eq!(entries[0]["input"]["command"], "touch new.txt");
+    assert_eq!(entries[1]["declined"], true);
+    assert_eq!(stopped_by(&setup), [PHONES[0], PHONES[0]]);
+}
+
+/// As a later Jack may do it.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_a_taken_interrupt_is_accepted() {
+    let own = json!([{ "over": false }, { "ask": "touch new.txt" }, { "say": "never" }]);
+    let Pair {
+        setup,
+        phones: [mut phone, _],
+        ..
+    } = two_phones(json!([[{ "own": own }]])).await;
+    phone.says("Go on").await;
+    let request = phone.request(1).await;
+    assert_eq!(phone.interrupts().await, accepted());
+    assert_decided(&phone.resolved(&request).await, "deny", NOBODY);
+    phone.until_turns(2).await;
+    let result = &phone.frames.last().unwrap()["msg"];
+    assert_eq!(result["stop_reason"], "interrupted", "{result}");
+    assert_eq!(audited(&setup), [Value::Null; 0]);
+    assert_eq!(answers(&setup), [Value::Null; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_silence_after_an_interrupt_is_no_effect() {
+    let own = json!([{ "deaf": true }, { "ask": "touch new.txt" }, { "wait": "go" }]);
+    let Pair {
+        setup,
+        keys,
+        session,
+        phones: [mut phone, _],
+    } = two_phones(json!([[{ "own": own }]])).await;
+    phone.says("Go on").await;
+    let request = phone.request(1).await;
+    assert_eq!(phone.interrupts().await, no_effect(false, DENIED));
+    assert_decided(&phone.resolved(&request).await, "deny", PHONES[0]);
+    let late = Phone::follow_as(&setup, &keys[1], &session).await;
+    assert_eq!(late.ready["running"], true);
+    // The end can still come.
+    setup.let_go("go");
+    phone.until_turns(2).await;
+    assert_eq!(phone.interrupts().await, accepted());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_a_stop_denies_only_the_request_that_was_open() {
+    let own = json!([{ "deaf": true }, { "ask": "touch a.txt" }, { "ask": "touch b.txt" }]);
+    let Pair {
+        setup,
+        keys,
+        session,
+        phones: [mut phone, mut other],
+    } = two_phones(json!([[{ "own": own }]])).await;
+    phone.says("Go on").await;
+    let first = phone.request(1).await;
+    let stop = phone.stops(&setup, 1).await;
+    // While the interrupt waits, somebody answers, and Jack asks again.
+    assert_eq!(other.decides(&first, "deny").await, accepted());
+    let second = phone.request(2).await;
+    assert!(!phone.has_outcome(&stop));
+    assert_eq!(phone.outcome(&stop).await, no_effect(false, ""));
+    let late = Phone::follow_as(&setup, &keys[1], &session).await;
+    assert_eq!(late.pending(), from_ref(&second));
+    assert_eq!(other.decides(&second, "allow").await, accepted());
+    phone.until_turns(2).await;
+    let entries = audited(&setup);
+    assert_eq!(actions(&entries), ["denied", "approved"]);
+    // The first one was denied by hand.
+    assert_eq!(entries[0]["reason"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_a_deny_after_a_stop_does_not_wait_for_it() {
+    let own = json!([{ "deaf": true }, { "ask": "touch new.txt" }, { "wait": "go" }]);
+    let Pair {
+        setup,
+        phones: [mut phone, _],
+        ..
+    } = two_phones(json!([[{ "own": own }]])).await;
+    phone.says("Go on").await;
+    let request = phone.request(1).await;
+    let stop = phone.stops(&setup, 1).await;
+    assert_eq!(phone.decides(&request, "deny").await, accepted());
+    phone.says("And then this").await;
+    assert!(!phone.has_outcome(&stop));
+    setup.let_go("go");
+    assert_eq!(phone.outcome(&stop).await, accepted());
+    phone.until_turns(3).await;
+    let entries = audited(&setup);
+    assert_eq!(actions(&entries), ["denied"]);
+    assert_eq!(entries[0]["reason"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_interrupt_gets_the_outcome_of_the_first() {
+    let own = json!([{ "deaf": true }, { "ask": "touch new.txt" }, { "wait": "go" }]);
+    let Pair {
+        setup,
+        phones: [mut phone, mut other],
+        ..
+    } = two_phones(json!([[{ "own": own }]])).await;
+    phone.says("Go on").await;
+    let request = other.request(1).await;
+    let first = phone.stops(&setup, 1).await;
+    let second = other.begin(json!({ "type": "interrupt" })).await;
+    eventually("both in the audit log", || {
+        (stopped_by(&setup) == PHONES).then_some(())
+    });
+    assert_eq!(phone.outcome(&first).await, no_effect(false, DENIED));
+    assert_eq!(other.outcome(&second).await, no_effect(false, DENIED));
+    assert_decided(&phone.resolved(&request).await, "deny", PHONES[0]);
+    assert_eq!(audited(&setup).len(), 1);
+    assert_eq!(setup.asked_to_stop(), 1);
+
+    // That one is done, so the next one goes to Jack again.
+    let third = other.stops(&setup, 2).await;
+    setup.let_go("go");
+    assert_eq!(other.outcome(&third).await, accepted());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_a_stop_does_not_turn_a_yes_round() {
+    let given_later = json!([{ "deaf": true }, { "ask": "touch a.txt" }, { "wait": "go" }]);
+    // Jack reads the answer to this one, and does not confirm it.
+    let on_its_way = json!([{ "deaf": false }, { "ignore": 1 }, { "ask": "touch b.txt" }]);
+    let Pair {
+        setup,
+        phones: [mut phone, mut other],
+        ..
+    } = two_phones(json!([[{ "own": given_later }, { "own": on_its_way }]])).await;
+    phone.says("Go on").await;
+    let request = other.request(1).await;
+    let stop = phone.stops(&setup, 1).await;
+    assert_eq!(other.decides(&request, "allow").await, accepted());
+    assert_eq!(phone.outcome(&stop).await, no_effect(false, ALLOWED));
+    assert_decided(&phone.resolved(&request).await, "allow", PHONES[1]);
+    setup.let_go("go");
+
+    let request = other.request(2).await;
+    let answer = other.begin(reply(&request, "allow")).await;
+    eventually("the answer at Jack", || {
+        (answers(&setup).len() == 2).then_some(())
+    });
+    assert_eq!(phone.interrupts().await, no_effect(true, ALLOWED));
+    assert!(!other.has_outcome(&answer));
+    assert_eq!(actions(&audited(&setup)), ["approved", "approved"]);
+    let yes = |answer: &Value| answer["decision"] == "allow";
+    assert!(answers(&setup).iter().all(yes));
+}
+
+/// A question is not carried out, so nobody reads that it may be.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_a_stop_leaves_an_answered_question() {
+    let given_later = json!([{ "deaf": true }, { "question": "Which one?" }, { "wait": "go" }]);
+    // Jack reads the answer to this one, and does not confirm it.
+    let on_its_way = json!([{ "deaf": false }, { "ignore": 1 }, { "question": "And now?" }]);
+    let Pair {
+        setup,
+        phones: [mut phone, mut other],
+        ..
+    } = two_phones(json!([[{ "own": given_later }, { "own": on_its_way }]])).await;
+    let first_choice = |request: &Value| {
+        let question = &request["questions"][0];
+        let (id, label) = (
+            question["id"].as_str().unwrap(),
+            &question["options"][0]["label"],
+        );
+        choice(request, Some(json!({ id: [label] })))
+    };
+    phone.says("Go on").await;
+    let request = other.request(1).await;
+    let stop = phone.stops(&setup, 1).await;
+    assert_eq!(other.ask(first_choice(&request)).await, accepted());
+    assert_eq!(phone.outcome(&stop).await, no_effect(false, ANSWERED));
+    let end = phone.resolved(&request).await;
+    assert_eq!(
+        (&end["declined"], &end["by"]),
+        (&json!(false), &json!(PHONES[1]))
+    );
+    setup.let_go("go");
+
+    let request = other.request(2).await;
+    let answer = other.begin(first_choice(&request)).await;
+    eventually("the answer at Jack", || {
+        (answers(&setup).len() == 2).then_some(())
+    });
+    assert_eq!(phone.interrupts().await, no_effect(true, ANSWERED));
+    assert!(!other.has_outcome(&answer));
+    let entries = audited(&setup);
+    assert_eq!(actions(&entries), ["answered", "answered"]);
+    assert!(entries.iter().all(|entry| entry["reason"] == Value::Null));
 }

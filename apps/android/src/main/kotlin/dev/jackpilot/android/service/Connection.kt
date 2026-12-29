@@ -23,11 +23,15 @@ import dev.jackpilot.android.notify.Note
 import dev.jackpilot.android.notify.NoteButton
 import dev.jackpilot.android.notify.Notifier
 import dev.jackpilot.android.notify.SavedEvents
+import dev.jackpilot.android.push.Push
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
+import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.TriedAddress
+import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlOp
 import java.net.InetAddress
+import java.time.Duration
 
 /**
  * The one connection to a Mac, for the screens. [ConnectionService] owns it, and is there while a
@@ -98,13 +102,14 @@ object Connection {
 
     /** Without an open screen, the next one connects. */
     fun open(context: Context, connection: SavedConnection) {
+        val preferences = SavedConnection.preferences(context)
+        val isOther = SavedConnection.load(preferences)?.daemon != connection.daemon
+        // While the old Mac can still hear that it has no address of this phone any more.
+        if (isOther) Push.registration(context).forget()
         // The old one may not write over what is saved now.
         service?.disconnect()
-        val preferences = SavedConnection.preferences(context)
         // Prompts for one Mac are never shown for another.
-        if (SavedConnection.load(preferences)?.daemon != connection.daemon) {
-            SavedPrompts.clear(SavedPrompts.preferences(context))
-        }
+        if (isOther) SavedPrompts.clear(SavedPrompts.preferences(context))
         SavedConnection.save(preferences, connection)
         service?.connect()
     }
@@ -127,7 +132,7 @@ object Connection {
     fun look(context: Context) {
         val service = service
         if (service != null) {
-            service.connect()
+            service.look()
         } else if (SavedConnection.load(SavedConnection.preferences(context)) != null) {
             val look = Intent(context, ConnectionService::class.java)
                 .setAction(ConnectionService.LOOK)
@@ -135,8 +140,24 @@ object Connection {
         }
     }
 
+    /**
+     * Shows what came by push, by the same rules as an event from the connection. Nothing else comes
+     * of what a push says. False without a paired Mac.
+     */
+    internal fun showPushed(context: Context, event: ControlEvent.Attention): Boolean {
+        val mac = SavedConnection.load(SavedConnection.preferences(context))?.daemon ?: return false
+        // Without the service no chat is open, and the next one reads what is stored now.
+        val notifier = notifier
+            ?: Notifier(SavedEvents.of(context), AndroidTray(context), NoService)
+        notifier.belongTo(mac)
+        notifier.hint(event)
+        return true
+    }
+
     /** Forgets the Mac, or that it has removed this phone. */
     fun close(context: Context) {
+        // Before the connection ends, so that the Mac still hears of it.
+        Push.registration(context).forget()
         service?.disconnect()
         SavedConnection.forget(SavedConnection.preferences(context), removed = false)
         SavedPrompts.clear(SavedPrompts.preferences(context))
@@ -185,6 +206,17 @@ object Connection {
             AndroidTray(context).show(Note.ofSession(event, DenialEnd.NotSent))
         }
     }
+}
+
+/** For what is shown while there is neither a connection nor a screen. */
+internal object NoService : Notifier.Host {
+    override val isInFront = false
+    override val openChat: String? = null
+    override val turn: String? = null
+    override fun isActive(session: String) = false
+    override fun request(op: ControlOp, onAnswer: (Answer) -> Unit) = onAnswer(Answer.NotSent)
+    override fun after(delay: Duration, task: () -> Unit) = Scheduler.Timer {}
+    override fun main(task: () -> Unit) = task()
 }
 
 /** Whether opening the app has to connect: nothing else does it in these states. */

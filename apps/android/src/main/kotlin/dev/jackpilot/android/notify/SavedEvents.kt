@@ -131,6 +131,28 @@ internal class SavedEvents(private val preferences: SharedPreferences) {
         val isNew = event.id !in seen
         val isStored = !isNew && event.id <= (last ?: -1)
         if (isStored && !(event.handled && event.id in open)) return false
+        val isNews = keep(event)
+        val before = last
+        last = maxOf(event.id, before ?: event.id)
+        // What isn't on the disk doesn't count, so the Mac sends it again after a restart.
+        if (store()) count() else last = before
+        return isNews
+    }
+
+    /**
+     * The same for one that came by push. It leaves [forHello] as it is: an event before this one can
+     * be missing, and the connection still has to bring it.
+     */
+    fun hint(event: ControlEvent.Attention): Boolean {
+        // Up to the last one, the connection has said all. A question that it left out is closed.
+        val isKnown = event.id in seen || event.id <= (last ?: -1)
+        if (isKnown || event.handled) return false
+        return keep(event).also { store() }
+    }
+
+    /** Without storing it. Returns whether it is one to tell. */
+    private fun keep(event: ControlEvent.Attention): Boolean {
+        val isNew = event.id !in seen
         // The Mac counts one that was handled as new again.
         seen -= event.id
         seen += event.id
@@ -148,11 +170,6 @@ internal class SavedEvents(private val preferences: SharedPreferences) {
         // As the Mac does it: a question that is open stays, however old it is.
         var tooMany = seen.count { it !in open } - KEPT
         seen.removeAll { it !in open && tooMany-- > 0 }
-
-        val before = last
-        last = maxOf(event.id, before ?: event.id)
-        // What isn't on the disk doesn't count, so the Mac sends it again after a restart.
-        if (store()) count() else last = before
         return isNew && !event.handled && !isOld
     }
 

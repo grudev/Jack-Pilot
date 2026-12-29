@@ -44,6 +44,9 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
     private var answered = 0L
     private var prompts = 0L
 
+    /** Jack has begun a turn by itself, and its result is not there yet. */
+    private var isOwn = false
+
     /** The prompts after the first [answered] ones, each with its place among [prompts]. */
     private val waiting = ArrayDeque<Pair<Long, ChatRow.LostPrompt>>()
     private var isMissing = false
@@ -53,7 +56,7 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
     private var told: Boolean? = null
 
     /** Whether Jack works on something now. */
-    val inTurn: Boolean get() = told ?: (!hasEnded && answered < prompts)
+    val inTurn: Boolean get() = told ?: (!hasEnded && (isOwn || answered < prompts))
 
     /**
      * Whether a turn of this Jack can be interrupted. Null if it is not known: the Mac didn't say, or
@@ -157,9 +160,15 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
         if (told != null) told = true
     }
 
+    private fun onOwnTurn() {
+        isOwn = true
+        if (told != null) told = true
+    }
+
     private fun onResult() {
-        // One without a new `init` is about work in the background, and ends no turn.
-        if (begun > answered) turnsEnded++
+        // If nobody said that a turn began, it is about work in the background, and ends none.
+        if (begun > answered || isOwn) turnsEnded++
+        isOwn = false
         answered = begun
         while (waiting.firstOrNull()?.let { it.first < answered } == true) waiting.removeFirst()
         if (told != null) told = false
@@ -182,6 +191,7 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
         when (textOrNull(msg["type"])) {
             "pilot_prompt" -> onPrompt(seq, ts, frame.author, read)
             "pilot_session_started" -> onStart()
+            "pilot_turn_started" -> onOwnTurn()
             "pilot_session_stopped" -> onEnd()
             "pilot_turn_lost" -> onEnd()
             "pilot_line_dropped" -> when (textOrNull(msg["was"])) {
@@ -199,6 +209,8 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
             }
             // Has its row already.
             is PilotMessage.Prompt -> Unit
+            // What Jack asks or says in it has rows of its own.
+            PilotMessage.TurnStarted -> Unit
             PilotMessage.TurnLost -> append(seq) { key ->
                 ChatRow.TurnLost(key, ts, waiting.map { it.second }, isMissing)
             }
@@ -223,6 +235,7 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
         begun = 0
         answered = 0
         prompts = 0
+        isOwn = false
         waiting.clear()
         // Their results can't come from the new Jack.
         tools.clear()

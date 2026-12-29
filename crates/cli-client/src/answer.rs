@@ -26,6 +26,11 @@ const TIME: Duration = Duration::from_secs(60);
 /// Above every number that a message can have. The daemon sends only what comes from now on.
 const LATEST: u64 = (1 << 53) - 1;
 
+/// Behind each text that names a stop. The daemon's texts don't say where the steps are.
+pub(crate) const STEPS: &str =
+    "The README of Jack Pilot has the steps to end a command that goes on: \
+     \"End a command that still runs\".";
+
 pub(crate) enum How {
     Decision(Decision),
     /// The numbers for each question.
@@ -69,9 +74,22 @@ pub(crate) async fn interrupt(screen: Screen, client: &Client, session: &str) ->
     let id = uuid::Uuid::new_v4().to_string();
     link.send(&ClientFrame::Interrupt { id: id.clone() })
         .await?;
-    let raw = outcome(&mut link, &id).await?;
+    let raw = match outcome(&mut link, &id).await {
+        // A script gets the daemon's text alone.
+        Err(Failure::Refused { code, message }) if !screen.json => {
+            let message = with_steps(&message);
+            return Err(Failure::Refused { code, message }.into());
+        }
+        other => other?,
+    };
     link.close().await;
-    screen.show(&raw, "Interrupted, if a turn was running.")
+    screen.show(&raw, "The turn is over, or none was running.")
+}
+
+/// Why an interrupt was refused, with [`STEPS`] behind it.
+pub(crate) fn with_steps(why: &str) -> String {
+    let stop = if why.ends_with('.') { "" } else { "." };
+    format!("{why}{stop} {STEPS}")
 }
 
 /// With the text for when it is done.

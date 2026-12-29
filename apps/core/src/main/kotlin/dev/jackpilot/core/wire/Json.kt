@@ -98,6 +98,10 @@ internal class Fields(private val raw: JsonObject) {
     /** An object inside this one. */
     fun <T : Any> inner(key: String, read: Fields.() -> T): T = read(key) { objectOrNull(it, read) }
 
+    /** Null if the field is absent. */
+    fun <T : Any> optionalInner(key: String, read: Fields.() -> T): T? =
+        readOptional(key) { objectOrNull(it, read) }
+
     fun <T : Any> innerList(key: String, read: Fields.() -> T): List<T> =
         list(key) { objectOrNull(it, read) }
 

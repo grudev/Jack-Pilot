@@ -238,10 +238,16 @@ class AuditModelTest {
         mac.write("denied", by = laptop, byName = "laptop", session = session)
         mac.write("answered", session = session)
         mac.write("interrupt", by = phone, session = session)
+        // The Mac denied it by itself, for the phone that pressed Stop.
+        val stop = "Jack was asked to stop"
+        mac.write("denied", by = phone, session = session, reason = stop)
+        mac.write("answered", by = phone, session = session, reason = stop)
         live()
         val rows = assertNotNull(model.rows)
         assertEquals(
             listOf(
+                R.string.audit_denied_after_stop,
+                R.string.audit_denied_after_stop,
                 R.string.audit_interrupt,
                 R.string.audit_answered,
                 R.string.audit_denied,
@@ -251,7 +257,15 @@ class AuditModelTest {
             rows.map { it.what.text },
         )
         assertEquals(
-            listOf(Who.Phone, Who.Mac, Who.Device("laptop", laptop.short), Who.Phone, Who.Phone),
+            listOf(
+                Who.Phone,
+                Who.Phone,
+                Who.Phone,
+                Who.Mac,
+                Who.Device("laptop", laptop.short),
+                Who.Phone,
+                Who.Phone,
+            ),
             rows.map { it.who },
         )
         assertTrue(rows.all { it.session == "login-fix" && !it.isQuiet })
@@ -383,6 +397,7 @@ private class LogStandIn {
         device: AuditDevice? = null,
         count: Long? = null,
         last: String? = null,
+        reason: String? = null,
     ) {
         lastId += 10
         log.add(
@@ -398,6 +413,7 @@ private class LogStandIn {
                 newName = newName,
                 count = count,
                 last = last,
+                reason = reason,
             ),
         )
     }

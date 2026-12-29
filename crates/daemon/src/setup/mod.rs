@@ -18,6 +18,7 @@ mod config;
 mod folders;
 mod pair;
 mod place;
+mod push;
 mod record;
 mod service;
 mod sleep;
@@ -31,6 +32,7 @@ use anyhow::{ensure, Context, Result};
 pub use folders::ProjectFolders;
 pub use pair::PairDevice;
 pub use place::{Folders, Outside, Place, Programs};
+pub use push::PushServer;
 pub use record::{Change, Thing, Value};
 use record::{Entry, Progress, Record};
 pub use service::Service;
@@ -49,6 +51,8 @@ pub(crate) fn steps() -> Vec<Box<dyn Step>> {
         Box::new(Ssh),
         Box::new(Sleep),
         Box::new(ProjectFolders::default()),
+        // Before the daemon, so that it starts with it.
+        Box::new(PushServer::default()),
         Box::new(Service::from_terminal()),
         Box::new(PairDevice::default()),
     ]
@@ -338,12 +342,47 @@ impl Frame<'_> {
                 )
             })?;
             if undone {
+                self.drop_what_went_too(step.as_mut(), at, left)?;
                 self.record.remove(self.place, at)?;
             } else {
                 left.push(shown);
             }
         }
         self.record.set_remote_access(self.place, None)
+    }
+
+    /// The person kept some newer changes of this step, and undoing the one at `at` can have taken back one of them
+    /// too: an older change of the same thing, or one that says that it takes something along. Then nothing is left
+    /// of it.
+    fn drop_what_went_too(
+        &mut self,
+        step: &mut dyn Step,
+        at: usize,
+        left: &mut Vec<String>,
+    ) -> Result<()> {
+        let undone = self.record.entries()[at].change.clone();
+        for newer in (at + 1..self.record.entries().len()).rev() {
+            let entry = self.record.entries()[newer].clone();
+            if entry.step != step.id() {
+                continue;
+            }
+            let change = entry.change;
+            // One that can't be looked at is still named.
+            let Ok(now) = step.look(self.place, &change.thing) else {
+                continue;
+            };
+            let cannot_come_back = !change.before.is(&change.before);
+            let older = change.thing == undone.thing;
+            if now.is(&change.before)
+                || now.is_nothing() && (cannot_come_back || older)
+                || older && now.is(&undone.before)
+            {
+                self.record.remove(self.place, newer)?;
+                let shown = change.thing.shown();
+                left.retain(|name| *name != shown);
+            }
+        }
+        Ok(())
     }
 
     fn step(&mut self, step: &mut dyn Step) -> Result<End> {

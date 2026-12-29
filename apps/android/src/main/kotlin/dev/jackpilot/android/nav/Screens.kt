@@ -11,6 +11,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import dev.jackpilot.android.audit.AuditScreen
 import dev.jackpilot.android.chat.ChatScreen
 import dev.jackpilot.android.devices.DevicesScreen
@@ -18,6 +19,8 @@ import dev.jackpilot.android.home.AddressModel
 import dev.jackpilot.android.home.HomeModel
 import dev.jackpilot.android.home.HomeScreen
 import dev.jackpilot.android.notify.Target
+import dev.jackpilot.android.push.Push
+import dev.jackpilot.android.push.PushScreen
 import dev.jackpilot.android.service.Connection
 import dev.jackpilot.core.session.LinkState
 
@@ -29,6 +32,8 @@ internal sealed interface Screen {
     data object Devices : Screen
 
     data object Audit : Screen
+
+    data object Push : Screen
 }
 
 /** The message of a session that a tap on a notification leads to. */
@@ -95,6 +100,7 @@ internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
             is Screen.Chat -> listOf("chat", screen.session, screen.name)
             Screen.Devices -> listOf("devices")
             Screen.Audit -> listOf("audit")
+            Screen.Push -> listOf("push")
         }
     }
 
@@ -108,6 +114,7 @@ internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
                             "chat" -> Screen.Chat(words.next(), words.next())
                             "devices" -> Screen.Devices
                             "audit" -> Screen.Audit
+                            "push" -> Screen.Push
                             else -> Screen.Home
                         },
                     )
@@ -138,6 +145,7 @@ internal fun Screens(
     val screen = navigator.current
     // So that a list keeps its place while another screen is in front of it.
     val places = rememberSaveableStateHolder()
+    val push = Push.registration(LocalContext.current)
     // A screen that was left starts afresh: a chat opened again is at its end, not where it was.
     var open by remember { mutableStateOf(navigator.stack) }
     LaunchedEffect(navigator.stack) {
@@ -154,6 +162,8 @@ internal fun Screens(
                 onDevices = { navigator.open(Screen.Devices) },
                 onAudit = { navigator.open(Screen.Audit) },
                 onAddress = address::open,
+                // Only if the Mac can push.
+                onPush = push.server?.let { { navigator.open(Screen.Push) } },
                 refused = refused,
                 notifier = Connection.notifier,
             )
@@ -167,6 +177,7 @@ internal fun Screens(
             )
             Screen.Devices -> DevicesScreen(navigator::back)
             Screen.Audit -> AuditScreen(navigator::back)
+            Screen.Push -> PushScreen(navigator::back)
         }
     }
 }

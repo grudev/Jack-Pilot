@@ -1,0 +1,6 @@
+{
+  "id": 18,
+  "result": "error",
+  "code": "bad_endpoint",
+  "message": "The push endpoint is not on the configured ntfy server."
+}

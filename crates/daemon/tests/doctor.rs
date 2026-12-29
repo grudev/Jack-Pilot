@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use common::ntfy::{Answer, Ntfy, TOKEN};
 use common::{eventually, Setup, DAEMON, PATIENCE};
 use jack_pilot::devices::Device;
 use jack_pilot::doctor::{self, Outcome};
@@ -26,7 +27,7 @@ use jack_pilot_proto::Fingerprint;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const IDS: [&str; 12] = [
+const IDS: [&str; 13] = [
     "macos",
     "jack",
     "model_settings",
@@ -35,6 +36,7 @@ const IDS: [&str; 12] = [
     "daemon",
     "listening",
     "devices",
+    "push",
     "filevault",
     "vpn",
     "remote_login",
@@ -744,6 +746,128 @@ fn doctor_points_to_the_setup_for_what_it_does() {
     let sleep = found.checks.iter().find(|c| c.id == "sleep").unwrap();
     let next = sleep.next.as_deref().unwrap();
     assert!(next.contains("`jack-pilot setup`"), "{next}");
+}
+
+#[test]
+fn doctor_push_says_what_is_wrong_without_the_token() {
+    let mac = Fresh::new();
+    let dir = mac.projects(&mac.home(), Vec::new());
+    let ntfy = Ntfy::open();
+    let configure = |push: Value| {
+        let config = json!({ "version": 1, "push": push });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    };
+    let file = dir.join("push-token");
+    let write_token = |token: &str| {
+        std::fs::write(&file, token).unwrap();
+        mode(&file, 0o600);
+    };
+    // Every answer is looked at: nothing of what is secret or tells where somebody works is in one.
+    let look = || {
+        let found = found(mac.library(&[]));
+        let all = json!(found).to_string();
+        let port = ntfy.port.to_string();
+        for hidden in [
+            TOKEN,
+            "tk_",
+            "ntfy.example",
+            &port,
+            mac.root.to_str().unwrap(),
+        ] {
+            assert!(!all.contains(hidden), "{hidden} in {all}");
+        }
+        for request in ntfy.requests() {
+            assert!(!all.contains(request.topic()), "{all}");
+        }
+        let next = found["push"].get("next").map(|n| n.as_str().unwrap());
+        let next = next.unwrap_or_default().to_string();
+        (state(&found, "push"), text(&found, "push"), next)
+    };
+
+    let (is, said, _) = look();
+    assert_eq!(is, "not_needed", "{said}");
+    // A token alone is no push.
+    write_token(TOKEN);
+    assert_eq!(look().0, "not_needed");
+
+    let good = json!({ "server": ntfy.origin() });
+    configure(good.clone());
+    for status in [200, 507] {
+        ntfy.next([Answer::Status(status)]);
+        let (is, said, _) = look();
+        assert_eq!(is, "ok", "{said}");
+        assert!(said.contains("only the server and the token"), "{said}");
+        assert!(said.contains("not a phone"), "{said}");
+    }
+    let sent = ntfy.requests();
+    assert_eq!(sent.len(), 2, "one message for each report");
+    assert_ne!(sent[0].topic(), sent[1].topic());
+
+    let attention = |what: &str, says: &str, does: &str| {
+        let (is, said, next) = look();
+        assert_eq!(is, "attention", "{what}: {said}");
+        assert!(said.contains(says), "{what}: {said}");
+        assert!(next.contains(does), "{what}: {next}");
+    };
+    for status in [401, 403] {
+        ntfy.next([Answer::Status(status)]);
+        attention(
+            "refused",
+            "does not take the access token",
+            "begin with `up`",
+        );
+    }
+    for (answer, says) in [
+        (Answer::Status(404), "may not be an ntfy server"),
+        (Answer::Status(500), "status 500"),
+        (Answer::Raw("hello\r\n\r\n".into()), "could not talk"),
+    ] {
+        ntfy.next([answer]);
+        attention(says, says, "this Mac reaches it");
+    }
+
+    // From here on nothing is sent.
+    let before = ntfy.connections();
+    write_token("two words");
+    attention("no token", "can't be an access token", "`jack-pilot setup`");
+    write_token(TOKEN);
+    mode(&file, 0o644);
+    attention("open to others", "not a file of yours", "chmod 600");
+    std::fs::remove_file(&file).unwrap();
+    symlink(mac.root.join("elsewhere"), &file).unwrap();
+    attention("a link", "not a file of yours", "chmod 600");
+    std::fs::remove_file(&file).unwrap();
+    attention("no file", "no file push-token", "`jack-pilot setup`");
+    write_token(TOKEN);
+
+    let public = ["ntfy", "sh"].join(".");
+    let by_hand = "Correct the part `push`";
+    for (push, says) in [
+        (json!({ "server": "http://ntfy.example.internal" }), "http"),
+        (
+            json!({ "server": format!("https://{public}") }),
+            "your own server",
+        ),
+        (
+            json!({ "server": format!("https://{TOKEN}@ntfy.example.internal") }),
+            "user name",
+        ),
+        (
+            json!({ "server": ntfy.origin(), "token": TOKEN }),
+            "nothing else",
+        ),
+        (json!(TOKEN), "needs a `server`"),
+    ] {
+        configure(push);
+        attention(says, says, by_hand);
+    }
+    let ca_file = mac.root.join("ca.pem");
+    configure(json!({ "server": "https://ntfy.example.internal", "ca_file": ca_file }));
+    attention("no CA file", "`ca_file`", "PEM file");
+    assert_eq!(ntfy.connections(), before);
+
+    std::fs::write(dir.join("config.json"), "{").unwrap();
+    attention("a damaged config", "could not be checked", "config.json");
 }
 
 #[test]

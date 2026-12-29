@@ -7,10 +7,11 @@ use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use jack_pilot_proto::wire::{drop_reason, dropped_type, PilotMessage};
+use jack_pilot_proto::wire::{drop_reason, dropped_type, error_code, PilotMessage};
 use jack_pilot_proto::MAX_DAEMON_FRAME;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
@@ -26,6 +27,7 @@ use uuid::Uuid;
 use super::approvals::{Approvals, Damaged};
 use super::children::{Family, Leftover};
 use super::folder::Identity;
+use super::interrupt::Stops;
 use super::log::{note, Effect, Entry, History, Recorder, Writer};
 use super::source::{Event, Source};
 use super::{recover, Error, ErrorKind};
@@ -165,6 +167,9 @@ struct Shared {
     /// Jack's private line. `None` if this Jack never had one.
     line: Option<bridge::Line>,
     approvals: Arc<Approvals>,
+    stops: Stops,
+    /// The last turn has its result, and nothing of another one has come yet. Only for [`Shared::take`].
+    idle: AtomicBool,
     stderr: Tail,
     stop: watch::Sender<bool>,
     end: watch::Sender<Option<Arc<End>>>,
@@ -187,8 +192,38 @@ impl Shared {
         }
     }
 
+    /// Whether this is the first of a turn that Jack began by itself. A turn for a prompt begins with an `init`.
+    fn begins_own_turn(&self, event: &Event) -> bool {
+        let is_idle = |is| self.idle.swap(is, Ordering::Relaxed);
+        match event {
+            Event::Message(_, Effect::Init) => {
+                is_idle(false);
+                false
+            }
+            // One without anything before it is a turn too, but then that is over already.
+            Event::Message(_, Effect::Result) => {
+                is_idle(true);
+                false
+            }
+            Event::Message(Line::Message(text), _) => {
+                self.idle.load(Ordering::Relaxed) && is_assistant(text) && is_idle(false)
+            }
+            Event::Asks(_) => is_idle(false),
+            _ => false,
+        }
+    }
+
+    /// Nothing more comes from the private line.
+    fn line_ended(&self) {
+        self.approvals.end();
+        self.stops.line_ended();
+    }
+
     /// Fails if the private line has to end, with the reason.
     async fn take(&self, event: Event) -> Result<(), Damaged> {
+        if self.begins_own_turn(&event) {
+            self.recorder.pilot(&PilotMessage::TurnStarted);
+        }
         match event {
             Event::Message(line, effect) => {
                 let attention = self.attention(&line, &effect);
@@ -198,9 +233,16 @@ impl Shared {
             Event::Asks(request) => self.approvals.asked(request).await?,
             Event::Closed(closed) => self.approvals.closed(&closed)?,
             Event::Refused { code, reference } => {
+                // Jack does not name what it refuses here, but it says `busy` to nothing else.
+                let is_interrupt = reference
+                    .as_deref()
+                    .map_or(code == error_code::BUSY, |id| id == bridge::INTERRUPT);
+                if is_interrupt {
+                    self.stops.refused();
+                }
                 self.approvals.refused(&code, reference.as_deref())?;
             }
-            Event::LineEnded => self.approvals.end(),
+            Event::LineEnded => self.line_ended(),
         }
         Ok(())
     }
@@ -343,6 +385,9 @@ impl Process {
             approvals: Arc::new(Approvals::new(line.clone(), recorder.clone())),
             recorder,
             line,
+            stops: Stops::default(),
+            // The first `init` has come.
+            idle: AtomicBool::new(false),
             stderr: tail,
             stop: watch::Sender::new(false),
             end: watch::Sender::new(None),
@@ -359,7 +404,7 @@ impl Process {
                 while let Ok(Some(event)) = source.next().await {
                     if let Err(why) = reader.take(event).await {
                         source.line_ends(why);
-                        reader.approvals.end();
+                        reader.line_ended();
                     }
                 }
             }),
@@ -410,6 +455,10 @@ impl Process {
 
     pub fn approvals(&self) -> &Arc<Approvals> {
         &self.shared.approvals
+    }
+
+    pub fn stops(&self) -> &Stops {
+        &self.shared.stops
     }
 
     pub fn recorder(&self) -> &Recorder {
@@ -826,6 +875,15 @@ pub(super) fn parse(raw: &Raw) -> (Line, Effect) {
         return (dropped(Dropped::NotAMessage), effect);
     }
     (Line::Message(text.trim().into()), effect)
+}
+
+fn is_assistant(message: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(default)]
+        r#type: Value,
+    }
+    serde_json::from_str::<Head>(message).is_ok_and(|head| head.r#type == "assistant")
 }
 
 /// Waits for Jack's first message. `None` if Jack ended by itself and said nothing. Meanwhile it looks for
