@@ -55,7 +55,8 @@ const MAX_PROMPT_ID: usize = 128;
 pub(super) const MAX_OPEN: usize = 16;
 /// Why a turn goes on, for the person who wants to stop it.
 const NO_LINE: &str =
-    "this Jack cannot be interrupted; stop the session, or wait for the end of the turn";
+    "this Jack cannot be interrupted; stop the session, or wait for the end of the turn. \
+     A command that still runs may go on after that";
 const LINE_ENDED: &str = "Jack cannot be interrupted any more until the session is resumed";
 /// How many sessions come back at a time when the daemon starts. Each runs Jack a few times to check it.
 const RECOVER_AT_ONCE: usize = 4;

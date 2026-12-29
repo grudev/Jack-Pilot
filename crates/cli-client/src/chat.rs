@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::time::{sleep, sleep_until, Instant};
 
+use crate::answer::with_steps;
 use crate::asking::{id_of, Asking, Taken};
 use crate::client::{Client, NAME};
 use crate::control::Control;
@@ -507,8 +508,8 @@ impl Chat<'_> {
                         let error = Some((code.as_str(), message.as_str()));
                         if self.interrupts.contains(reference) {
                             self.interrupts.retain(|id| id != reference);
-                            let why = printable(&message);
-                            // The daemon's text says all of it, also what became of the open request.
+                            let why = with_steps(&printable(&message));
+                            // The daemon's text says what became of the turn and of the open request.
                             let text = if code == error_code::CANNOT_INTERRUPT {
                                 format!("[{why}]")
                             } else {

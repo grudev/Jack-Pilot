@@ -268,7 +268,8 @@ fn cannot(why: &str) -> Value {
 }
 
 const NO_LINE: &str =
-    "this Jack cannot be interrupted; stop the session, or wait for the end of the turn";
+    "this Jack cannot be interrupted; stop the session, or wait for the end of the turn. \
+     A command that still runs may go on after that";
 const LINE_ENDED: &str = "Jack cannot be interrupted any more until the session is resumed";
 
 /// Waits until Jack is done with so many interrupts, and returns what they did.

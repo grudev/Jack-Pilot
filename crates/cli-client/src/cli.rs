@@ -14,7 +14,7 @@ use jack_pilot_proto::wire::{
 use jack_pilot_proto::Fingerprint;
 use serde_json::{json, Value};
 
-use crate::answer::How;
+use crate::answer::{How, STEPS};
 use crate::client::Client;
 use crate::control::Control;
 use crate::failure::Failure;
@@ -83,7 +83,9 @@ enum Command {
     },
     /// Start Jack again in a session that has ended.
     Resume { session: String },
-    /// End a session.
+    /// End a session. A command that still runs may go on.
+    ///
+    /// The README of Jack Pilot has the steps to end such a command: "End a command that still runs".
     Stop { session: String },
     /// Give a session another name.
     Rename { session: String, name: String },
@@ -355,7 +357,7 @@ fn print(screen: Screen, result: &ControlResult, raw: &Value) -> Result<()> {
         ControlResult::Started { session } => about("Started", session),
         ControlResult::Resumed { session } => about("Resumed", session),
         ControlResult::Renamed { session } => about("Renamed", session),
-        ControlResult::Stopped => "Stopped.".into(),
+        ControlResult::Stopped => format!("Stopped. A command that still runs may go on. {STEPS}"),
         _ => bail!("the daemon gave an answer that does not fit"),
     };
     screen.show(raw, &text)

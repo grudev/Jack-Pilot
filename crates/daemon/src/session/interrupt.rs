@@ -201,7 +201,7 @@ impl fmt::Display for NoEffect {
             f.write_str(" The open request was denied.")?;
         }
         if self.allowed {
-            f.write_str(" The open request had a yes, so its command may run.")?;
+            f.write_str(" The open request had a yes, so it may still be carried out.")?;
         }
         if self.answered {
             f.write_str(" Somebody answered the open question.")?;

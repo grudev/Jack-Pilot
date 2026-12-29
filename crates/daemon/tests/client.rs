@@ -1661,7 +1661,9 @@ async fn client_listen_names_a_new_device() {
 #[tokio::test(flavor = "multi_thread")]
 async fn client_says_that_jack_does_not_stop_its_own_turn() {
     const WHY: &str = "Jack did not take this stop. This turn goes on, and Jack may ask again. If it had only just \
-                       begun, another stop may work. The open request was denied. Stopping the session ends the turn, but commands that still run may go on.";
+                       begun, another stop may work. The open request was denied. Stopping the session \
+                       ends the turn, but commands that still run may go on. The README of Jack Pilot has the steps \
+                       to end a command that goes on: \"End a command that still runs\".";
     let own = json!([{ "ask": "touch a.txt" }, { "ask": "touch b.txt" }, { "wait": "go" }]);
     let mut setup = Setup::new(json!([[{ "say": "one" }, { "own": own }]])).await;
     setup.pair();
@@ -1680,7 +1682,7 @@ async fn client_says_that_jack_does_not_stop_its_own_turn() {
     let mut command = setup.client(&["interrupt", &session]);
     assert_eq!(command.end(), FAILED);
     assert_eq!(text(&command.said), "");
-    assert!(text(&command.errors).contains(WHY));
+    assert_eq!(text(&command.errors), format!("error: {WHY}\n"));
 
     // The chat waits for the end of this turn, and has not called it over or interrupted before.
     chat.close_input();

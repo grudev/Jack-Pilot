@@ -1207,7 +1207,7 @@ fn no_effect(is_refused: bool, request: &str) -> Value {
 }
 
 const DENIED: &str = " The open request was denied.";
-const ALLOWED: &str = " The open request had a yes, so its command may run.";
+const ALLOWED: &str = " The open request had a yes, so it may still be carried out.";
 const ANSWERED: &str = " Somebody answered the open question.";
 const AFTER_STOP: &str = "Jack was asked to stop and did not end its turn";
 
@@ -1403,7 +1403,7 @@ async fn own_turn_a_stop_does_not_turn_a_yes_round() {
     assert!(answers(&setup).iter().all(yes));
 }
 
-/// A question has no command, so nobody reads that one may run.
+/// A question is not carried out, so nobody reads that it may be.
 #[tokio::test(flavor = "multi_thread")]
 async fn own_turn_a_stop_leaves_an_answered_question() {
     let given_later = json!([{ "deaf": true }, { "question": "Which one?" }, { "wait": "go" }]);

@@ -126,7 +126,7 @@ You can also do this in the app of another paired phone. If the lost phone had a
 
 ## What the app does
 
-- **Sessions:** it starts, resumes, renames and stops sessions in the folders that you chose on the Mac. You send prompts and read what Jack does.
+- **Sessions:** it starts, resumes, renames and stops sessions in the folders that you chose on the Mac. You send prompts and read what Jack does. With a Jack that has `--bridge-fd`, a command can go on after its session was stopped: see [End a command that still runs](#end-a-command-that-still-runs).
 - **Devices and audit log:** it lists the paired devices, removes one, and shows the audit log.
 - **Notifications:** it tells you when Jack is done or hit a problem. See [below](#notifications).
 - **Approve, deny, answer, and stop a turn:** only [with a Jack that has `--bridge-fd`](#with-a-jack-that-has---bridge-fd), and no released one has it. With the Jack that you can get today, Jack refuses by itself what would need a yes.
@@ -146,6 +146,7 @@ Approvals, answers, stopping a turn and notifications have **not been tried on a
 - **The Mac was away for too long.** After about 12 hours in which it didn't answer, the app stops trying and says so.
 - **Notifications aren't allowed** for the app in Android's settings, or the session is muted in its menu on the home screen.
 - **The chat of that session is on the screen.**
+- **Somebody stopped the turn or the session.** That makes no notification.
 
 ## See what is set up
 
@@ -183,7 +184,7 @@ If you stopped the setup while it had the daemon off for a moment, the next `set
 - **No outside service.** Jack Pilot contacts none while it runs: no account, no relay, no telemetry. Jack itself still talks to the model that you gave it.
 - **Shell commands are refused in these sessions.** Jack asks before it runs one, and a released Jack can't pass that question on. That needs a Jack with the option `--bridge-fd`: see [below](#with-a-jack-that-has---bridge-fd).
 - **Files and MCP tools:** Jack changes files in the folder of the session without asking, and it uses the tools of its MCP servers without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.git` and `.jack`. It also keeps these tools out of `~/.jack-pilot`. The guard refuses before Jack asks anybody, so no answer lifts that.
-- **Every paired device has the same rights.** Each can start and stop sessions, send prompts and remove any other device. With a Jack that has `--bridge-fd`, each may also answer what Jack asks. So revoke a lost phone at once.
+- **Every paired device has the same rights.** Each can start and stop sessions, send prompts and remove any other device. With a Jack that has `--bridge-fd`, each may also answer what Jack asks, and a command [can outlast the stop of its session](#end-a-command-that-still-runs). So revoke a lost phone at once.
 - **The audit log** in `~/.jack-pilot` keeps each prompt from a device in full, with a password if you typed one into it. An answer of a device to a request is written there too, with the whole command or question, before Jack gets it. An answer that Jack did not get can be missing, for example one that came too late. Jack Pilot shortens neither prompts nor answers there.
 
 ### What trust means
@@ -198,8 +199,9 @@ No released Jack has this option. With a released one, `jack-pilot-client chat` 
 - **Approvals in the terminal client:** in `jack-pilot-client chat`, or with its commands `approve` and `deny`. Questions that Jack asks are answered in that chat too, or with `answer`.
 - **Several devices:** the first answer that Jack takes counts. It is in the audit log with the whole command or question.
 - **One yes runs the shown shell command once**, in sessions that Jack Pilot starts. Jack has two features that would run it again, or run a loop made out of it, without asking. Jack Pilot turns both off. A test with a real Jack and a scripted model tried this for commands that begin with a long `sleep`, and for the same command approved twice in a row. One case is open: Jack's own text says that a resumed session can start some commands again that only watch something, if Jack had ended suddenly before. Two tries didn't show it.
-- **Interrupting:** Stop in the app's chat, Ctrl-C in the terminal client's chat, or `jack-pilot-client interrupt` stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device. In a turn that Jack began by itself, an interrupt has no effect. Jack begins one when a command in the background has ended. Deny still closes an open request there, and so does stopping the session.
-- **What stopping doesn't end:** Jack can move an approved command that has run for about 15 seconds to the background, and there it goes on, also after an interrupt. So does one in a turn that Jack began by itself. Stopping the whole session doesn't end a running command either, not even one that Jack still waits for. It goes on until it ends by itself.
+- **Interrupting:** Stop in the app's chat, Ctrl-C in the terminal client's chat, or `jack-pilot-client interrupt` stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device.
+- **When a stop has no effect:** the Jack that this was tried with doesn't stop a turn that it began by itself. It can begin one when a command in the background has ended, and Jack Pilot knows of that turn once Jack says or asks something in it. This Jack may also refuse a stop for a moment right after a prompt. Another one works then. After a stop without effect, the app and the terminal client say so, and a request that was open is denied, unless somebody has answered it. Jack may ask again. Stopping the session ends the turn, but a command that runs may go on: see [End a command that still runs](#end-a-command-that-still-runs).
+- **What stopping doesn't end:** Jack can move an approved command that has run for about 15 seconds to the background, and there it goes on, also after an interrupt. So does one in a turn that Jack began by itself. Stopping the whole session doesn't end a running command either, not even one that Jack still waits for. It goes on until it ends by itself, or until you [end it](#end-a-command-that-still-runs).
 - **Not fully tested yet:** nobody has tried this with the app on a real phone. For the terminal client, tests approve, deny, answer and interrupt with the terminal client, the daemon and a real Jack that has this option. They use a scripted model, everything runs on one Mac as the same user, and a plain `cargo test` leaves them out. The check with the terminal client on another account or another machine is still open: a person has to do it. A check with a real model is still open too.
 
 **A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. The other paired devices would hear of the new one, but not that another program uses a key that is already paired. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
@@ -224,7 +226,7 @@ An approved command can go on after its session was stopped. To end it, stop the
 ## What doesn't work yet
 
 - **Approvals and questions:** you can't allow a shell command or answer a question. The app and the terminal client can do it, but only [with a Jack that has `--bridge-fd`](#with-a-jack-that-has---bridge-fd), and no released one has it.
-- **Interrupting:** you can stop a session, but not a single turn. That needs such a Jack too.
+- **Interrupting:** you can stop a session, but not a single turn. That needs such a Jack too. With one, a command can go on after either: see [End a command that still runs](#end-a-command-that-still-runs).
 - **Notifications while the app isn't connected:** there is no push yet, see [Notifications](#notifications).
 - **On a real phone** nobody has tried approvals, answers, stopping a turn or notifications yet.
 - **Away from home** you need a WireGuard that somebody else runs. Without one, phone and Mac have to be in the same network.

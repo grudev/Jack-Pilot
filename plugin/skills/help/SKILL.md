@@ -38,14 +38,15 @@ When a device is paired, the other paired devices are told: the app shows its na
 
 ## What the phone may do
 
-It can see the names of the project folders that were chosen on the Mac, start, resume, rename and stop sessions there, send prompts and read what happens in the sessions. It can list and remove paired devices, and read the audit log.
+It can see the names of the project folders that were chosen on the Mac, start, resume, rename and stop sessions there, send prompts and read what happens in the sessions. It can list and remove paired devices, and read the audit log. With a Jack that has `--bridge-fd`, a command can go on after its session was stopped. The steps to end it are at the end of this section.
 
 It can't choose folders, pair a device or change the setup. And today:
 
 - **With a released Jack, nobody can approve or answer anything.** Jack asks before it runs a shell command. A released Jack can't pass that question on, so it refuses shell commands by itself. It needs a Jack with the option `--bridge-fd`, which no released one has.
 - **With such a Jack**, the app can approve, deny and answer. For a yes, Android asks for the fingerprint, or for the screen lock on a phone where no fingerprint and no equally strong face is set up. A paired computer can do it in `jack-pilot-client chat`, or with the commands `approve`, `deny` and `answer` of `jack-pilot-client`. A command that somebody approves can do whatever the user can do on this Mac, so they should approve only what they understand. It could also let in a device of its own, or use the key of a terminal client on this Mac, and approve later requests with it. So it is good to look at the list of devices now and then, with `jack-pilot devices`.
-- **Interrupting Jack in the middle of its work** needs such a Jack too. Then the app has Stop in the chat, and `jack-pilot-client` has Ctrl-C in its chat and the command `interrupt`. It has no effect in a turn that Jack began by itself, which happens when a command in the background has ended. With any Jack, the phone can stop the whole session.
-- **An approved command can outlast both.** Jack can move one that has run for about 15 seconds to the background, and there it goes on, also after an interrupt. Stopping the session doesn't end a running command either: it goes on until it ends by itself.
+- **Interrupting Jack in the middle of its work** needs such a Jack too. Then the app has Stop in the chat, and `jack-pilot-client` has Ctrl-C in its chat and the command `interrupt`. With any Jack, the phone can stop the whole session.
+- **A stop can have no effect.** The Jack that this was tried with doesn't stop a turn that it began by itself, which can happen when a command in the background has ended. It may also refuse a stop for a moment right after a prompt, and another one works then. The app and `jack-pilot-client` say that the stop had no effect. A request that was open is denied then, unless somebody has answered it, and Jack may ask again. Stopping the session ends the turn, but a command that runs may go on: the steps to end it are below.
+- **An approved command can outlast both.** Jack can move one that has run for about 15 seconds to the background, and there it goes on, also after an interrupt. Stopping the session doesn't end a running command either: it goes on until it ends by itself, or until the user ends it with the steps below.
 - Approvals, answers, Stop and notifications in the app have not been tried on a real phone yet.
 
 Jack does change files in the folder of the session without asking, and MCP tools run without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.jack` and `.git`, and it keeps these tools out of Jack Pilot's own folder. It refuses before Jack asks anybody, so no answer lifts that.
@@ -61,7 +62,7 @@ If none comes:
 - The app is only connected while it is open on the screen, or while a session is active that this phone started, resumed or opened. There is no push yet. What it missed, it tells when it connects again, as far as the Mac still has it.
 - Android may cut the connection while the phone sleeps, unless the app is allowed to stay connected. The app asks for that.
 - Notifications may be off for the app in Android's settings, or the session may be muted in its menu on the home screen.
-- There is none for a session whose chat is on the screen.
+- There is none for a session whose chat is on the screen, and none for a turn or a session that somebody stopped.
 
 ## What trust means
 
