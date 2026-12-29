@@ -1,5 +1,6 @@
 package dev.jackpilot.android.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,13 @@ import dev.jackpilot.android.chat.SavedPrompts
 import dev.jackpilot.android.net.Cause
 import dev.jackpilot.android.net.PhoneNetwork
 import dev.jackpilot.android.net.causeOf
+import dev.jackpilot.android.notify.AndroidTray
+import dev.jackpilot.android.notify.DenialEnd
+import dev.jackpilot.android.notify.DenyReceiver.Companion.put
+import dev.jackpilot.android.notify.Note
+import dev.jackpilot.android.notify.NoteButton
+import dev.jackpilot.android.notify.Notifier
+import dev.jackpilot.android.notify.SavedEvents
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.session.TriedAddress
@@ -56,6 +64,12 @@ object Connection {
 
     var observer: Observer? = null
 
+    /** What the app is told apart from a chat. Null until the service is there. */
+    internal var notifier by mutableStateOf<Notifier?>(null)
+
+    /** An activity is in front. */
+    internal val isInFront: Boolean get() = OpenScreens.isAnyOpen
+
     /** Whether a session has become active while the app was in use, and one still is. */
     internal var hasNewSession by mutableStateOf(false)
 
@@ -65,7 +79,10 @@ object Connection {
     internal var service: ConnectionService? = null
 
     /** Call it when an activity starts, and [screenClosed] when it stops. */
-    fun screenOpened(context: Context) = OpenScreens.opened(context.applicationContext)
+    fun screenOpened(context: Context) {
+        OpenScreens.opened(context.applicationContext)
+        service?.screenShown()
+    }
 
     fun screenClosed() = OpenScreens.closed()
 
@@ -124,6 +141,8 @@ object Connection {
         SavedConnection.forget(SavedConnection.preferences(context), removed = false)
         SavedPrompts.clear(SavedPrompts.preferences(context))
         ActiveSessions.of(context).clear()
+        SavedEvents.of(context).clear()
+        AndroidTray(context).takeAwayAll("")
         state = Off
         service?.forget()
     }
@@ -149,9 +168,22 @@ object Connection {
      */
     fun openSession(id: String, name: String): OpenSession? = service?.openSession(id, name)
 
-    /** Tells the user that something happened. */
-    fun showEvent() {
-        service?.showEvent()
+    /** A tap on Deny in a notification. Says there what went wrong, if something does. */
+    internal fun deny(context: Context, button: NoteButton.Deny) {
+        val service = service
+        if (service != null) return service.deny(button)
+        val start = Intent(context, ConnectionService::class.java)
+            .setAction(ConnectionService.DENY)
+            .put(button)
+        try {
+            context.startForegroundService(start)
+        } catch (_: ForegroundServiceStartNotAllowedException) {
+            val mac = SavedConnection.load(SavedConnection.preferences(context))?.daemon ?: return
+            val events = SavedEvents.of(context)
+            events.belongTo(mac)
+            val event = events.question(button.event) ?: return
+            AndroidTray(context).show(Note.ofSession(event, DenialEnd.NotSent))
+        }
     }
 }
 
@@ -166,6 +198,7 @@ private object OpenScreens {
 
     private val main = Handler(Looper.getMainLooper())
     private var count = 0
+    val isAnyOpen get() = count > 0
     private var boundBy: Context? = null
     private val unbind = Runnable {
         boundBy?.unbindService(binding)

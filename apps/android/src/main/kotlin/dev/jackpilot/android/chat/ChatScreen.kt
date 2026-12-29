@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import dev.jackpilot.android.R
 import dev.jackpilot.android.approval.ApprovalSheet
+import dev.jackpilot.android.nav.Goal
 import dev.jackpilot.android.service.Connection
 import dev.jackpilot.android.ui.components.ConnectionBanner
 import dev.jackpilot.android.ui.components.JackButton
@@ -46,6 +48,7 @@ import dev.jackpilot.android.ui.components.statusOf
 import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackType
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Past the end of any row: the list stops at its own end. */
 private const val FAR = Int.MAX_VALUE / 2
@@ -62,12 +65,19 @@ internal fun ChatScreen(
     name: String,
     onAddress: () -> Unit,
     onBack: () -> Unit,
+    goal: Goal? = null,
+    onGoal: () -> Unit = {},
 ) {
     val activity = LocalActivity.current as ComponentActivity
     val holder = remember(activity) { ViewModelProvider(activity)[ChatHolder::class.java] }
     val model = remember(holder, session) { holder.chat(session) }
     DisposableEffect(model) {
-        onDispose { if (!activity.isChangingConfigurations) holder.leave() }
+        onDispose { if (!activity.isChangingConfigurations) holder.leave(model) }
+    }
+    LaunchedEffect(model, goal) {
+        if (goal?.session != session) return@LaunchedEffect
+        model.goTo(goal.seq)
+        onGoal()
     }
     val connection = Connection.state
     val link = model.session?.link
@@ -157,6 +167,12 @@ private fun Rows(model: ChatModel) {
                 isMoving = list.isScrollInProgress,
             )
         }.collect { model.listAt(it.item, it.offset, it.atEnd, it.isMoving) }
+    }
+    val caughtUp = model.session?.isCaughtUp == true
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(items, caughtUp, model.goal) {
+        // Not in here: the goal is gone once it is taken, and that ends this effect.
+        model.takeGoal()?.let { at -> scope.launch { list.scrollToItem(at) } }
     }
     // Also when the keyboard makes the list shorter.
     val height by remember(list) { derivedStateOf { list.layoutInfo.viewportSize.height } }

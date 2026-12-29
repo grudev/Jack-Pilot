@@ -285,6 +285,16 @@ class MacRecorder : MacClient.Listener {
     val wrongKeys = mutableListOf<InetAddress>()
     val tried = mutableListOf<Pair<InetAddress, TriedAddress>>()
     val replies = mutableListOf<Pair<Long, ControlResult?>>()
+    val events = mutableListOf<ControlEvent>()
+
+    /** What the app has stored. */
+    var stored: Long? = null
+
+    override fun onEvent(event: ControlEvent) {
+        events += event
+    }
+
+    override fun lastEvent() = stored
 
     override fun onState(state: LinkState) {
         states += state

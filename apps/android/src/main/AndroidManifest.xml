@@ -42,6 +42,10 @@
             android:name=".service.ConnectionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <!-- For the buttons of the app's own notifications. -->
+        <receiver
+            android:name=".notify.DenyReceiver"
+            android:exported="false" />
         <!-- Only the app itself binds to it. The connector brings what the distributor calls. -->
         <service
             android:name=".push.PushReceiver"

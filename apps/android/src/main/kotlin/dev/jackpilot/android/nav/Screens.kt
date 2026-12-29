@@ -17,6 +17,7 @@ import dev.jackpilot.android.devices.DevicesScreen
 import dev.jackpilot.android.home.AddressModel
 import dev.jackpilot.android.home.HomeModel
 import dev.jackpilot.android.home.HomeScreen
+import dev.jackpilot.android.notify.Target
 import dev.jackpilot.android.service.Connection
 import dev.jackpilot.core.session.LinkState
 
@@ -29,6 +30,9 @@ internal sealed interface Screen {
 
     data object Audit : Screen
 }
+
+/** The message of a session that a tap on a notification leads to. */
+internal class Goal(val session: String, val seq: Long)
 
 /** Under which the saved place of a screen is kept. */
 private val Screen.placeKey: String get() = toString()
@@ -44,9 +48,35 @@ internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
 
     val current: Screen get() = stack.last()
 
+    /** Until the chat has taken it over. */
+    var goal by mutableStateOf<Goal?>(null)
+        private set
+
     fun open(screen: Screen) {
         // A second tap before the screen has changed.
         if (screen != current) stack = stack + screen
+    }
+
+    /** After a tap on a notification. It only shows something. */
+    fun go(target: Target) {
+        when (target) {
+            Target.App -> Unit
+            Target.Devices -> open(Screen.Devices)
+            is Target.Session -> {
+                // The same chat stays as it is, also if the session has another name by now.
+                val at = stack.indexOfLast { it is Screen.Chat && it.session == target.id }
+                stack = if (at >= 0) {
+                    stack.take(at + 1)
+                } else {
+                    listOf(Screen.Home, Screen.Chat(target.id, target.name))
+                }
+                goal = Goal(target.id, target.seq)
+            }
+        }
+    }
+
+    fun arrived() {
+        goal = null
     }
 
     fun back() {
@@ -55,6 +85,7 @@ internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
 
     fun reset() {
         stack = listOf(Screen.Home)
+        goal = null
     }
 
     /** As text, to live through a rotation and the end of the process. */
@@ -124,8 +155,16 @@ internal fun Screens(
                 onAudit = { navigator.open(Screen.Audit) },
                 onAddress = address::open,
                 refused = refused,
+                notifier = Connection.notifier,
             )
-            is Screen.Chat -> ChatScreen(screen.session, screen.name, address::open, navigator::back)
+            is Screen.Chat -> ChatScreen(
+                screen.session,
+                screen.name,
+                address::open,
+                navigator::back,
+                navigator.goal,
+                navigator::arrived,
+            )
             Screen.Devices -> DevicesScreen(navigator::back)
             Screen.Audit -> AuditScreen(navigator::back)
         }

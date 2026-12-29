@@ -70,6 +70,9 @@ internal class ApprovalModel(
     /** The requests that were on the sheet. */
     private val seen = HashMap<String, Seen>()
 
+    /** The number of the request that a notification was about, until the Mac has said what is open. */
+    private var wanted: Long? = null
+
     private var line: RequestLine? = null
     private var yes: Yes? = null
 
@@ -157,6 +160,26 @@ internal class ApprovalModel(
         if (sheet != null) return
         aside.clear()
         waiting.firstOrNull { it.requestId !in sent }?.let(::show)
+    }
+
+    /**
+     * A tap on the notification of the request with this number. It takes the place of another one on
+     * the sheet, with a sheet that begins anew, and Android's question for the other one is taken back.
+     */
+    fun openAt(seq: Long) {
+        wanted = seq
+        showWanted()
+    }
+
+    private fun showWanted() {
+        val seq = wanted
+        if (seq == null || !isAnswerable) return
+        wanted = null
+        val request = waiting.firstOrNull { it.seq == seq && it.requestId !in sent } ?: return
+        aside -= request.requestId
+        if (sheet?.request == request) return
+        leave()
+        show(request)
     }
 
     fun closeNotice() {
@@ -263,6 +286,7 @@ internal class ApprovalModel(
         // The Mac took these, and their end was in a part of the history that is not here.
         sent.filter { (id, one) -> one.isTaken && waiting.none { it.requestId == id } }
             .keys.forEach(sent::remove)
+        showWanted()
         next()
     }
 

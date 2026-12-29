@@ -20,10 +20,18 @@ import dev.jackpilot.android.net.DaemonClient
 import dev.jackpilot.android.net.NetworkWatch
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
+import dev.jackpilot.android.notify.AndroidTray
+import dev.jackpilot.android.notify.DenyReceiver
+import dev.jackpilot.android.notify.Note
+import dev.jackpilot.android.notify.NoteButton
+import dev.jackpilot.android.notify.Notifier
+import dev.jackpilot.android.notify.SavedEvents
+import dev.jackpilot.android.notify.Tray
 import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.TriedAddress
+import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.WirePath
 import java.io.File
@@ -45,6 +53,8 @@ class ConnectionService : Service() {
     private lateinit var asking: PowerManager.WakeLock
     private lateinit var sessions: ActiveSessions
     private lateinit var life: ServiceLife
+    private lateinit var notifier: Notifier
+    private lateinit var denials: Denials
     private var link: MacLink? = null
     private var network: Network? = null
 
@@ -66,6 +76,10 @@ class ConnectionService : Service() {
         asking = wakeLock("jackpilot:ask")
         sessions = ActiveSessions.of(this)
         life = ServiceLife(sessions, host) { Duration.ofMillis(SystemClock.elapsedRealtime()) }
+        notifier = Notifier(SavedEvents.of(this), tray(), notifierHost)
+        saved()?.let { notifier.belongTo(it.daemon) }
+        denials = Denials(scheduler, denialsHost)
+        Connection.notifier = notifier
         Connection.service = this
         network = connectivity.activeNetwork
         connectivity.registerDefaultNetworkCallback(networks, main)
@@ -76,6 +90,13 @@ class ConnectionService : Service() {
         when {
             intent == null -> restarted()
             intent.action == LOOK -> look()
+            intent.action == DENY -> {
+                isStarted = true
+                // Android wants to see the service in the foreground at once.
+                if (life.isStaying) goToForeground()
+                val button = DenyReceiver.buttonOf(intent)
+                if (button != null) deny(button) else life.look()
+            }
             // Our own start, from when it went to the foreground. It may be over again by now.
             else -> Unit
         }
@@ -89,6 +110,7 @@ class ConnectionService : Service() {
         val saved = saved()
         if (saved != null) sessions.belongTo(saved.daemon)
         settle()
+        notifier.leftFront()
         if (life.isStaying) connect()
     }
 
@@ -97,7 +119,16 @@ class ConnectionService : Service() {
         isStarted = true
         if (life.isStaying) goToForeground()
         life.look()
+        notifier.leftFront()
         if (!connect()) life.endLook()
+    }
+
+    /** Stays for a moment, as after a push, and tries at once. */
+    internal fun deny(button: NoteButton.Deny) {
+        life.look()
+        val denial = notifier.deny(button) ?: return
+        host.after(LONGEST_DENIAL) { scheduler.post(denial::giveUp) }
+        denials.send(denial)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) = tell(ServiceEvent.TaskRemoved)
@@ -110,6 +141,7 @@ class ConnectionService : Service() {
     override fun onRebind(intent: Intent?) = screenOpened()
 
     override fun onUnbind(intent: Intent?): Boolean {
+        notifier.leftFront()
         life.screenClosed()
         // So that the next screen is told to onRebind.
         return true
@@ -122,11 +154,19 @@ class ConnectionService : Service() {
 
     fun screenResumed() = life.screenResumed()
 
+    /** An activity is in front again, maybe with a chat that was open all the time. */
+    fun screenShown() {
+        link?.openChat?.let(notifier::looksAt)
+    }
+
     override fun onDestroy() {
         connectivity.unregisterNetworkCallback(networks)
         connectivity.unregisterNetworkCallback(watch)
         Connection.networks = null
         Connection.service = null
+        Connection.notifier = null
+        notifier.close()
+        denials.giveUp()
         Connection.hasNewSession = false
         life.close()
         disconnect()
@@ -155,6 +195,7 @@ class ConnectionService : Service() {
         settle()
         link.request(op) { answer ->
             note(answer)
+            notifier.heard(answer)
             settle()
             onAnswer(answer)
         }
@@ -175,6 +216,7 @@ class ConnectionService : Service() {
     fun forget() {
         disconnect()
         sessions.clear()
+        notifier.forget()
         settle()
     }
 
@@ -183,14 +225,44 @@ class ConnectionService : Service() {
         val chat = link?.openSession(id, name, chatTexts()) ?: return null
         sessions.opened(id)
         settle()
+        notifier.looksAt(id)
         return chat
     }
 
     private fun chatTexts() = File(cacheDir, "chat")
 
-    fun showEvent() {
-        val shown = notifications.showEvent()
-        tell(if (shown) ServiceEvent.NotificationShown else ServiceEvent.NotificationBlocked)
+    private fun tray(): Tray {
+        val android = AndroidTray(this)
+        return object : Tray by android {
+            override fun show(note: Note): Boolean = android.show(note).also { isShown ->
+                val event =
+                    if (isShown) ServiceEvent.NotificationShown else ServiceEvent.NotificationBlocked
+                tell(event)
+            }
+        }
+    }
+
+    private val notifierHost = object : Notifier.Host {
+        override val isInFront get() = Connection.isInFront
+        override val openChat get() = link?.openChat
+        override val turn get() = link?.turn
+        override fun isActive(session: String) = sessions.isActive(session)
+
+        override fun request(op: ControlOp, onAnswer: (Answer) -> Unit) =
+            this@ConnectionService.request(op, onAnswer)
+
+        override fun after(delay: Duration, task: () -> Unit) = host.after(delay, task)
+
+        override fun main(task: () -> Unit) {
+            main.post(task)
+        }
+    }
+
+    private val denialsHost = object : Denials.Host {
+        override val link get() = this@ConnectionService.link
+        override val isStarting get() = latestStart != null
+        override val state get() = Connection.state
+        override fun connect() = this@ConnectionService.connect()
     }
 
     private fun wakeLock(tag: String) = getSystemService(PowerManager::class.java)
@@ -265,6 +337,7 @@ class ConnectionService : Service() {
     fun connect(): Boolean {
         val saved = saved() ?: return false
         sessions.belongTo(saved.daemon)
+        notifier.belongTo(saved.daemon)
         Connection.addresses = saved.addresses.all
         life.pingInterval = saved.pingInterval
         life.connecting()
@@ -292,12 +365,15 @@ class ConnectionService : Service() {
                 if (latestStart !== start) return@post
                 identity
                     .onSuccess { key ->
-                        link = linkTo(saved, key).apply { start(hasNetwork = network != null) }
+                        val new = linkTo(saved, key).apply { start(hasNetwork = network != null) }
+                        link = new
+                        denials.linked(new)
                     }
                     .onFailure {
                         Log.w(TAG, "no key", it)
                         tell(ServiceEvent.NoKey)
                         latestStart = null
+                        denials.giveUp()
                         show(Connection.Off)
                         life.giveUp()
                     }
@@ -332,6 +408,7 @@ class ConnectionService : Service() {
         val old = Connection.state
         Connection.state = state
         Connection.observer?.onState(state)
+        notifier.onState(state)
         val isNews = Notifications.connectionText(old) != Notifications.connectionText(state)
         if (isNews && life.isStaying) {
             notifications.showConnection(state)
@@ -360,6 +437,10 @@ class ConnectionService : Service() {
         override fun onAddresses(addresses: AddressBook) {
             Connection.addresses = addresses.all
         }
+
+        override fun onEvent(event: ControlEvent) = notifier.onEvent(event)
+
+        override val lastEvent get() = notifier.lastEvent
 
         override fun onWrongKey() = tell(ServiceEvent.WrongKey)
 
@@ -390,7 +471,13 @@ class ConnectionService : Service() {
     companion object {
         /** What a push starts the service with. */
         internal const val LOOK = "dev.jackpilot.android.LOOK"
+
+        /** What a tap on Deny starts it with, if it isn't there. */
+        internal const val DENY = "dev.jackpilot.android.DENY"
         private const val TAG = "JackConnection"
+
+        /** Shorter than [ServiceLife.LOOK], so that the service is there to say how it ended. */
+        private val LONGEST_DENIAL = Duration.ofSeconds(25)
 
         /** As long as the core waits for one round. */
         private const val LONGEST_TRY_MS = 30_000L

@@ -97,6 +97,11 @@ internal class Link(private val mac: Mac, private val path: String, private val 
         startRound(LinkState.Reconnecting(problem = null, retryIn = null))
     }
 
+    /** Only if it waits for its next try. */
+    fun tryNow() {
+        if ((state as? LinkState.Reconnecting)?.retryIn != null) networkChanged()
+    }
+
     fun networkLost() {
         if (isRunning) stop(OfflineReason.NoNetwork)
     }

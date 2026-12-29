@@ -34,7 +34,19 @@ internal val Cause.words: Int
 internal fun whyOff(connection: LinkState, cause: Cause?): Int? =
     if (connection == LinkState.Live) null else cause?.words ?: R.string.connection_trying
 
-/** @param onAddress opens the sheet for another address, which only [Cause.MachineOffline] offers */
+/** How a banner offers to type another address. */
+internal enum class AddressButton { Main, Quiet }
+
+/** Null where another address can't help. */
+internal val Cause.addressButton: AddressButton?
+    get() = when (this) {
+        Cause.MachineOffline -> AddressButton.Main
+        // The VPN comes first. But the Mac can be in this very network, with a new address.
+        Cause.VpnNeeded -> AddressButton.Quiet
+        else -> null
+    }
+
+/** @param onAddress opens the sheet for another address, for the causes with an [addressButton] */
 @Composable
 internal fun ConnectionBanner(
     cause: Cause,
@@ -44,5 +56,6 @@ internal fun ConnectionBanner(
     stringResource(cause.words),
     modifier,
     action = stringResource(R.string.connection_type_address),
-    onAction = onAddress?.takeIf { cause == Cause.MachineOffline },
+    onAction = onAddress?.takeIf { cause.addressButton != null },
+    isQuiet = cause.addressButton == AddressButton.Quiet,
 )

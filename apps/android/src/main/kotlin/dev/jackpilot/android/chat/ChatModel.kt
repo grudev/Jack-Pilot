@@ -105,6 +105,10 @@ internal class ChatModel(
     /** Rows have come below what the reader looks at. */
     val hasNew: Boolean get() = isBelow && !follows
 
+    /** The message that a notification was about, until the list goes there. */
+    var goal by mutableStateOf<Long?>(null)
+        private set
+
     /** Where the list was when it was last looked at. */
     private var firstItem = 0
     private var firstOffset = 0
@@ -251,6 +255,32 @@ internal class ChatModel(
         firstOffset = offset
         wasMoving = isMoving
     }
+
+    /** To the message with this number: a result, an error, or a request with its sheet. */
+    fun goTo(seq: Long) {
+        goal = seq
+        approval.openAt(seq)
+    }
+
+    /**
+     * Once all is here: the item for [goal], which is over then. Not every message has a row, so it is
+     * the last one up to it. Null if nothing came after it, because the list goes to its end then.
+     */
+    fun takeGoal(): Int? {
+        val seq = goal ?: return null
+        if (session?.isCaughtUp != true) return null
+        goal = null
+        val at = items.indexOfLast { (seqOf(it) ?: Long.MAX_VALUE) <= seq }
+        if (items.drop(at + 1).none { seqOf(it) != null }) {
+            toEnd()
+            return null
+        }
+        follows = false
+        return at.coerceAtLeast(0)
+    }
+
+    /** The number of the message that a row was made from. Null for what the Mac doesn't have yet. */
+    private fun seqOf(item: ChatItem): Long? = item.key.substringBefore('.').toLongOrNull()
 
     /** The list has gone to its end, as [itemsChanged] said. */
     fun reachedEnd() {

@@ -65,6 +65,15 @@ class MacClient(
 
         /** What became of [tryAddress], once for each address that was tried. */
         fun onTried(address: InetAddress, result: TriedAddress) = Unit
+
+        /** Everything that the Mac says by itself, but for its addresses. It can come again. */
+        fun onEvent(event: ControlEvent) = Unit
+
+        /**
+         * What the next hello names as [ControlHello.lastEvent]: the largest id that the app has
+         * stored. The Mac sends again what came after it.
+         */
+        fun lastEvent(): Long? = null
     }
 
     private val mac = Mac(
@@ -103,6 +112,9 @@ class MacClient(
         links().forEach(Link::networkLost)
         tried(TriedAddress.NotTried)
     }
+
+    /** Ends the waits for a next try. What is connected, or being tried, goes on. */
+    fun tryNow() = links().forEach(Link::tryNow)
 
     /**
      * Tries an address that a person has typed, at once and before the others. It is kept once the
@@ -202,7 +214,8 @@ class MacClient(
     }
 
     private inner class ControlOwner : Link.Owner {
-        override fun hello(): String = ControlHello(PROTO, clientName).encode()
+        override fun hello(): String =
+            ControlHello(PROTO, clientName, listener.lastEvent()).encode()
 
         override fun onState(state: LinkState) {
             val unanswered = if (state == LinkState.Live) emptyList() else requests.toList()
@@ -231,7 +244,7 @@ class MacClient(
                     is ControlLink.Error -> onError(message)
                     is ControlReply -> answered(message.id, message.result)
                     is ControlEvent.Addresses -> if (control.isReady) learn(message.addresses)
-                    else -> Unit
+                    is ControlEvent -> if (control.isReady) listener.onEvent(message)
                 }
             }
         }

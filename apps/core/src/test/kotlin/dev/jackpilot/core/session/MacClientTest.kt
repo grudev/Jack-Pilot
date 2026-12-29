@@ -3,6 +3,7 @@ package dev.jackpilot.core.session
 import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.PairingCode
 import dev.jackpilot.core.wire.ControlEvent
+import dev.jackpilot.core.wire.ControlHello
 import dev.jackpilot.core.wire.ControlLink
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlReply
@@ -558,6 +559,82 @@ class MacClientTest {
         assertFalse(setup.app.states.last() == LinkState.Live)
     }
 
+    @Test
+    fun control_events_reach_the_app() {
+        val setup = Setup()
+        setup.start()
+        val asked = ControlEvent.Attention(7, "s-0001", "login-fix", "question", 1, 41, handled = false)
+        val events = listOf(
+            asked,
+            // As they come, also twice: the app knows what it has.
+            asked,
+            asked.copy(handled = true),
+            ControlEvent.TestMessage("t-1", "Messages arrive here."),
+            ControlEvent.TestNotification("t-2", "Notifications arrive here."),
+            ControlEvent.DevicePaired(key("a tablet"), "My tablet", 5),
+        )
+        for (event in events) setup.controlSends(event.encode())
+        assertEquals(events, setup.app.events)
+        // The core needs these itself.
+        setup.controlSends(ControlEvent.Addresses(listOf(setup.lan)).encode())
+        assertEquals(events, setup.app.events)
+
+        // Before `ready` nothing counts.
+        val early = Setup(automatic = false)
+        early.mac.start()
+        early.network.settle()
+        val socket = early.controlSockets().last()
+        socket.opens(early.network.macKey)
+        early.network.settle()
+        socket.listener.onMessage(asked.encode())
+        early.network.settle()
+        assertEquals(emptyList(), early.app.events)
+    }
+
+    @Test
+    fun `a try that is due later can come now, and nothing else is disturbed`() {
+        val setup = Setup()
+        setup.start()
+        val connected = setup.network.sockets.toList()
+        setup.mac.tryNow()
+        setup.network.settle()
+        assertEquals(connected, setup.network.sockets)
+        assertEquals(LinkState.Live, setup.app.states.last())
+
+        setup.network.hosts.clear()
+        setup.network.breakAll()
+        setup.network.settle()
+        assertNotNull((setup.app.states.last() as LinkState.Reconnecting).retryIn)
+        setup.network.isAutomatic = false
+        val before = setup.network.sockets.size
+        setup.mac.tryNow()
+        val now = setup.network.live
+        assertEquals(setOf("/control", "/session/s1"), now.map { it.path }.toSet())
+        assertEquals(before + 2, setup.network.sockets.size)
+        // A second time while those are being tried.
+        setup.mac.tryNow()
+        assertEquals(now, setup.network.live)
+
+        setup.mac.stop()
+        setup.mac.tryNow()
+        assertEquals(emptyList(), setup.network.live)
+    }
+
+    @Test
+    fun control_hello_names_the_last_event() {
+        val setup = Setup()
+        fun hellos() = setup.controlSockets().map { ControlHello.decode(it.sent.first()) }
+        setup.start()
+        assertEquals(listOf(ControlHello(PROTO, "phone")), hellos())
+
+        // Each new connection asks the app anew.
+        setup.app.stored = 0
+        setup.reconnect()
+        setup.app.stored = 1_700_000_000_041
+        setup.reconnect()
+        assertEquals(listOf(null, 0L, 1_700_000_000_041), hellos().map { it.lastEvent })
+    }
+
     /** As this build sees a newer Mac. An older one sees `attention` the same way. */
     @Test
     fun control_an_unknown_event_is_skipped() {
@@ -569,10 +646,10 @@ class MacClientTest {
             """{"event":"weather","id":$id,"session":"s-0001","name":"login-fix","kind":"storm",""" +
                 """"ts":1700000000041,"seq":41,"handled":false}""",
         )
-        // Known, but of a kind that is not, and one that no part of the app shows yet.
-        setup.controlSends(
-            ControlEvent.Attention(id, "s-0001", "login-fix", "storm", 1, 41, handled = false).encode(),
-        )
+        // Known, but of a kind that is not. The app decides what to say then.
+        val storm = ControlEvent.Attention(id, "s-0001", "login-fix", "storm", 1, 41, handled = false)
+        setup.controlSends(storm.encode())
+        assertEquals(listOf<ControlEvent>(storm), setup.app.events)
         assertEquals(emptyList(), setup.app.replies)
         val projects = ControlResult.Projects(listOf("shop-api"))
         setup.controlSends(ControlReply(id, projects).encode())

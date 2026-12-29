@@ -12,7 +12,7 @@
     <string name="audit_your_mac">Your Mac</string>
 
     <string name="audit_log_created">the log was created</string>
-    <string name="audit_paired">paired, approved at your Mac</string>
+    <string name="audit_paired">paired</string>
     <string name="audit_pairing_refused">pairing refused</string>
     <string name="audit_connected">connected</string>
     <string name="audit_refused_key">a device that isn’t paired was refused</string>

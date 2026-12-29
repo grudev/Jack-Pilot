@@ -335,6 +335,47 @@ class ApprovalModelTest {
     }
 
     @Test
+    fun `a tap on a notification opens the sheet of its request, which begins anew`() {
+        val one = first.copy(seq = 41)
+        val two = second.copy(seq = 58)
+        // Before the Mac has said what is open.
+        model.openAt(58)
+        assertNull(model.sheet)
+        line.open(one, two, answerable = false)
+        assertNull(model.sheet)
+        line.open(one, two)
+        assertEquals(two, model.sheet?.request)
+
+        // Android asks for a yes to that one, and a tap leads to the other.
+        val asked = rig.askForYes()
+        model.openAt(41)
+        assertTrue(asked.isTakenBack)
+        val sheet = rig.sheet()
+        assertEquals(one, sheet.request)
+        asked.step(YesStep.Succeeded)
+        assertTrue(line.decisions.isEmpty())
+        // Its end was not seen, so there is no yes to it.
+        model.approve(sheet, prompt)
+        assertEquals(1, prompt.asked.size)
+
+        // The same request again changes nothing, not even Android's question.
+        val again = rig.askForYes(sheet)
+        model.openAt(41)
+        assertFalse(again.isTakenBack)
+        assertTrue(sheet === model.sheet)
+
+        // One that was put off comes back, and one that is closed or unknown opens nothing.
+        model.notNow(sheet)
+        model.sheet?.let(model::notNow)
+        assertNull(model.sheet)
+        model.openAt(41)
+        assertEquals(one, model.sheet?.request)
+        model.openAt(77)
+        assertEquals(one, model.sheet?.request)
+        assertTrue(line.decisions.isEmpty())
+    }
+
+    @Test
     fun approval_says_who_answered() {
         fun noticeAfter(by: String): Word {
             line.open(first)

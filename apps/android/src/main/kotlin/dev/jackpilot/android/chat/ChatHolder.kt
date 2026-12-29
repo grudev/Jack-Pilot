@@ -21,5 +21,10 @@ internal class ChatHolder : ViewModel() {
         model = null
     }
 
+    /** Not if another one is open by now: a tap on a notification leads from chat to chat. */
+    fun leave(left: ChatModel) {
+        if (model === left) leave()
+    }
+
     override fun onCleared() = leave()
 }

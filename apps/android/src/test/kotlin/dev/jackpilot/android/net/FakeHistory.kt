@@ -4,7 +4,11 @@ import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.session.HistoryItem
 import dev.jackpilot.core.wire.AgentFrame
 import dev.jackpilot.core.wire.ClientFrame
+import dev.jackpilot.core.wire.Decision
 import dev.jackpilot.core.wire.Incoming
+import dev.jackpilot.core.wire.PendingRequest
+import dev.jackpilot.core.wire.PermissionRequest
+import dev.jackpilot.core.wire.QuestionRequest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -38,7 +42,8 @@ enum class OnInterrupt { Accept, Refuse, /** Until [FakeHistory.answerInterrupt]
 
 /** One session of a [FakeDaemon]: its history, and what became of the prompts. */
 class FakeHistory(private val session: String = "s1", private val cut: () -> Unit) {
-    private val frames = ArrayList<AgentFrame.Frame>()
+    /** With the number of each. */
+    private val frames = ArrayList<Pair<Long, AgentFrame>>()
     private val live = LinkedHashMap<WebSocket, Int?>()
     private val logged = HashSet<String>()
 
@@ -70,6 +75,16 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
     val ran = ConcurrentHashMap<String, Int>()
     val connections = AtomicInteger()
 
+    /** The open requests, by their id. */
+    private val pending = LinkedHashMap<String, PendingRequest>()
+
+    /** Every answer to a request that has arrived. */
+    val replies = CopyOnWriteArrayList<ClientFrame>()
+
+    /** Answers to requests arrive, and the phone hears nothing about them. */
+    @Volatile
+    var isDeaf = false
+
     val open: Int
         @Synchronized get() = live.size
 
@@ -78,10 +93,46 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
         val seq = frames.size + 1L
         val ts = 1_700_000_000_000 + seq
         val frame = AgentFrame.Frame(seq, ts, author, Json.parseToJsonElement(msg))
-        frames += frame
+        put(seq, frame)
+        return frame
+    }
+
+    private fun put(seq: Long, frame: AgentFrame) {
+        frames += seq to frame
         val text = frame.encode()
         for (socket in live.keys.toList()) push(socket, text)
-        return frame
+    }
+
+    /** Jack asks, with the number that the message gets. */
+    @Synchronized
+    fun <T : PendingRequest> asks(request: (Long) -> T): T {
+        val asked = request(frames.size + 1L)
+        pending[asked.requestId] = asked
+        put(asked.seq, asked)
+        return asked
+    }
+
+    /** Somebody answers it, or nobody can any more. */
+    @Synchronized
+    fun closes(id: String, by: String = "@mac") {
+        val seq = frames.size + 1L
+        when (pending.remove(id)) {
+            is PermissionRequest -> put(seq, AgentFrame.PermissionResolved(id, Decision.Deny, by, seq))
+            is QuestionRequest -> put(seq, AgentFrame.QuestionResolved(id, by, true, seq))
+            null -> Unit
+        }
+    }
+
+    @Synchronized
+    private fun reply(socket: WebSocket, message: ClientFrame, ref: String, id: String) {
+        replies += message
+        if (isDeaf) return
+        if (id !in pending) {
+            socket.send(AgentFrame.Error("not_pending", ref, "it is closed").encode())
+            return
+        }
+        socket.send(AgentFrame.Accepted(ref).encode())
+        closes(id, "My Android")
     }
 
     fun prompt(id: String, text: String, author: String = "My Android") =
@@ -99,7 +150,7 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
 
     @Synchronized
     fun items(): List<HistoryItem> =
-        frames.filter { it.seq >= oldest }.map { HistoryItem.Message(it.seq, it) }
+        frames.filter { it.first >= oldest }.map { HistoryItem.Message(it.first, it.second) }
 
     /** False if the connection was just cut. */
     private fun push(socket: WebSocket, text: String): Boolean {
@@ -121,12 +172,14 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
         val budget = cuts.poll()
         connections.incrementAndGet()
         synchronized(this) {
-            val ready = AgentFrame.Ready(PROTO, session, frames.size.toLong(), oldest, running)
+            val open = pending.values.map { Incoming.Known(it) }
+            val ready =
+                AgentFrame.Ready(PROTO, session, frames.size.toLong(), oldest, running, open)
             socket.send(ready.encode())
             live[socket] = budget
             if (budget != 0) {
                 val after = maxOf(hello.fromSeq ?: 0, oldest - 1)
-                for (frame in frames.filter { it.seq > after }) push(socket, frame.encode())
+                for ((seq, frame) in frames.toList()) if (seq > after) push(socket, frame.encode())
             }
         }
         if (budget == 0) {
@@ -185,7 +238,8 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
                 is ClientFrame.Hello -> hello(webSocket, message)
                 is ClientFrame.Say -> say(webSocket, message)
                 is ClientFrame.Interrupt -> interrupt(webSocket, message)
-                else -> Unit
+                is ClientFrame.PermissionReply -> reply(webSocket, message, message.id, message.requestId)
+                is ClientFrame.QuestionReply -> reply(webSocket, message, message.id, message.requestId)
             }
         }
 

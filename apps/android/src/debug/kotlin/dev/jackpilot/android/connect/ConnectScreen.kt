@@ -97,7 +97,6 @@ fun ConnectScreen(model: ConnectModel) {
             }
             PingIntervals(model)
             Permissions(model)
-            JackButton("Show a test notification", Connection::showEvent, Modifier.fillMaxWidth())
             PushRegistration(model.push)
             JackButton("Save the log in Downloads", model::exportLog, Modifier.fillMaxWidth())
             model.exported?.let { Note(it) }

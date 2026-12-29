@@ -2,7 +2,9 @@ package dev.jackpilot.android.ui
 
 import dev.jackpilot.android.R
 import dev.jackpilot.android.net.Cause
+import dev.jackpilot.android.ui.components.AddressButton
 import dev.jackpilot.android.ui.components.ConnectionStatus
+import dev.jackpilot.android.ui.components.addressButton
 import dev.jackpilot.android.ui.components.statusOf
 import dev.jackpilot.android.ui.components.whyOff
 import dev.jackpilot.android.ui.components.words
@@ -59,6 +61,23 @@ class ConnectionWordsTest {
         assertEquals(Cause.VpnNeeded.words, whyOff(waiting, Cause.VpnNeeded))
         assertEquals("Connecting to your Mac…", text(checkNotNull(whyOff(LinkState.Connecting, null))))
         assertNull(whyOff(LinkState.Live, null))
+    }
+
+    @Test
+    fun connection_vpn_needed_offers_another_address_too() {
+        val offers = Cause.entries.filter { it.addressButton != null }
+            .associateWith { it.addressButton }
+        // The quieter one, because the VPN comes first.
+        val expected = mapOf(
+            Cause.VpnNeeded to AddressButton.Quiet,
+            Cause.MachineOffline to AddressButton.Main,
+        )
+        assertEquals(expected, offers)
+        assertEquals(
+            "VPN needed. None of this phone’s networks leads to an address that this app knows for " +
+                "your Mac. Turn on the VPN that leads there.",
+            text(Cause.VpnNeeded.words),
+        )
     }
 
     @Test

@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.jackpilot.android.approval.RequestNews
+import dev.jackpilot.android.notify.Denial
 import dev.jackpilot.core.chat.ChatLog
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.chat.Ref
@@ -123,6 +124,13 @@ class OpenSession internal constructor(
     /** Ended with the connection, while the screen stays. */
     private var isLost = false
 
+    /**
+     * Whether a turn runs, by the last that this chat has heard. It stays when the connection is lost,
+     * until there is another one. False while the history comes in.
+     */
+    internal var isTurnKnown = false
+        private set
+
     override val rows: List<ChatRow> get() = view.rows
     override val inTurn: Boolean get() = view.inTurn
 
@@ -185,6 +193,12 @@ class OpenSession internal constructor(
 
     /** The requests that were open here. The history can have the ends of thousands of others. */
     private val asked = HashSet<String>()
+
+    /** What the Mac said last about the open requests. */
+    private var requests: OpenRequests? = null
+
+    /** Taps on Deny in a notification, whose end is not known yet. */
+    private val denials = mutableListOf<Denial>()
 
     /** What the core has just taken off its list, for the text of a refused one. */
     private var taken = emptyList<Prompt>()
@@ -312,6 +326,19 @@ class OpenSession internal constructor(
         }
     }
 
+    /** From a notification. The sheet hears of it as of an answer from another device. */
+    internal fun deny(denial: Denial) = scheduler.post {
+        val client = client
+        when {
+            isGone -> denial.giveUp()
+            client == null || trouble == ChatProblem.NoSuchSession -> denial.gone()
+            else -> {
+                denials += denial
+                requests?.let { denial.look(it, client) }
+            }
+        }
+    }
+
     private fun tell(news: RequestNews) = main { if (!isClosed) onRequest?.invoke(news) }
 
     /**
@@ -395,6 +422,7 @@ class OpenSession internal constructor(
 
     private fun drop() {
         isGone = true
+        denials.forEach { it.giveUp() }
         batch?.cancel()
         if (client != null) mac.unfollow(id)
         texts.delete()
@@ -458,6 +486,8 @@ class OpenSession internal constructor(
             if (isClosed) return@main
             val old = view.trouble
             view = new
+            val isLive = new.link == LinkState.Live
+            isTurnKnown = if (new.isCaughtUp) new.inTurn else isTurnKnown && !isLive
             new.trouble?.takeIf { it !== old }?.let { onProblem?.invoke(it) }
         }
     }
@@ -483,6 +513,7 @@ class OpenSession internal constructor(
             }
             if (state == LinkState.Offline(OfflineReason.NoSuchSession)) {
                 trouble = ChatProblem.NoSuchSession
+                denials.forEach { it.gone() }
                 tellRuns(false)
             }
             publish()
@@ -562,10 +593,14 @@ class OpenSession internal constructor(
             checkCaughtUp()
             open.requests.mapTo(asked) { it.requestId }
             tell(RequestNews.Open(open))
+            requests = open
+            denials.removeAll { it.isOver }
+            client?.let { client -> denials.toList().forEach { it.look(open, client) } }
         }
 
         override fun onReply(requestId: String?, result: ReplyResult) {
             if (isGone) return
+            denials.forEach { it.replied(requestId, result) }
             if (requestId == null) onInterrupt(result) else tell(RequestNews.Reply(requestId, result))
         }
 

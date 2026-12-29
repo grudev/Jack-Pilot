@@ -676,6 +676,45 @@ class ChatModelTest {
     }
 
     @Test
+    fun `a tap on a notification leads to its message once the chat is here`() {
+        val session = StandIn()
+        session.isCaughtUp = false
+        session.rows = listOf(jack("3.0"), jack("5.0"), jack("5.1"), jack("9.0"))
+        val model = model(session)
+        model.goTo(5)
+        assertNull(model.takeGoal())
+        assertEquals(5L, model.goal)
+        session.isCaughtUp = true
+        val at = checkNotNull(model.takeGoal())
+        assertEquals("5.1", model.seen()[at].key)
+        assertFalse(model.follows)
+        // Only once: the reader goes on from there.
+        assertNull(model.goal)
+        assertNull(model.takeGoal())
+
+        // A message without a row of its own, and one from before all that is here.
+        model.goTo(7)
+        assertEquals(at, model.takeGoal())
+        model.goTo(1)
+        assertEquals(0, model.takeGoal())
+        // The last one is at the end, where the list follows what comes.
+        model.goTo(9)
+        assertNull(model.takeGoal())
+        assertTrue(model.follows)
+    }
+
+    @Test
+    fun `the chat that is left does not close the one that a tap has opened`() {
+        val holder = ChatHolder()
+        val old = holder.chat("s1")
+        val new = holder.chat("s2")
+        holder.leave(old)
+        assertTrue(new === holder.chat("s2"))
+        holder.leave(new)
+        assertFalse(new === holder.chat("s2"))
+    }
+
+    @Test
     fun chat_nothing_is_said_to_go_later_while_the_chat_comes_in() {
         val session = StandIn()
         session.isCaughtUp = false

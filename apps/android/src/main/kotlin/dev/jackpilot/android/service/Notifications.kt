@@ -3,9 +3,7 @@ package dev.jackpilot.android.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.NotificationManager.IMPORTANCE_HIGH
 import android.app.NotificationManager.IMPORTANCE_LOW
-import android.app.NotificationManager.IMPORTANCE_NONE
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -14,17 +12,16 @@ import dev.jackpilot.android.MainActivity
 import dev.jackpilot.android.R
 import dev.jackpilot.core.session.LinkState
 
-/** The texts name no session, computer or address, because they can show on the lock screen. */
+/**
+ * The permanent one of the connection, and what comes after it. The texts name no session, computer or
+ * address, because they can show on the lock screen.
+ */
 internal class Notifications(private val context: Context) {
     private val manager = context.getSystemService(NotificationManager::class.java)
 
     init {
-        manager.createNotificationChannels(
-            listOf(
-                channel(CONNECTION, R.string.channel_connection, IMPORTANCE_LOW),
-                channel(EVENTS, R.string.channel_events, IMPORTANCE_HIGH),
-            ),
-        )
+        val name = context.getString(R.string.channel_connection)
+        manager.createNotificationChannel(NotificationChannel(CONNECTION, name, IMPORTANCE_LOW))
     }
 
     fun connection(state: LinkState): Notification =
@@ -51,17 +48,6 @@ internal class Notifications(private val context: Context) {
     /** There is a connection again, or a new try. */
     fun hideGivenUp() = manager.cancel(GIVEN_UP_ID)
 
-    /** False if the user has turned these notifications off. */
-    fun showEvent(): Boolean {
-        val allowed = manager.areNotificationsEnabled() &&
-            manager.getNotificationChannel(EVENTS).importance != IMPORTANCE_NONE
-        if (allowed) {
-            val event = builder(EVENTS, R.string.notification_event).setAutoCancel(true).build()
-            manager.notify(EVENT_ID, event)
-        }
-        return allowed
-    }
-
     private fun builder(channel: String, @StringRes text: Int): Notification.Builder {
         val open = PendingIntent.getActivity(
             context,
@@ -75,15 +61,10 @@ internal class Notifications(private val context: Context) {
             .setContentIntent(open)
     }
 
-    private fun channel(id: String, @StringRes name: Int, importance: Int) =
-        NotificationChannel(id, context.getString(name), importance)
-
     companion object {
         const val CONNECTION_ID = 1
-        private const val EVENT_ID = 2
         private const val GIVEN_UP_ID = 3
         private const val CONNECTION = "connection"
-        private const val EVENTS = "events"
 
         @StringRes
         fun connectionText(state: LinkState): Int = when (state) {
