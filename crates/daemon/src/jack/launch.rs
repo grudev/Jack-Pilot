@@ -25,9 +25,11 @@ use crate::session::touches_state;
 /// The tools that can run shell commands. Jack takes exact names here, no patterns.
 const ASK: &str = "Bash,Monitor,WatchOutput";
 /// Changes what a session may do, or how it looks to other programs, when it is inherited.
-const REMOVED: [&str; 8] = [
+const REMOVED: [&str; 10] = [
     "JACK_PERM_ASK",
     "JACK_PERM_DENY",
+    "JACK_WAIT_CONVERT",
+    "JACK_POLL_BACKOFF",
     "JACK_PERMISSION_MODE",
     "JACK_OUTSIDE_READ",
     "JACK_PEER_SOCKET_DIRS",
@@ -209,7 +211,15 @@ pub(crate) fn prepare_with(
         .map(|(name, _)| name.clone())
         .filter(|name| removed(name))
         .collect();
-    let env_set = vec![("JACK_PERM_ASK", ASK), ("JACK_AUTO_UPDATE", "0")];
+    let env_set = vec![
+        ("JACK_PERM_ASK", ASK),
+        ("JACK_AUTO_UPDATE", "0"),
+        // Jack asks nobody about what these two do. The first makes a loop of its own out of an approved command
+        // that begins with a long `sleep`, and runs it beside that command.
+        ("JACK_WAIT_CONVERT", "0"),
+        // The second runs an approved command again and again, as long as it says the same as the time before.
+        ("JACK_POLL_BACKOFF", "0"),
+    ];
     env.retain(|(name, _)| !removed(name));
     env.extend(env_set.iter().map(|(k, v)| (k.into(), v.into())));
 
