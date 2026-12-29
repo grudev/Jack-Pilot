@@ -56,7 +56,12 @@ class PushReceiver : PushService() {
 
     override fun onUnregistered(instance: String) {
         main.post {
-            if (instance == Push.MAC) registration.onEnded() else Push.observer?.onUnregistered()
+            when {
+                instance != Push.MAC -> Push.observer?.onUnregistered()
+                Push.appOn(applicationContext).isThere -> registration.onEnded()
+                // The connector says the same of an app that was uninstalled.
+                else -> registration.onGone()
+            }
         }
     }
 

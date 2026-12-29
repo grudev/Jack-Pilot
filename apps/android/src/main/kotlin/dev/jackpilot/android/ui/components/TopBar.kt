@@ -3,6 +3,7 @@ package dev.jackpilot.android.ui.components
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -20,10 +21,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -49,6 +52,9 @@ enum class ConnectionStatus(
 /**
  * [title] is usually a session name. The status moves below it when both don't fit on a line. It is
  * null where there is no connection yet that could have one. [actions] sit at the end of the bar.
+ *
+ * @param keepsHeight leaves room for the longest status. Otherwise, with large letters, another status
+ * can make the bar higher and move what is below it.
  */
 @Composable
 fun JackTopBar(
@@ -61,6 +67,7 @@ fun JackTopBar(
         WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
     ),
     actions: (@Composable () -> Unit)? = null,
+    keepsHeight: Boolean = false,
 ) {
     Row(
         modifier = modifier
@@ -99,7 +106,17 @@ fun JackTopBar(
                 color = JackColors.Text,
                 style = JackType.BodyStrong,
             )
-            if (status != null) StatusLabel(status)
+            if (status != null) {
+                Box(contentAlignment = Alignment.CenterEnd) {
+                    if (keepsHeight) {
+                        // Not seen, and not said.
+                        for (other in ConnectionStatus.entries - status) {
+                            Box(Modifier.alpha(0f).clearAndSetSemantics {}) { StatusLabel(other) }
+                        }
+                    }
+                    StatusLabel(status)
+                }
+            }
         }
         actions?.invoke()
     }

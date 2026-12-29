@@ -1,5 +1,7 @@
-//! Sessions that go on after Jack or the daemon has died: the real program, killed and started again, a
+//! Sessions that go on after Jack or the daemon has died: the real daemon, killed and started again, a
 //! real device on this machine's loopback address and a stand-in for Jack.
+
+mod common;
 
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -38,6 +40,8 @@ struct Setup {
     port: u16,
     /// The address of the model, which the stand-in does not need.
     model: String,
+    /// The daemon's program.
+    program: PathBuf,
     running: Option<Daemon>,
     _dir: tempfile::TempDir,
 }
@@ -141,6 +145,7 @@ impl Setup {
         state.set_config(config).unwrap();
         let daemon = state.identity().unwrap().fingerprint;
         let mut setup = Self {
+            program: common::patient_pilot(&root.join("bin")),
             root,
             phone,
             daemon,
@@ -171,7 +176,7 @@ impl Setup {
     fn start(&mut self) {
         assert!(self.running.is_none());
         let path = [self.root.join("bin"), "/usr/bin".into(), "/bin".into()];
-        let mut child = Command::new(env!("CARGO_BIN_EXE_jack-pilot"))
+        let mut child = Command::new(&self.program)
             .args(["run", "--state"])
             .arg(self.root.join("state"))
             .env("HOME", self.root.join("alex"))

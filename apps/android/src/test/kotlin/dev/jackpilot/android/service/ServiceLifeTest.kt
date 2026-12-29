@@ -509,7 +509,7 @@ class ServiceLifeTest {
             assertNotNull(Regex("""name="$name">([^<]+)<""").find(texts), name).groupValues[1]
         assertEquals(R.string.ask_notifications_why, Question.Notifications.why)
         assertEquals(R.string.ask_battery_why, Question.Battery.why)
-        assertTrue("so that you hear when Jack is done or needs you" in text("ask_notifications_why"))
+        assertTrue("when Jack is done or hit a problem and, with a Jack that has --bridge-fd," in text("ask_notifications_why"))
         assertTrue("cuts the connection while the phone sleeps" in text("ask_battery_why"))
     }
 

@@ -8,6 +8,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -25,12 +26,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -65,13 +71,29 @@ internal data class PushState(
     val problem: PushProblem?,
     val app: PushApp,
 ) {
+    /** Push is on, and the app that received for us is gone. */
+    val isGone: Boolean get() = isOn && (!app.isThere || problem == PushProblem.Gone)
+
     /** The Mac can push to this phone. */
-    val isDone: Boolean get() = isOn && isRegistered && problem == null
+    val isDone: Boolean get() = isOn && isRegistered && problem == null && !isGone
+
+    /** The address that the Mac has is on its server, and somebody receives there. */
+    val isServerChecked: Boolean get() = isOn && isRegistered && !isGone
+
+    /** The button to switch on or to try again. Null where it could do nothing. */
+    @get:StringRes
+    val onButton: Int?
+        get() = when {
+            isDone || isOn && !app.isThere -> null
+            isOn && !isGone -> R.string.push_try_again
+            else -> R.string.push_switch_on
+        }
 
     /** What the last step says. */
     @get:StringRes
     val words: Int
         get() = when {
+            isGone -> R.string.push_gone
             // None could at the last try, and now one is there: step 1 says so.
             problem == PushProblem.NoApp && app.isThere -> R.string.push_off
             problem != null -> problem.text
@@ -118,7 +140,7 @@ private fun copy(context: Context, server: String) =
         .setPrimaryClip(ClipData.newPlainText(null, server))
 
 @Composable
-private fun PushScreen(
+internal fun PushScreen(
     state: PushState,
     connection: LinkState,
     cause: Cause?,
@@ -132,28 +154,73 @@ private fun PushScreen(
             .fillMaxSize()
             .background(JackColors.Screen),
     ) {
-        JackTopBar(stringResource(R.string.push_title), statusOf(connection), onBack = onBack)
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                // Before the scrolling, so that nothing passes under the navigation buttons.
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                .padding(horizontal = 14.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            cause?.let { ConnectionBanner(it) }
-            Paragraph(stringResource(R.string.push_intro))
-            val server = state.server
-            if (server != null) {
-                Steps(state, server, onCopy)
-                SwitchStep(state, connection == LinkState.Live, onSwitchOn, onSwitchOff)
-            } else if (connection == LinkState.Live) {
-                Paragraph(stringResource(R.string.push_no_server))
+        JackTopBar(
+            stringResource(R.string.push_title),
+            statusOf(connection),
+            onBack = onBack,
+            keepsHeight = true,
+        )
+        // Only grows. If it went with the banner, a page at its end would slide down.
+        var below by remember { mutableIntStateOf(0) }
+        // Before the scrolling, so that nothing passes under the navigation buttons.
+        Box(Modifier.weight(1f).navigationBarsPadding()) {
+            Page(state, connection, onCopy, onSwitchOn, onSwitchOff, below)
+            cause?.let {
+                BannerBelow(it, Modifier.align(Alignment.BottomCenter)) { height ->
+                    below = maxOf(below, height)
+                }
             }
         }
     }
+}
+
+/** @param below the room in pixels to leave at the end, so that a banner hides nothing for good */
+@Composable
+private fun Page(
+    state: PushState,
+    connection: LinkState,
+    onCopy: (String) -> Unit,
+    onSwitchOn: () -> Unit,
+    onSwitchOff: () -> Unit,
+    below: Int,
+) = Column(
+    modifier = Modifier
+        .fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+        .padding(horizontal = 14.dp, vertical = 16.dp)
+        .padding(bottom = with(LocalDensity.current) { below.toDp() }),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    Paragraph(stringResource(R.string.push_intro))
+    val server = state.server
+    if (server != null) {
+        Steps(state, server, onCopy)
+        SwitchStep(state, connection == LinkState.Live, onSwitchOn, onSwitchOff)
+    } else if (connection == LinkState.Live) {
+        Paragraph(stringResource(R.string.push_no_server))
+    }
+}
+
+/** Lies over the end of the page, so that no button moves when it comes or goes. */
+@Composable
+private fun BannerBelow(cause: Cause, modifier: Modifier, onHeight: (Int) -> Unit) = Box(
+    modifier
+        .fillMaxWidth()
+        .onSizeChanged { onHeight(it.height) }
+        .background(JackColors.Screen)
+        // A tap on it presses no button that lies under it.
+        .pointerInput(Unit) {}
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+        .padding(horizontal = 14.dp, vertical = 8.dp)
+        // With large letters it could take the whole page. Then it scrolls.
+        .layout { banner, room ->
+            val placed = banner.measure(room.copy(minHeight = 0, maxHeight = room.maxHeight / 2))
+            layout(placed.width, placed.height) { placed.place(0, 0) }
+        }
+        .verticalScroll(rememberScrollState()),
+) {
+    ConnectionBanner(cause)
 }
 
 @Composable
@@ -167,8 +234,7 @@ private fun Steps(state: PushState, server: String, onCopy: (String) -> Unit) {
         Text(shown(server), color = JackColors.Text, style = JackType.BodyStrong)
         JackButton(stringResource(R.string.push_server_copy), { onCopy(server) })
         // The Mac has only an address that was compared with its server.
-        val isChecked = state.isOn && state.isRegistered
-        Check(isChecked, R.string.push_server_done, R.string.push_server_open)
+        Check(state.isServerChecked, R.string.push_server_done, R.string.push_server_open)
     }
     Step(3, R.string.push_user_title) {
         Paragraph(stringResource(R.string.push_user_text))
@@ -190,9 +256,8 @@ private fun SwitchStep(
     val isDone = state.isDone
     val words = state.words
     Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) { Check(isDone, words, words) }
-    if (!isDone) {
-        val label = if (state.isOn) R.string.push_try_again else R.string.push_switch_on
-        JackButton(stringResource(label), onSwitchOn, Modifier.fillMaxWidth(), enabled = isLive)
+    state.onButton?.let {
+        JackButton(stringResource(it), onSwitchOn, Modifier.fillMaxWidth(), enabled = isLive)
     }
     // Also without a connection: the Mac hears of it with the next one.
     if (state.isOn) {

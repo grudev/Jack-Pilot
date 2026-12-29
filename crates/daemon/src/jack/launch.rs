@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -45,7 +45,9 @@ const HOOK_TIME_LIMIT: u32 = 600;
 const CHECK_TIME_LIMIT: Duration = Duration::from_secs(20);
 /// How long a start waits in all for a git that did not answer the guard in time. No check of the guard begins
 /// later, so with the guard's own limit for git this is at most 20 seconds.
-const GIT_PATIENCE: Duration = Duration::from_secs(11);
+pub(super) const GIT_PATIENCE: Duration = Duration::from_secs(11);
+/// Another one for all starts of this process. Only a program of the tests' own sets it.
+static OTHER_PATIENCE: OnceLock<Duration> = OnceLock::new();
 /// How long Jack may take to say whether it knows `--bridge-fd`.
 const BRIDGE_TIME_LIMIT: Duration = Duration::from_secs(10);
 /// No descriptor of Jack has this number when it is asked, because it gets only the first three.
@@ -138,6 +140,11 @@ pub(crate) fn version_command(jack: &Path) -> Command {
     command
 }
 
+/// Makes all later starts of this process wait so long for git.
+pub(crate) fn wait_for_git_before_a_start(limit: Duration) {
+    let _ = OTHER_PATIENCE.set(limit);
+}
+
 /// Builds the launch and proves that the guard works. `inherited` is the environment Jack will get.
 pub fn prepare(
     request: &Request<'_>,
@@ -146,12 +153,39 @@ pub fn prepare(
     prepare_with(request, inherited, &ForJack::default())
 }
 
+/// [`prepare`] for tests, whose guard may wait longer for git on a busy Mac. The start has to wait longer then
+/// as well.
+#[doc(hidden)]
+pub fn prepare_with_limits(
+    request: &Request<'_>,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    limits: guard::Limits,
+) -> Result<Launch> {
+    prepare_in(
+        request,
+        inherited,
+        &ForJack::default(),
+        limits.before_a_start,
+    )
+}
+
 /// [`prepare`] with what is different for Jack in `inherited`. The launch does not have it: whoever starts it
 /// applies it to its command.
 pub(crate) fn prepare_with(
     request: &Request<'_>,
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     model: &ForJack,
+) -> Result<Launch> {
+    let patience = OTHER_PATIENCE.get().copied().unwrap_or(GIT_PATIENCE);
+    prepare_in(request, inherited, model, patience)
+}
+
+/// `patience` is how long this start waits in all for a git that is too slow for the guard.
+fn prepare_in(
+    request: &Request<'_>,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    model: &ForJack,
+    patience: Duration,
 ) -> Result<Launch> {
     let mut env: Vec<(OsString, OsString)> = inherited.into_iter().collect();
     let missing = model.missing(&env);
@@ -251,9 +285,16 @@ pub(crate) fn prepare_with(
         let _ = run(command, b"", limit, Stdio::null());
     };
     let begin = Instant::now();
-    check_guard(&folder, &state, &git, ask_guard, wait_for_git, || {
-        begin.elapsed()
-    })?;
+    let now = || begin.elapsed();
+    check_guard(
+        &folder,
+        &state,
+        &git,
+        ask_guard,
+        wait_for_git,
+        now,
+        patience,
+    )?;
     let (status, version) = jack(&["--version".as_ref()])?;
     ensure!(status.success(), "jack --version failed ({status})");
     // Jack skips what it cannot load without saying so, and a project can exclude plugins by name.
@@ -409,7 +450,7 @@ fn write_plugin(plugin: &Path, guard: &Path, git: &Path, state: &Path) -> Result
 ///
 /// The guard gives git little time, because Jack waits for it during a session. Here there is more: when git
 /// was too slow for the guard, `wait_for_git` lets it answer once without being stopped so soon, and then the
-/// guard is asked again. Any other answer counts the first time. `now` is a clock.
+/// guard is asked again, until `patience` is over. Any other answer counts the first time. `now` is a clock.
 fn check_guard(
     folder: &Path,
     state: &Path,
@@ -417,6 +458,7 @@ fn check_guard(
     ask_guard: impl Fn(&[u8]) -> Result<Output>,
     wait_for_git: impl Fn(Duration),
     now: impl Fn() -> Duration,
+    patience: Duration,
 ) -> Result<()> {
     const ANY: &str = "jack-pilot-guard-check.txt";
     let too_slow = format!("{} {TOO_LATE}.", git.display());
@@ -471,9 +513,9 @@ fn check_guard(
                 // The guard works then, and somebody has to mend the repository.
                 bail!("Jack is not started, because git does not answer the guard here. {reason}");
             }
-            wait_for_git(GIT_PATIENCE.saturating_sub(waited + (now() - begin)));
+            wait_for_git(patience.saturating_sub(waited + (now() - begin)));
             waited += now() - begin;
-            if waited >= GIT_PATIENCE {
+            if waited >= patience {
                 return Err(GitTooSlow(reason.into()).into());
             }
         }
@@ -683,7 +725,16 @@ mod tests {
         };
         let [folder, state, program] = ["/shop-api", "/state", "/usr/bin/git"].map(Path::new);
         let now = || clock.get();
-        let checked = check_guard(folder, state, program, ask_guard, wait_for_git, now);
+        let patience = guard::Limits::default().before_a_start;
+        let checked = check_guard(
+            folder,
+            state,
+            program,
+            ask_guard,
+            wait_for_git,
+            now,
+            patience,
+        );
         (clock.get(), checked)
     }
 

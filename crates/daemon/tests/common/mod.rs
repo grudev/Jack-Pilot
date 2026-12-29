@@ -17,6 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
+use jack_pilot::cli;
+use jack_pilot::jack::guard::Limits;
 use jack_pilot::setup::{Folders, Programs};
 use jack_pilot::state::{State, NO_BACKUP_MARK};
 use jack_pilot_proto::tls::server_config;
@@ -49,6 +51,52 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 const BUILD_TIME: Duration = Duration::from_secs(15 * 60);
 /// So many times in a row a port is in use only if the program itself is the reason.
 const STARTS: usize = 20;
+
+/// How long tests wait for git that are about something else. A daemon waits 20 s for one check of its guard before
+/// a start, so the check ends before that. The guard gives up on a hanging question 7 s later than the installed
+/// one, up to three times in a start that the installed one would let through: so a start waits 21 s longer.
+pub const PATIENT: Limits = Limits {
+    question: Duration::from_secs(10),
+    all_questions: Duration::from_secs(18),
+    call: Duration::from_secs(19),
+    before_a_start: Duration::from_secs(11 + 3 * 7),
+};
+
+/// Writes a `jack-pilot` into `dir` that has the limits of [`PATIENT`]. The installed one refuses too soon for a
+/// test when this Mac is busy. It is this program of tests, see [`as_jack_pilot`].
+pub fn patient_pilot(dir: &Path) -> PathBuf {
+    let program = dir.join("patient-jack-pilot");
+    let tests = std::env::current_exe().unwrap();
+    // The third descriptor is the real output: the program of tests writes lines of its own.
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = known ] && exit\nexec '{}' --exact common::as_jack_pilot --nocapture \
+         --test-threads=1 -- \"$0\" \"$@\" 3>&1 >/dev/null\n",
+        tests.display()
+    );
+    std::fs::write(&program, text).unwrap();
+    std::fs::set_permissions(&program, Permissions::from_mode(0o700)).unwrap();
+    // macOS can look at a new program for many seconds before its first start.
+    let mut first = Command::new(&program);
+    assert!(wait_for(&mut start(first.arg("known")), PATIENCE).success());
+    program
+}
+
+/// Tests nothing. With arguments after `--`, this program is the `jack-pilot` of [`patient_pilot`].
+#[test]
+fn as_jack_pilot() {
+    let args = std::env::args_os().skip_while(|arg| arg != "--").skip(1);
+    let args: Vec<_> = args.collect();
+    if args.is_empty() {
+        return;
+    }
+    std::io::stdout().flush().unwrap();
+    // SAFETY: only system calls. Nothing else uses the third descriptor.
+    unsafe {
+        assert_eq!(libc::dup2(3, 1), 1);
+        libc::close(3);
+    }
+    std::process::exit(cli::main_with_limits(args, PATIENT).into());
+}
 
 /// Collected output of a process.
 pub type Said = Arc<Mutex<Vec<u8>>>;
@@ -309,6 +357,8 @@ pub struct Setup {
     pub door: Door,
     /// The model settings in the environment of the next daemon.
     pub model: Vec<(&'static str, &'static str)>,
+    /// The program that the next daemon is.
+    pub program: PathBuf,
     running: Option<Daemon>,
     _dir: tempfile::TempDir,
 }
@@ -369,6 +419,7 @@ impl Setup {
         state.set_config(config).unwrap();
         drop(state);
         let mut setup = Self {
+            program: patient_pilot(&root.join("bin")),
             root,
             door: Door::open().await,
             model: vec![
@@ -426,7 +477,10 @@ impl Setup {
     /// With the `jack` of this setup in `PATH`, and a home folder of its own. Nothing else of the environment
     /// in which the tests run, which can have the owner's model settings.
     pub fn daemon_command(&self, command: &str, args: &[&str]) -> Command {
-        let mut started = Command::new(DAEMON);
+        let mut started = match command {
+            "run" => Command::new(&self.program),
+            _ => Command::new(DAEMON),
+        };
         started.arg(command).args(args);
         started.arg("--state").arg(self.root.join("state"));
         let path = [self.root.join("bin"), "/usr/bin".into(), "/bin".into()];

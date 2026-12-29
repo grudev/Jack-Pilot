@@ -226,6 +226,7 @@ private fun askedNote(key: String, asked: ChatRow.Kind.Asked): ChatItem.Note {
             ChatItem.Note(key, R.string.chat_nobody_answered, listOf(subject))
         }
     }
+    if (asked.by == ResolvedBy.MAC) return atMac(key, asked, subject)
     return when (asked.isQuestion) {
         true -> ChatItem.Note(
             key,
@@ -243,4 +244,25 @@ private fun askedNote(key: String, asked: ChatRow.Kind.Asked): ChatItem.Note {
             listOf(by),
         )
     }
+}
+
+/** The Mac itself, and no device with a name. */
+private fun atMac(key: String, asked: ChatRow.Kind.Asked, subject: String): ChatItem.Note {
+    val text = when (asked.isQuestion) {
+        true ->
+            if (asked.refused) {
+                R.string.chat_question_declined_at_mac
+            } else {
+                R.string.chat_question_answered_at_mac
+            }
+        false ->
+            if (asked.refused) R.string.chat_tool_denied_at_mac else R.string.chat_tool_allowed_at_mac
+        null ->
+            if (asked.refused) {
+                R.string.chat_request_denied_at_mac
+            } else {
+                R.string.chat_request_answered_at_mac
+            }
+    }
+    return ChatItem.Note(key, text, if (asked.isQuestion == null) emptyList() else listOf(subject))
 }

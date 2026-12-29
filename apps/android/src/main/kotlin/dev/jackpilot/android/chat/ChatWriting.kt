@@ -17,14 +17,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import dev.jackpilot.android.R
 import dev.jackpilot.android.approval.ApprovalModel
+import dev.jackpilot.android.approval.canTurn
+import dev.jackpilot.android.approval.inOrder
 import dev.jackpilot.android.approval.said
 import dev.jackpilot.android.ui.components.ButtonKind
 import dev.jackpilot.android.ui.components.InputBar
@@ -127,7 +134,7 @@ private fun ReturnedCard(model: ChatModel, one: Returned) {
     Card {
         Said(stringResource(one.why, one.message.orEmpty()))
         val text = one.text
-        if (text != null && !one.isInField) Said(shown(text, PREVIEW, keepLines = true, keepEmoji = true))
+        if (text != null && !one.isInField) Own(shown(text, PREVIEW, keepLines = true, keepEmoji = true))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (text != null && !one.isInField) {
                 JackButton(
@@ -158,8 +165,37 @@ private fun Card(content: @Composable () -> Unit) {
     ) { content() }
 }
 
+/**
+ * A sentence for a card, which can name what Jack or the Mac wrote.
+ *
+ * @property drawn with its order kept, for the layout and nothing else
+ * @property spoken the sentence itself, for a screen reader
+ */
+internal data class CardWords(val drawn: String, val spoken: String, val explainsOrder: Boolean)
+
+internal fun cardWords(text: String) = CardWords(inOrder(text), text, text.canTurn)
+
 @Composable
 private fun Said(text: String) {
+    val words = remember(text) { cardWords(text) }
+    if (words.explainsOrder) {
+        Text(
+            stringResource(R.string.approval_order),
+            color = JackPairs.Deny.content,
+            style = JackType.Small,
+        )
+    }
+    Text(
+        words.drawn,
+        Modifier.clearAndSetSemantics { this.text = AnnotatedString(words.spoken) },
+        color = JackPairs.Deny.content,
+        style = JackType.Body.copy(textDirection = TextDirection.Ltr),
+    )
+}
+
+/** What the person wrote, in the order of its own script, as in its bubble. */
+@Composable
+private fun Own(text: String) {
     Text(text, color = JackPairs.Deny.content, style = JackType.Body)
 }
 
