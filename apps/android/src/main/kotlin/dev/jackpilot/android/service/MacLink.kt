@@ -17,6 +17,7 @@ import dev.jackpilot.core.session.TriedAddress
 import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlResult
+import dev.jackpilot.core.wire.PushInfo
 import java.io.File
 import java.net.InetAddress
 import java.security.SecureRandom
@@ -64,6 +65,9 @@ internal class MacLink(
 
         /** See [MacClient.Listener.lastEvent]. Called on the thread of the scheduler. */
         val lastEvent: Long? get() = null
+
+        /** See [MacClient.Listener.onPush]. */
+        fun onPush(push: PushInfo?) = Unit
     }
 
     /** What is still on its way to the main thread then belongs to an older connection. */
@@ -247,6 +251,8 @@ internal class MacLink(
         override fun onEvent(event: ControlEvent) = tell { listener.onEvent(event) }
 
         override fun lastEvent(): Long? = listener.lastEvent
+
+        override fun onPush(push: PushInfo?) = tell { listener.onPush(push) }
 
         override fun onTried(address: InetAddress, result: TriedAddress) {
             val onResult = onTried ?: return

@@ -12,6 +12,10 @@ import dev.jackpilot.android.notify.FakeTray
 import dev.jackpilot.android.notify.NoteButton
 import dev.jackpilot.android.notify.Notifier
 import dev.jackpilot.android.notify.SavedEvents
+import dev.jackpilot.android.push.PushSubscription
+import dev.jackpilot.android.push.Registration
+import dev.jackpilot.android.push.attentionIn
+import dev.jackpilot.android.push.isWorthConnecting
 import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkState
@@ -24,7 +28,9 @@ import dev.jackpilot.core.wire.ControlReply
 import dev.jackpilot.core.wire.ControlRequest
 import dev.jackpilot.core.wire.ControlResult
 import dev.jackpilot.core.wire.DeviceInfo
+import dev.jackpilot.core.wire.ErrorCode
 import dev.jackpilot.core.wire.Incoming
+import dev.jackpilot.core.wire.PushInfo
 import dev.jackpilot.core.wire.SessionInfo
 import dev.jackpilot.core.wire.WirePath
 import java.io.File
@@ -41,6 +47,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.tls.HeldCertificate
+import org.unifiedpush.android.connector.data.PushMessage
 
 fun info(id: String, running: Boolean) =
     SessionInfo(id, "name of $id", "shop-api", startedAt = 1, running = running, seq = 0)
@@ -54,6 +61,25 @@ class ServiceRig : AutoCloseable {
 
     /** What the phone has heard from the Mac. */
     val heard = FakePreferences()
+
+    /** What it remembers about push. */
+    val pushes = FakePreferences()
+
+    /** The push server of the Mac, if it has one. */
+    @Volatile
+    var pushServer: String? = null
+
+    /** False for a Mac that can't take an address just now. */
+    @Volatile
+    var takesAddresses = true
+
+    /** What the Mac has of the phone. */
+    @Volatile
+    var pushAddress: ControlOp.RegisterPush? = null
+
+    /** The address that the app gives which receives for us. Null for none, and no answer. */
+    @Volatile
+    var givenAddress: String? = null
     private val folder: File = Files.createTempDirectory("service").toFile()
     private val phones = mutableListOf<Phone>()
 
@@ -256,6 +282,7 @@ class ServiceRig : AutoCloseable {
                 this@Phone.state = state
                 states += state
                 notifier.onState(state)
+                if (state != LinkState.Live) registration.offline()
                 life.onState(state)
             }
 
@@ -263,8 +290,37 @@ class ServiceRig : AutoCloseable {
 
             override fun onEvent(event: ControlEvent) = notifier.onEvent(event)
             override val lastEvent get() = notifier.lastEvent
+            override fun onPush(push: PushInfo?) = registration.onReady(push)
             override fun onWrongKey() = Unit
             override fun onTrying(isTrying: Boolean) = Unit
+        }
+
+        /** How often the app that receives for us was asked for an address, and got one back. */
+        @Volatile
+        var addressesAsked = 0
+
+        @Volatile
+        var addressesReturned = 0
+
+        internal val registration: Registration = Registration(
+            pushes,
+            object : Registration.Host {
+                override fun register(): Boolean {
+                    addressesAsked++
+                    givenAddress?.let { address -> post { getsAddress(address) } }
+                    return true
+                }
+
+                override fun unregister() {
+                    addressesReturned++
+                }
+
+                override fun request(op: ControlOp, onAnswer: (Answer) -> Unit) = send(op, onAnswer)
+            },
+        )
+
+        private fun getsAddress(address: String) {
+            registration.onAddress(PushSubscription(address, "key", "secret"))
         }
 
         private val denials = Denials(
@@ -292,6 +348,7 @@ class ServiceRig : AutoCloseable {
             val saved = checkNotNull(SavedConnection.load(connection, allowLoopback = true))
             sessions.belongTo(saved.daemon)
             notifier.belongTo(saved.daemon)
+            registration.belongTo(saved.daemon)
             life.pingInterval = saved.pingInterval
             life.connecting()
             link?.stop()
@@ -363,10 +420,32 @@ class ServiceRig : AutoCloseable {
                 true
             }
 
-        fun push() = onMain {
+        fun push() = onMain { look() }
+
+        private fun look() {
             life.look()
-            connect()
+            if (!denials.wake()) life.endLook()
         }
+
+        /** As the connector brings it. Returns whether it was one of the Mac's events. */
+        fun push(message: PushMessage): Boolean = onMain {
+            val event = attentionIn(message)
+            if (event == null || !registration.isOn) return@onMain false
+            notifier.hint(event)
+            if (isWorthConnecting(state)) look()
+            true
+        }
+
+        /** The Mac is forgotten, and the connection ends right after that. */
+        fun forgetMac() = onMain {
+            registration.forget()
+            link?.stop()
+            link = null
+            state = Connection.Off
+        }
+
+        /** Another address than the one before. */
+        fun newAddress(address: String) = onMain { getsAddress(address) }
 
         fun restartedByAndroid() = onMain {
             sessions.belongTo(checkNotNull(SavedConnection.load(connection, true)).daemon)
@@ -414,7 +493,8 @@ class ServiceRig : AutoCloseable {
             if ("\"op\"" !in text) {
                 val hello = ControlHello.decode(text)
                 hellos += hello
-                webSocket.send(ControlLink.Ready(proto).encode())
+                val push = pushServer?.let { PushInfo(it, registered = pushAddress != null) }
+                webSocket.send(ControlLink.Ready(proto, push).encode())
                 synchronized(controls) {
                     val at =
                         if (forgetLastEvent) -1 else kept.indexOfFirst { it.id == hello.lastEvent }
@@ -445,6 +525,16 @@ class ServiceRig : AutoCloseable {
                 }
                 ControlOp.ListSessions -> ControlResult.Sessions(sessions.map { info(it.key, it.value) })
                 is ControlOp.ConfirmTest -> ControlResult.Confirmed
+                is ControlOp.RegisterPush -> if (pushServer == null || !takesAddresses) {
+                    ControlResult.Error(ErrorCode.NOT_RUNNING, "this Mac has no push server")
+                } else {
+                    pushAddress = op
+                    ControlResult.PushRegistered
+                }
+                ControlOp.UnregisterPush -> {
+                    pushAddress = null
+                    ControlResult.PushUnregistered
+                }
                 else -> ControlResult.Devices(
                     listOf(DeviceInfo(identity.fingerprint, "My Android", 0, lastSeen, true, true)),
                 )

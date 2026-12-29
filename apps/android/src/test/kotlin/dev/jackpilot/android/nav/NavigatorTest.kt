@@ -16,13 +16,14 @@ class NavigatorTest {
         navigator.open(chat)
         navigator.open(chat)
         navigator.open(Screen.Audit)
+        navigator.open(Screen.Push)
         navigator.open(Screen.Devices)
-        val all = listOf(Screen.Home, chat, Screen.Audit, Screen.Devices)
+        val all = listOf(Screen.Home, chat, Screen.Audit, Screen.Push, Screen.Devices)
         assertEquals(all, navigator.stack)
         assertEquals(all, Navigator.restore(navigator.save()).stack)
 
         navigator.back()
-        assertEquals(Screen.Audit, navigator.current)
+        assertEquals(Screen.Push, navigator.current)
         navigator.reset()
         assertEquals(listOf<Screen>(Screen.Home), navigator.stack)
     }

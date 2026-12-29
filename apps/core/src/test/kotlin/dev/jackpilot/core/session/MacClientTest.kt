@@ -9,6 +9,7 @@ import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlReply
 import dev.jackpilot.core.wire.ControlResult
 import dev.jackpilot.core.wire.ErrorCode
+import dev.jackpilot.core.wire.PushInfo
 import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -56,6 +57,20 @@ class MacClientTest {
             assertTrue(strangers.all { it.isOver && it.sent.isEmpty() }, "the stranger got something")
             assertEquals(listOf(setup.lan, setup.lan), app.wrongKeys)
         }
+    }
+
+    @Test
+    fun session_what_the_mac_says_about_push_comes_with_each_connection() {
+        val setup = Setup()
+        setup.start()
+        val push = PushInfo("https://ntfy.example.internal", registered = false)
+        setup.network.push = push
+        setup.network.breakAll()
+        setup.network.settle()
+        setup.timePasses()
+        // Live by then, so that the app can answer with a request.
+        val expected = listOf<Pair<PushInfo?, LinkState>>(null to LinkState.Live, push to LinkState.Live)
+        assertEquals(expected, setup.app.pushes)
     }
 
     @Test

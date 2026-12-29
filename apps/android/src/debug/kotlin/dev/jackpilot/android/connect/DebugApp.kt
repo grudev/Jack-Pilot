@@ -24,6 +24,8 @@ class DebugApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // The pretend distributor has a process of its own, and nothing of this.
+        if (getProcessName() != packageName) return
         log = ConnectionLog(File(filesDir, "connection.log"))
         Connection.observer = log
         Connection.isHeld = { isHeld }

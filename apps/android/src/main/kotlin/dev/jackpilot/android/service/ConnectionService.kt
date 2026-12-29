@@ -27,12 +27,15 @@ import dev.jackpilot.android.notify.NoteButton
 import dev.jackpilot.android.notify.Notifier
 import dev.jackpilot.android.notify.SavedEvents
 import dev.jackpilot.android.notify.Tray
+import dev.jackpilot.android.push.Push
+import dev.jackpilot.android.push.Registration
 import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.TriedAddress
 import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlOp
+import dev.jackpilot.core.wire.PushInfo
 import dev.jackpilot.core.wire.WirePath
 import java.io.File
 import java.net.InetAddress
@@ -55,6 +58,7 @@ class ConnectionService : Service() {
     private lateinit var life: ServiceLife
     private lateinit var notifier: Notifier
     private lateinit var denials: Denials
+    private lateinit var push: Registration
     private var link: MacLink? = null
     private var network: Network? = null
 
@@ -79,6 +83,7 @@ class ConnectionService : Service() {
         notifier = Notifier(SavedEvents.of(this), tray(), notifierHost)
         saved()?.let { notifier.belongTo(it.daemon) }
         denials = Denials(scheduler, denialsHost)
+        push = Push.registration(this)
         Connection.notifier = notifier
         Connection.service = this
         network = connectivity.activeNetwork
@@ -89,7 +94,13 @@ class ConnectionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when {
             intent == null -> restarted()
-            intent.action == LOOK -> look()
+            intent.action == LOOK -> {
+                isStarted = true
+                // Android wants to see the service in the foreground at once.
+                if (life.isStaying) goToForeground()
+                look()
+                notifier.leftFront()
+            }
             intent.action == DENY -> {
                 isStarted = true
                 // Android wants to see the service in the foreground at once.
@@ -114,13 +125,10 @@ class ConnectionService : Service() {
         if (life.isStaying) connect()
     }
 
-    /** After a push. Android wants to see the service in the foreground at once. */
-    private fun look() {
-        isStarted = true
-        if (life.isStaying) goToForeground()
+    /** After a push. A link that is there goes on, because it can have a Deny on its way. */
+    internal fun look() {
         life.look()
-        notifier.leftFront()
-        if (!connect()) life.endLook()
+        if (!denials.wake()) life.endLook()
     }
 
     /** Stays for a moment, as after a push, and tries at once. */
@@ -175,6 +183,7 @@ class ConnectionService : Service() {
         if (asking.isHeld) asking.release()
         // A screen still has to say that the Mac has removed this phone.
         if (Connection.state != LinkState.NotPaired) Connection.state = Connection.Off
+        push.offline()
         tell(ServiceEvent.Ended)
         super.onDestroy()
     }
@@ -217,6 +226,7 @@ class ConnectionService : Service() {
         disconnect()
         sessions.clear()
         notifier.forget()
+        push.forget()
         settle()
     }
 
@@ -338,6 +348,7 @@ class ConnectionService : Service() {
         val saved = saved() ?: return false
         sessions.belongTo(saved.daemon)
         notifier.belongTo(saved.daemon)
+        push.belongTo(saved.daemon)
         Connection.addresses = saved.addresses.all
         life.pingInterval = saved.pingInterval
         life.connecting()
@@ -409,6 +420,7 @@ class ConnectionService : Service() {
         Connection.state = state
         Connection.observer?.onState(state)
         notifier.onState(state)
+        if (state != LinkState.Live) push.offline()
         val isNews = Notifications.connectionText(old) != Notifications.connectionText(state)
         if (isNews && life.isStaying) {
             notifications.showConnection(state)
@@ -441,6 +453,8 @@ class ConnectionService : Service() {
         override fun onEvent(event: ControlEvent) = notifier.onEvent(event)
 
         override val lastEvent get() = notifier.lastEvent
+
+        override fun onPush(push: PushInfo?) = this@ConnectionService.push.onReady(push)
 
         override fun onWrongKey() = tell(ServiceEvent.WrongKey)
 

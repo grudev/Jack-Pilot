@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="push_title">Push</string>
+    <string name="push_intro">With push, this phone hears that Jack is done or needs you also while Android has stopped Jack Pilot. The messages are encrypted and go through the server that belongs to your Mac. Another app, ntfy, receives them on this phone.</string>
+    <string name="push_no_server">Your Mac has no push server that it can use.</string>
+
+    <string name="push_step">%1$d. %2$s</string>
+    <string name="push_app_title">Install ntfy</string>
+    <string name="push_app_text">Take the ntfy app from F-Droid, and not from another store. Don’t subscribe to anything in it.</string>
+    <string name="push_app_done">An app that can receive for Jack Pilot is on this phone.</string>
+    <string name="push_app_open">No app on this phone can receive for Jack Pilot yet.</string>
+
+    <string name="push_server_title">Set your server in ntfy</string>
+    <string name="push_server_text">Do this before anything else in ntfy. Open its Settings, tap “Default server”, and enter exactly this address:</string>
+    <string name="push_server_copy">Copy the address</string>
+    <string name="push_server_done">The address that ntfy gave is on your server.</string>
+    <string name="push_server_open">It is done when ntfy shows this address under “Default server”. Jack Pilot checks it when you switch on.</string>
+
+    <string name="push_user_title">Sign in to your server</string>
+    <string name="push_user_text">In ntfy’s Settings, open “Manage users” and add a user: the same address, and the name and password that the owner of the server gave you.</string>
+    <string name="push_user_open">It is done when ntfy lists this user with your server. Jack Pilot can’t check it.</string>
+
+    <string name="push_battery_title">Let ntfy run in the background</string>
+    <string name="push_battery_text">In Android’s settings, open Apps, then ntfy, then the battery setting, and choose “Unrestricted”.</string>
+    <string name="push_battery_done">Android lets the app that receives for Jack Pilot run in the background.</string>
+    <string name="push_battery_open">It is done when Android shows “Unrestricted” there. Until then, Android may stop ntfy, and pushes come late or not at all.</string>
+
+    <string name="push_switch_title">Switch on</string>
+    <string name="push_switch_on">Switch on</string>
+    <string name="push_try_again">Try again</string>
+    <string name="push_switch_off">Switch off</string>
+    <string name="push_off">Push is off.</string>
+    <string name="push_waiting">Waiting for ntfy and your Mac. If nothing happens, open ntfy, look at the steps above, and try again.</string>
+    <string name="push_on">Push is on. Your Mac has the address of this phone.</string>
+
+    <string name="push_other_server">ntfy gave an address on another server, so push is off. Your Mac didn’t get that address. In ntfy’s Settings, tap “Default server”, enter the address from step 2, and then switch on again.</string>
+    <string name="push_refused">Your Mac didn’t take the address that it was given, so push is off. Look at the steps above, and then switch on again.</string>
+    <string name="push_no_app">No app on this phone can receive for Jack Pilot, so push is off. Begin with step 1.</string>
+    <string name="push_failed">ntfy didn’t get an address for this phone. Look in ntfy whether your server and your user are right, and then try again.</string>
+    <string name="push_ended">ntfy has ended the registration, so push is off. You can switch it on again.</string>
+</resources>
