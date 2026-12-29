@@ -8,15 +8,22 @@ import dev.jackpilot.android.net.JAVAS_REFUSAL
 import dev.jackpilot.android.net.keyFingerprint
 import dev.jackpilot.android.net.loopback
 import dev.jackpilot.android.net.toIdentity
+import dev.jackpilot.android.notify.FakeTray
+import dev.jackpilot.android.notify.NoteButton
+import dev.jackpilot.android.notify.Notifier
+import dev.jackpilot.android.notify.SavedEvents
 import dev.jackpilot.core.PROTO
 import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.Scheduler
+import dev.jackpilot.core.wire.ControlEvent
+import dev.jackpilot.core.wire.ControlHello
 import dev.jackpilot.core.wire.ControlLink
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlReply
 import dev.jackpilot.core.wire.ControlRequest
 import dev.jackpilot.core.wire.ControlResult
+import dev.jackpilot.core.wire.DeviceInfo
 import dev.jackpilot.core.wire.Incoming
 import dev.jackpilot.core.wire.SessionInfo
 import dev.jackpilot.core.wire.WirePath
@@ -44,6 +51,9 @@ class ServiceRig : AutoCloseable {
     private val identity = HeldCertificate.Builder().build().toIdentity()
     private val connection = FakePreferences()
     val active = FakePreferences()
+
+    /** What the phone has heard from the Mac. */
+    val heard = FakePreferences()
     private val folder: File = Files.createTempDirectory("service").toFile()
     private val phones = mutableListOf<Phone>()
 
@@ -52,6 +62,21 @@ class ServiceRig : AutoCloseable {
 
     /** What the Mac was asked, but for the names of devices. */
     val asked = CopyOnWriteArrayList<ControlOp>()
+
+    /** The hellos of the control connections. */
+    val hellos = CopyOnWriteArrayList<ControlHello>()
+
+    /** The events that the Mac keeps, the newest last. */
+    private val kept = ArrayList<ControlEvent.Attention>()
+    private val controls = LinkedHashSet<WebSocket>()
+
+    /** The Mac doesn't have what a hello names, and sends all that it keeps. */
+    @Volatile
+    var forgetLastEvent = false
+
+    /** When the phone last connected, by the clock of the Mac. */
+    @Volatile
+    var lastSeen = 0L
 
     /** The Mac takes requests and does not answer. */
     @Volatile
@@ -98,6 +123,15 @@ class ServiceRig : AutoCloseable {
         )
     }
 
+    /** The Mac says it to the phone, if it is connected, and keeps it as the daemon does. */
+    fun tell(event: ControlEvent) = synchronized(controls) {
+        if (event is ControlEvent.Attention) {
+            kept.removeAll { it.id == event.id }
+            kept += event
+        }
+        for (socket in controls) socket.send(event.encode())
+    }
+
     /** From here on the Mac is not there. */
     fun goAway() {
         isAway = true
@@ -116,10 +150,42 @@ class ServiceRig : AutoCloseable {
         private val scheduler = QuickScheduler()
         private val sessions = ActiveSessions(active) { now }
         private var link: MacLink? = null
+        private var latestStart: Any? = null
+
+        /** How long it takes until there is a link, because the key loads. */
+        var keyTakes: Duration = Duration.ZERO
+
+        /** How many links were begun. */
+        @Volatile
+        var starts = 0
         private var isDead = false
+        internal val tray = FakeTray()
+
+        @Volatile
+        var isInFront = false
+        val turn get() = link?.turn
+
+        internal val notifier = Notifier(
+            SavedEvents(heard),
+            tray,
+            object : Notifier.Host {
+                override val isInFront get() = this@Phone.isInFront
+                override val openChat get() = link?.openChat
+                override val turn get() = link?.turn
+                override fun isActive(session: String) = sessions.isActive(session)
+                override fun request(op: ControlOp, onAnswer: (Answer) -> Unit) = send(op, onAnswer)
+                override fun after(delay: Duration, task: () -> Unit) =
+                    scheduler.after(delay) { post(task) }
+
+                override fun main(task: () -> Unit) = post(task)
+            },
+        )
 
         @Volatile
         var state: LinkState = Connection.Off
+
+        /** All that the link has said. */
+        val states = CopyOnWriteArrayList<LinkState>()
 
         @Volatile
         var isInForeground = false
@@ -166,6 +232,7 @@ class ServiceRig : AutoCloseable {
             }
 
             override fun end() {
+                latestStart = null
                 link?.stop()
                 link = null
                 hasEnded = true
@@ -187,20 +254,34 @@ class ServiceRig : AutoCloseable {
         private val events = object : MacLink.Listener {
             override fun onState(state: LinkState) {
                 this@Phone.state = state
+                states += state
+                notifier.onState(state)
                 life.onState(state)
             }
 
-            override fun onRuns(session: String, runs: Boolean) {
-                sessions.heard(session, runs)
-                life.decide()
-            }
+            override fun onRuns(session: String, runs: Boolean) = life.heard(session, runs)
 
+            override fun onEvent(event: ControlEvent) = notifier.onEvent(event)
+            override val lastEvent get() = notifier.lastEvent
             override fun onWrongKey() = Unit
             override fun onTrying(isTrying: Boolean) = Unit
         }
 
+        private val denials = Denials(
+            scheduler,
+            object : Denials.Host {
+                override val link get() = this@Phone.link
+                override val isStarting get() = latestStart != null
+                override val state get() = this@Phone.state
+                override fun connect() = true.also { this@Phone.connect() }
+            },
+        )
+
         init {
             phones += this
+            onMain {
+                SavedConnection.load(connection, true)?.let { notifier.belongTo(it.daemon) }
+            }
         }
 
         private fun post(task: () -> Unit) {
@@ -210,18 +291,32 @@ class ServiceRig : AutoCloseable {
         private fun connect() {
             val saved = checkNotNull(SavedConnection.load(connection, allowLoopback = true))
             sessions.belongTo(saved.daemon)
+            notifier.belongTo(saved.daemon)
             life.pingInterval = saved.pingInterval
             life.connecting()
             link?.stop()
+            link = null
+            state = LinkState.Connecting
+            val start = Any()
+            latestStart = start
+            starts++
+            if (keyTakes.isZero) return linkTo(saved)
+            scheduler.after(keyTakes) { post { if (latestStart === start) linkTo(saved) } }
+            life.decide()
+        }
+
+        private fun linkTo(saved: SavedConnection) {
             // OkHttp's own clock is the real one, so the replies to its pings come quickly.
             val client = DaemonClient(
                 identity, Duration.ofMillis(50), JAVAS_REFUSAL,
                 onPing = { path -> if (path == WirePath.CONTROL) post(life::onPing) },
             )
-            link = MacLink(
+            val new = MacLink(
                 saved, "test phone", client, allowLoopback = true,
                 connection, scheduler, ::post, events, FakePreferences(),
             ).apply { start(hasNetwork = true) }
+            link = new
+            denials.linked(new)
             life.decide()
         }
 
@@ -231,6 +326,7 @@ class ServiceRig : AutoCloseable {
             life.decide()
             link.request(op) {
                 note(it)
+                notifier.heard(it)
                 life.decide()
                 onAnswer(it)
             }
@@ -241,6 +337,8 @@ class ServiceRig : AutoCloseable {
 
         fun openScreen() = onMain {
             hasEnded = false
+            isInFront = true
+            link?.openChat?.let(notifier::looksAt)
             life.screenOpened()
             // As the service does it when a screen binds to it, and then the activity.
             if (link == null || needsNewTry(state)) connect()
@@ -249,7 +347,21 @@ class ServiceRig : AutoCloseable {
         /** Also after a question of Android's, which does not close the screen behind it. */
         fun resumeScreen() = onMain { life.screenResumed() }
 
-        fun closeScreen() = onMain { life.screenClosed() }
+        fun closeScreen() = onMain {
+            isInFront = false
+            notifier.leftFront()
+            life.screenClosed()
+        }
+
+        /** A tap on it, given up after [patience] if it is not over by then. */
+        internal fun deny(button: NoteButton.Deny, patience: Duration = Duration.ofSeconds(100)): Boolean =
+            onMain {
+                life.look()
+                val denial = notifier.deny(button) ?: return@onMain false
+                scheduler.after(patience, denial::giveUp)
+                denials.send(denial)
+                true
+            }
 
         fun push() = onMain {
             life.look()
@@ -268,6 +380,7 @@ class ServiceRig : AutoCloseable {
             val chat = checkNotNull(checkNotNull(link).openSession(id, "login-fix", folder))
             sessions.opened(id)
             life.decide()
+            notifier.looksAt(id)
             chat
         }
 
@@ -278,6 +391,7 @@ class ServiceRig : AutoCloseable {
             onMain {
                 link?.stop()
                 life.close()
+                notifier.close()
             }
             main.shutdown()
             scheduler.end()
@@ -298,7 +412,17 @@ class ServiceRig : AutoCloseable {
     private inner class Control : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
             if ("\"op\"" !in text) {
+                val hello = ControlHello.decode(text)
+                hellos += hello
                 webSocket.send(ControlLink.Ready(proto).encode())
+                synchronized(controls) {
+                    val at =
+                        if (forgetLastEvent) -1 else kept.indexOfFirst { it.id == hello.lastEvent }
+                    if (hello.lastEvent != null) {
+                        kept.drop(at + 1).forEach { webSocket.send(it.encode()) }
+                    }
+                    controls += webSocket
+                }
                 return
             }
             val request = (ControlRequest.decode(text) as Incoming.Known).message
@@ -320,16 +444,25 @@ class ServiceRig : AutoCloseable {
                     ControlResult.Stopped
                 }
                 ControlOp.ListSessions -> ControlResult.Sessions(sessions.map { info(it.key, it.value) })
-                else -> ControlResult.Devices(emptyList())
+                is ControlOp.ConfirmTest -> ControlResult.Confirmed
+                else -> ControlResult.Devices(
+                    listOf(DeviceInfo(identity.fingerprint, "My Android", 0, lastSeen, true, true)),
+                )
             }
             webSocket.send(ControlReply(request.id, result).encode())
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             webSocket.close(code, reason)
+            gone(webSocket)
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = Unit
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+            gone(webSocket)
+
+        private fun gone(socket: WebSocket) {
+            synchronized(controls) { controls -= socket }
+        }
     }
 
     /** One thread, whose clock runs ten times faster. */

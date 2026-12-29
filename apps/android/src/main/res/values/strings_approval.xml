@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="approval_run">Run this on your Mac?</string>
+    <string name="approval_change">Change this file?</string>
+    <string name="approval_allow">Allow this on your Mac?</string>
+    <string name="approval_question">Jack asks</string>
+
+    <string name="approval_tool">Tool</string>
+    <string name="approval_input">Input</string>
+    <string name="approval_no_input">No input.</string>
+    <string name="approval_empty">Empty.</string>
+    <string name="approval_reason">Jack’s reason</string>
+    <string name="approval_marks">The blue signs show what can’t be seen: · a space, ⇥ a tab, ↵ a line break, and \\u{…} any other sign.</string>
+    <string name="approval_end">End of the request</string>
+
+    <string name="approval_deny">Deny</string>
+    <string name="approval_approve">Approve</string>
+    <string name="approval_more">There’s more. Scroll to the end of the request to approve it.</string>
+    <string name="approval_on_its_way">Your answer is on its way.</string>
+    <string name="approval_no_connection">There’s no connection to your Mac. You can answer when it’s back.</string>
+
+    <string name="approval_choose_one">Choose one:</string>
+    <string name="approval_choose_several">Choose one or more:</string>
+    <string name="approval_own_words">Or answer in your own words</string>
+    <string name="approval_decline">Decline</string>
+    <string name="approval_send">Send</string>
+    <string name="approval_not_all">Answer every question to send this.</string>
+
+    <string name="approval_cancel">Cancel</string>
+    <string name="approval_no_screen_lock">This phone has no screen lock, so it can’t approve anything. Set one in Android’s settings. You can still deny.</string>
+    <string name="approval_sensor_busy">The fingerprint sensor can’t be used now. Nothing was approved. Try again in a moment.</string>
+    <string name="approval_update_needed">Android doesn’t trust the fingerprint sensor until this phone has a security update. Nothing was approved.</string>
+    <string name="approval_cannot_check">Android can’t check now whether it’s you. Nothing was approved.</string>
+    <string name="approval_locked_out">Too many tries. Nothing was approved. Lock this phone, unlock it with its PIN, pattern or password, and try again.</string>
+    <string name="approval_check_failed">Android couldn’t check whether it’s you: %1$s. Nothing was approved.</string>
+
+    <string name="approval_waits">Jack waits for your answer</string>
+    <string name="approval_show">Show</string>
+    <string name="approval_close">Close</string>
+    <string name="approval_about_earlier">About an earlier request: %1$s</string>
+    <string name="approval_gone">“%1$s” was already answered.</string>
+    <string name="approval_answered_by">“%1$s” was answered by %2$s.</string>
+    <string name="approval_answered_at_mac">“%1$s” was answered at your Mac.</string>
+    <string name="approval_answered_by_nobody">“%1$s”: nobody could answer any more.</string>
+    <string name="approval_may_have_run">“%1$s”: nobody could answer any more. But your Approve was on its way, so Jack may have done it.</string>
+    <string name="approval_unclear">The connection broke. This app doesn’t know whether your answer to “%1$s” counted. If Jack still waits, you can answer again.</string>
+    <string name="approval_failed">Your answer didn’t count, and Jack still waits. Your Mac says: %1$s</string>
+    <string name="approval_not_sent">Your answer wasn’t sent.</string>
+</resources>

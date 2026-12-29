@@ -35,6 +35,7 @@ import dev.jackpilot.android.ui.components.ListRow
 import dev.jackpilot.android.ui.components.OfflineBanner
 import dev.jackpilot.android.ui.components.Sender
 import dev.jackpilot.android.ui.components.ShortKey
+import dev.jackpilot.android.ui.components.StopButton
 import dev.jackpilot.android.ui.components.ToolRow
 import dev.jackpilot.android.ui.components.ToolTone
 import dev.jackpilot.android.ui.theme.ColorPair
@@ -181,9 +182,13 @@ private fun BarsPage(samples: Samples) {
     )
     OfflineBanner(samples.offline)
     OfflineBanner(samples.offlineLong)
+    OfflineBanner(samples.offlineLong, action = samples.longButton, onAction = {})
     InputBar("", {}, {}, samples.placeholder)
     InputBar(samples.typed, {}, {}, samples.placeholder)
     InputBar(samples.typedLong, {}, {}, samples.placeholder)
+    InputBar("", {}, {}, samples.placeholder, stop = StopButton.Stop)
+    InputBar(samples.typed, {}, {}, samples.placeholder, stop = StopButton.Stop)
+    InputBar(samples.typed, {}, {}, samples.placeholder, stop = StopButton.Asking)
     InputBar(samples.unbroken, {}, {}, samples.placeholder)
     InputBar("", {}, {}, samples.offlinePlaceholder, enabled = false)
     JackTopBar(

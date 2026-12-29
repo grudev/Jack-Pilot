@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The ones with “public” are for a lock screen that hides what is private: they name nothing. -->
+<resources>
+    <string name="channel_done">Jack is done</string>
+    <string name="channel_problem">Jack hit a problem</string>
+    <string name="channel_question">Jack has a question</string>
+    <string name="channel_unreachable">Can’t reach your Mac</string>
+    <string name="channel_devices">New devices</string>
+
+    <string name="notify_done">%1$s: Jack is done</string>
+    <string name="notify_done_public">Jack is done</string>
+    <string name="notify_problem">%1$s: Jack hit a problem</string>
+    <string name="notify_problem_public">Jack hit a problem</string>
+    <string name="notify_question">%1$s: Jack has a question</string>
+    <string name="notify_question_public">Jack has a question</string>
+    <string name="notify_other">%1$s</string>
+    <string name="notify_other_public">A session needs a look</string>
+    <string name="notify_unreachable">Can’t reach your Mac</string>
+
+    <string name="notify_deny_not_sent">Your Deny wasn’t sent, and it isn’t sent later. Jack may still wait for an answer.</string>
+    <string name="notify_deny_failed">Your Deny didn’t count, and Jack still waits.</string>
+    <string name="notify_deny_unclear">There was no answer from your Mac. This app doesn’t know whether your Deny counted.</string>
+
+    <string name="notify_test">A test from your Mac</string>
+    <string name="notify_test_text">%1$s</string>
+
+    <string name="notify_device">A new device was paired with your Mac</string>
+    <string name="notify_device_text">“%1$s”, key %2$s, %3$s. If you don’t know it, remove it.</string>
+
+    <string name="notify_mute">Mute notifications</string>
+    <string name="notify_unmute">Allow notifications</string>
+    <string name="notify_muted">%1$s · Muted</string>
+</resources>

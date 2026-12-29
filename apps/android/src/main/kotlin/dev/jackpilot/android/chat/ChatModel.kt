@@ -8,7 +8,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.structuralEqualityPolicy
 import dev.jackpilot.android.R
+import dev.jackpilot.android.approval.ApprovalModel
 import dev.jackpilot.android.service.Answer
+import dev.jackpilot.android.ui.components.StopButton
 import dev.jackpilot.android.ui.components.shown
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.session.LinkState
@@ -25,7 +27,7 @@ private const val MESSAGE = 300
 
 internal enum class LostButton { None, Send, Sent }
 
-/** A prompt that did not get through, until the person has seen it. */
+/** A prompt or an interrupt that did not get through, until the person has seen it. */
 internal data class Returned(
     val number: Int,
     @StringRes val why: Int,
@@ -60,6 +62,9 @@ internal class ChatModel(
 ) {
     var session by mutableStateOf<ChatSession?>(null)
         private set
+
+    /** What Jack asks, and the answers. */
+    val approval = ApprovalModel()
 
     /** What is being written. */
     var field by mutableStateOf("")
@@ -100,6 +105,10 @@ internal class ChatModel(
     /** Rows have come below what the reader looks at. */
     val hasNew: Boolean get() = isBelow && !follows
 
+    /** The message that a notification was about, until the list goes there. */
+    var goal by mutableStateOf<Long?>(null)
+        private set
+
     /** Where the list was when it was last looked at. */
     private var firstItem = 0
     private var firstOffset = 0
@@ -115,6 +124,29 @@ internal class ChatModel(
         get() {
             val link = session?.link ?: return false
             return !isLoading && link != LinkState.Live
+        }
+
+    /** Null where nothing can be stopped, or where nobody knows whether it can. */
+    val stop: StopButton?
+        get() {
+            val session = session ?: return null
+            if (session.link != LinkState.Live) return null
+            if (session.interrupt == Interrupt.Asking) return StopButton.Asking
+            val canStop = session.isCaughtUp && session.inTurn && session.canInterrupt == true
+            return StopButton.Stop.takeIf { canStop }
+        }
+
+    /** One quiet line about the turn that runs. */
+    @get:StringRes
+    val turnHint: Int?
+        get() {
+            val session = session ?: return null
+            if (!session.isCaughtUp || !session.inTurn) return null
+            return when {
+                session.canInterrupt == false -> R.string.chat_cannot_interrupt
+                session.interrupt == Interrupt.Taken -> R.string.chat_stop_taken
+                else -> null
+            }
         }
 
     /**
@@ -190,10 +222,12 @@ internal class ChatModel(
         isRevealed = false
         sheet = null
         new.onProblem = ::hear
+        approval.attach(new)
         session = new
     }
 
     fun close() {
+        approval.close()
         session?.onProblem = null
         session?.close()
     }
@@ -221,6 +255,32 @@ internal class ChatModel(
         firstOffset = offset
         wasMoving = isMoving
     }
+
+    /** To the message with this number: a result, an error, or a request with its sheet. */
+    fun goTo(seq: Long) {
+        goal = seq
+        approval.openAt(seq)
+    }
+
+    /**
+     * Once all is here: the item for [goal], which is over then. Not every message has a row, so it is
+     * the last one up to it. Null if nothing came after it, because the list goes to its end then.
+     */
+    fun takeGoal(): Int? {
+        val seq = goal ?: return null
+        if (session?.isCaughtUp != true) return null
+        goal = null
+        val at = items.indexOfLast { (seqOf(it) ?: Long.MAX_VALUE) <= seq }
+        if (items.drop(at + 1).none { seqOf(it) != null }) {
+            toEnd()
+            return null
+        }
+        follows = false
+        return at.coerceAtLeast(0)
+    }
+
+    /** The number of the message that a row was made from. Null for what the Mac doesn't have yet. */
+    private fun seqOf(item: ChatItem): Long? = item.key.substringBefore('.').toLongOrNull()
 
     /** The list has gone to its end, as [itemsChanged] said. */
     fun reachedEnd() {
@@ -264,6 +324,10 @@ internal class ChatModel(
         field = ""
         fieldProblem = null
         toEnd()
+    }
+
+    fun stop() {
+        if (stop == StopButton.Stop) session?.interrupt()
     }
 
     fun sendLeftOver(id: String) {
@@ -415,6 +479,10 @@ internal class ChatModel(
                 val isTyped = typed.remove(problem.text)
                 giveBack(R.string.chat_not_saved, null, problem.text.takeIf { isTyped && !isListed })
             }
+            ChatProblem.StopNotSent -> giveBack(R.string.home_not_sent, null, null)
+            is ChatProblem.StopRefused ->
+                giveBack(R.string.chat_stop_refused, shown(problem.message, MESSAGE), null)
+            ChatProblem.StopUnclear -> giveBack(R.string.chat_stop_unclear, null, null)
             else -> Unit
         }
     }

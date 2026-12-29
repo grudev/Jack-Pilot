@@ -131,7 +131,8 @@ impl PairDevice {
             }
             Tested::NoAnswer => {
                 "not confirmed. The device is connected, but it did not answer. An older app does not know \
-                 the test."
+                 the test. A phone does not confirm a notification while Android's settings do not allow \
+                 the app to show any."
             }
         };
         Ok((line.into(), Some(tested)))
@@ -153,7 +154,7 @@ impl Step for PairDevice {
     }
 
     fn explain(&self) -> String {
-        "A device can only connect to this Mac after you have paired it here. This step shows a code for it, \
+        "A device can only connect to this Mac after it was paired here. This step shows a code for it, \
          as `jack-pilot pair` does, and asks you before the device is trusted. Then it sends the device a test \
          message and a test notification, to see that they arrive."
             .into()

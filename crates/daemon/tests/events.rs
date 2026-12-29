@@ -1,5 +1,5 @@
-//! What a phone hears about sessions that it does not follow: the real daemon and real connections, with a
-//! stand-in for Jack.
+//! What a phone hears about sessions that it does not follow, and about other devices that are paired: the
+//! real daemon and real connections, with a stand-in for Jack.
 //!
 //! That something makes no event is shown by the next one that does: events come in their order.
 
@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use common::phone::{accepted, Phone};
 use common::*;
-use jack_pilot_proto::Identity;
+use jack_pilot::devices::Device;
+use jack_pilot::state::State;
+use jack_pilot_proto::{Identity, PairingCode};
 use serde_json::{json, Value};
 
 const PHONES: [&str; 2] = ["Phone 1", "Phone 2"];
@@ -473,5 +475,139 @@ async fn events_hold_nothing_but_the_name() {
     for text in texts {
         assert!(!sent.contains(text), "{text} was sent");
         assert!(!kept.contains(text), "{text} is in the file");
+    }
+}
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn now() -> u64 {
+    let since = std::time::UNIX_EPOCH.elapsed().unwrap();
+    since.as_millis() as u64
+}
+
+/// Writes devices into the list while no daemon runs, each with the time of its pairing, and starts one.
+fn write_devices(setup: &mut Setup, devices: &[(&str, u64)]) -> Vec<Identity> {
+    setup.kill_daemon();
+    let state = State::open(&setup.root.join("state")).unwrap();
+    let add = |(name, paired_at): &(&str, u64)| {
+        let key = Identity::generate().unwrap();
+        let mut device = Device::new(key.fingerprint, (*name).into(), "alex".into());
+        device.paired_at = *paired_at;
+        state.devices().add(device).unwrap();
+        key
+    };
+    let keys = devices.iter().map(add).collect();
+    drop(state);
+    setup.start_daemon();
+    keys
+}
+
+/// Pairs one more device with the real commands, in a pairing that is open already. Returns its key.
+fn pair(setup: &Setup, open: (Window, PairingCode), name: &str) -> Identity {
+    let dir = setup.root.join(name);
+    setup.pair_with(open, &dir, name);
+    Identity::load_or_create(&dir).unwrap()
+}
+
+/// The whole event about this device, with the time that the list has.
+async fn about(control: &mut Phone, key: &Identity) -> Value {
+    let list = control.requests(json!({ "op": "list_devices" })).await;
+    let id = key.fingerprint.to_string();
+    let all = list["devices"].as_array().unwrap();
+    let device = all.iter().find(|d| d["fingerprint"] == id).unwrap();
+    let (name, ts) = (&device["name"], &device["paired_at"]);
+    json!({ "event": "device_paired", "fingerprint": id, "name": name, "ts": ts })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_tells_every_connected_device() {
+    let (mut setup, keys) = paired(json!([])).await;
+    let open = setup.pairing();
+    let mut all = [
+        Phone::control(&setup, &keys[0]).await,
+        Phone::control(&setup, &keys[0]).await,
+        Phone::control(&setup, &keys[1]).await,
+    ];
+    // What they missed is not what this is about.
+    for phone in &mut all {
+        phone.events_until_a_reply().await;
+    }
+    let tablet = pair(&setup, open, "Tablet");
+    for phone in &mut all {
+        let event = phone.paired().await;
+        assert_eq!(event, about(phone, &tablet).await);
+        assert_eq!(event["name"], "Tablet");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_is_told_at_the_next_connection() {
+    let mut setup = Setup::new(json!([])).await;
+    let now = now();
+    let devices = [
+        ("Phone", now - 9 * DAY),
+        ("Second", now - 7 * DAY),
+        ("First", now - 8 * DAY),
+        ("Revoked", now - 6 * DAY),
+    ];
+    let keys = write_devices(&mut setup, &devices);
+    let mut phone = Phone::control(&setup, &keys[0]).await;
+    let revoke = json!({ "op": "revoke_device", "fingerprint": keys[3].fingerprint.to_string() });
+    assert_eq!(phone.requests(revoke).await["result"], "revoked");
+    drop(phone);
+    let open = setup.pairing();
+    let tablet = pair(&setup, open, "Tablet");
+
+    // It comes again with each connection, also of another daemon.
+    for _ in 0..2 {
+        let mut phone = Phone::control(&setup, &keys[0]).await;
+        let events = phone.events_until_a_reply().await;
+        let mut expected = Vec::new();
+        for key in [&keys[2], &keys[1], &tablet] {
+            expected.push(about(&mut phone, key).await);
+        }
+        assert_eq!(events, expected);
+        setup.start_daemon();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_is_not_told_to_the_new_device() {
+    let (mut setup, _) = paired(json!([])).await;
+    let open = setup.pairing();
+    let tablet = pair(&setup, open, "Tablet");
+    let open = setup.pairing();
+    let mut control = Phone::control(&setup, &tablet).await;
+    assert_eq!(control.events_until_a_reply().await, [] as [Value; 0]);
+    // This one is connected when the next one comes.
+    let next = pair(&setup, open, "Next");
+    let event = control.paired().await;
+    assert_eq!(event, about(&mut control, &next).await);
+    let mut control = Phone::control(&setup, &next).await;
+    assert_eq!(control.events_until_a_reply().await, [] as [Value; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_before_this_device_or_long_ago_is_not_told() {
+    let mut setup = Setup::new(json!([])).await;
+    let now = now();
+    let devices = [
+        ("Phone", now - 40 * DAY),
+        ("Before", now - 41 * DAY),
+        ("Long ago", now - 31 * DAY),
+        ("Not long ago", now - 29 * DAY),
+        ("Last", now - DAY),
+    ];
+    let keys = write_devices(&mut setup, &devices);
+    for (key, told) in [
+        (&keys[0], vec!["Not long ago", "Last"]),
+        (&keys[3], vec!["Last"]),
+    ] {
+        let events = Phone::control(&setup, key)
+            .await
+            .events_until_a_reply()
+            .await;
+        let names: Vec<_> = events.iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, told, "{events:?}");
     }
 }

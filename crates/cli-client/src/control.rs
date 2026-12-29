@@ -1,5 +1,5 @@
-//! The control connection: one request at a time, and what comes by itself: the tests of the setup, and which
-//! session wants to be looked at.
+//! The control connection: one request at a time, and what comes by itself: the tests of the setup, which
+//! session wants to be looked at, and which other device was paired.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -54,8 +54,8 @@ impl<'a> Control<'a> {
         })
     }
 
-    /// Waits for the next test, or the next session that wants to be looked at, for as long as the connection
-    /// lasts. Returns it decoded and as it came.
+    /// Waits for the next test, the next session that wants to be looked at, or the next pairing of another
+    /// device, for as long as the connection lasts. Returns it decoded and as it came.
     pub async fn next_event(&mut self) -> Result<(ControlEvent, Value), Failure> {
         loop {
             if let Some(event) = self.news.pop_front() {
@@ -77,7 +77,8 @@ impl<'a> Control<'a> {
             }
             ControlEvent::TestMessage { .. }
             | ControlEvent::TestNotification { .. }
-            | ControlEvent::Attention(_) => self.news.push_back((event, raw)),
+            | ControlEvent::Attention(_)
+            | ControlEvent::DevicePaired { .. } => self.news.push_back((event, raw)),
         }
     }
 

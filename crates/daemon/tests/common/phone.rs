@@ -236,6 +236,31 @@ impl Phone {
         }
     }
 
+    /// The next event about a new device on the control connection.
+    pub async fn paired(&mut self) -> Value {
+        loop {
+            let event = self.next().await;
+            if event["event"] == "device_paired" {
+                return event;
+            }
+        }
+    }
+
+    /// What the daemon has sent by itself on the control connection before it answers a request.
+    pub async fn events_until_a_reply(&mut self) -> Vec<Value> {
+        self.asked += 1;
+        self.send(&json!({ "op": "list_projects", "id": self.asked }))
+            .await;
+        let mut events = Vec::new();
+        loop {
+            let message = self.next().await;
+            if message["id"] == self.asked {
+                return events;
+            }
+            events.push(message);
+        }
+    }
+
     pub async fn says(&mut self, text: &str) {
         let answer = self.ask(json!({ "type": "say", "text": text })).await;
         assert_eq!(answer, accepted());

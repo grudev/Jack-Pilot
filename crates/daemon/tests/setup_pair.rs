@@ -149,9 +149,12 @@ impl Device {
         timeout(PATIENCE, next).await.expect("no message came")
     }
 
-    /// The id of the test that comes next.
+    /// The id of the test that comes next. Before it, the device can hear of one that was paired after it.
     async fn test(&mut self) -> String {
-        let event = self.next().await;
+        let mut event = self.next().await;
+        while event["event"] == "device_paired" {
+            event = self.next().await;
+        }
         assert_eq!(event["event"], "test_message", "{event}");
         event["id"].as_str().unwrap().into()
     }
@@ -304,7 +307,8 @@ async fn setup_pair_says_what_failed() {
     assert_eq!(go(&wizard, PATIENCE, NEVER), Ended::Well);
     let what =
         "not confirmed. The device is connected, but it did not answer. An older app does not \
-                know the test.";
+                know the test. A phone does not confirm a notification while Android's settings do not \
+                allow the app to show any.";
     wizard.says(&[
         &format!("Test message: {what}"),
         &format!("Test notification: {what}"),

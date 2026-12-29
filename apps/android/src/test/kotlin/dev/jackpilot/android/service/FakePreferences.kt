@@ -7,6 +7,9 @@ import android.content.SharedPreferences.OnSharedPreferenceChangeListener
 class FakePreferences : SharedPreferences {
     val values = mutableMapOf<String, Any?>()
 
+    /** Nothing gets on the disk. */
+    var isFull = false
+
     @Synchronized
     override fun getAll(): Map<String, *> = values.toMap()
     override fun contains(key: String) = key in all
@@ -48,6 +51,7 @@ class FakePreferences : SharedPreferences {
         }
 
         override fun commit(): Boolean = synchronized(this@FakePreferences) {
+            if (isFull) return false
             if (clears) values.clear()
             for ((key, value) in changes) if (value == null) values -= key else values[key] = value
             true

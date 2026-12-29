@@ -66,6 +66,8 @@ internal class ActiveSessions(
     val isActive: Boolean
         get() = running.isNotEmpty() || starting.isNotEmpty() || lostStarts.isNotEmpty()
 
+    fun isActive(session: String) = session in running
+
     /** Whether one became active while the app was in use, and not only from what was stored. */
     val hasNew: Boolean get() = isNew && running.isNotEmpty()
 

@@ -4,6 +4,8 @@ import android.content.SharedPreferences
 import dev.jackpilot.android.chat.OpenSession
 import dev.jackpilot.android.chat.ReadyTap
 import dev.jackpilot.android.chat.SavedPrompts
+import dev.jackpilot.android.notify.Denial
+import dev.jackpilot.android.notify.DenyLine
 import dev.jackpilot.core.Fingerprint
 import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkState
@@ -11,6 +13,8 @@ import dev.jackpilot.core.session.MacClient
 import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.Transport
+import dev.jackpilot.core.session.TriedAddress
+import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlResult
 import java.io.File
@@ -51,6 +55,15 @@ internal class MacLink(
 
         /** What the open chat hears: whether Jack runs in its session. */
         fun onRuns(session: String, runs: Boolean) = Unit
+
+        /** Where the Mac may be is another list now. It is stored already. */
+        fun onAddresses(addresses: AddressBook) = Unit
+
+        /** Something that the Mac says by itself. It can come again. */
+        fun onEvent(event: ControlEvent) = Unit
+
+        /** See [MacClient.Listener.lastEvent]. Called on the thread of the scheduler. */
+        val lastEvent: Long? get() = null
     }
 
     /** What is still on its way to the main thread then belongs to an older connection. */
@@ -69,8 +82,20 @@ internal class MacLink(
     var heard: String? = null
         private set
 
+    /** The session whose chat is open, connected or not. */
+    val openChat: String? get() = session?.id
+
+    /** The same, if a turn runs there, see [OpenSession.isTurnKnown]. */
+    val turn: String? get() = session?.takeIf { it.isTurnKnown }?.id
+
     /** Who waits for each request. Only on the thread of the [scheduler]. */
     private val waiting = mutableMapOf<Long, (Answer) -> Unit>()
+
+    /** By session. Only on the thread of the [scheduler]. */
+    private val denyLines = HashMap<String, DenyLine>()
+
+    /** Who waits for what becomes of a typed address. Only on the thread of the [scheduler]. */
+    private var onTried: ((TriedAddress) -> Unit)? = null
 
     private val mac = MacClient(
         saved.daemon, saved.port, saved.addresses, clientName,
@@ -123,6 +148,21 @@ internal class MacLink(
         return new
     }
 
+    /** Over the connection of the open chat if it is of this session: a second one would end it. */
+    fun deny(denial: Denial) {
+        val chat = session
+        when {
+            isOver -> scheduler.post(denial::giveUp)
+            chat?.id == denial.session -> chat.deny(denial)
+            else -> scheduler.post { denyLine(denial.session).add(denial) }
+        }
+    }
+
+    private fun denyLine(session: String): DenyLine {
+        denyLines.values.removeAll { it.isOver }
+        return denyLines.getOrPut(session) { DenyLine(mac, session) }
+    }
+
     /** Whether a chat is open that a new link would end, although this one is for the same Mac. */
     fun isKeeping(daemon: Fingerprint) = session != null && saved.daemon == daemon
 
@@ -157,10 +197,22 @@ internal class MacLink(
 
     fun networkLost() = scheduler.post(mac::networkLost)
 
+    /** See [MacClient.tryNow]. */
+    fun tryNow() = scheduler.post(mac::tryNow)
+
     /** [onAnswer] is called once, on the main thread. */
     fun request(op: ControlOp, onAnswer: (Answer) -> Unit) = scheduler.post {
         val id = mac.request(op)
         if (id == null) answer(onAnswer, Answer.NotSent) else waiting[id] = onAnswer
+    }
+
+    /**
+     * Tries an address that a person has typed, see [MacClient.tryAddress]. [onResult] is called
+     * once, on the main thread.
+     */
+    fun tryAddress(address: InetAddress, onResult: (TriedAddress) -> Unit) = scheduler.post {
+        val isTried = mac.tryAddress(address)
+        if (isTried) onTried = onResult else main { onResult(TriedAddress.NotTried) }
     }
 
     private fun tell(action: () -> Unit) = main { if (!isOver) action() }
@@ -189,6 +241,17 @@ internal class MacLink(
         override fun onAddresses(addresses: AddressBook) = tell {
             saved = saved.copy(addresses = addresses)
             SavedConnection.save(preferences, saved)
+            listener.onAddresses(addresses)
+        }
+
+        override fun onEvent(event: ControlEvent) = tell { listener.onEvent(event) }
+
+        override fun lastEvent(): Long? = listener.lastEvent
+
+        override fun onTried(address: InetAddress, result: TriedAddress) {
+            val onResult = onTried ?: return
+            onTried = null
+            main { onResult(if (isOver) TriedAddress.NotTried else result) }
         }
 
         override fun onWrongKey(address: InetAddress) = tell {

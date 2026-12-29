@@ -129,7 +129,7 @@ class ChatLogTest {
         ),
         "pilot_message.session_started.json" to row(43, ts(43), Kind.Resumed),
         "pilot_message.session_started.no_approvals.json" to row(43, ts(43), Kind.Resumed),
-        "pilot_message.approvals_lost.json" to row(43, ts(43), Kind.Unknown),
+        "pilot_message.approvals_lost.json" to row(43, ts(43), Kind.ApprovalsLost),
         "pilot_message.session_stopped.json" to row(43, ts(43), Kind.Stopped),
         "pilot_message.turn_lost.json" to Becomes.Row(
             // It comes alone here, without the 42 messages before it.
@@ -288,6 +288,40 @@ class ChatLogTest {
     }
 
     @Test
+    fun chat_a_jack_without_approvals_is_a_row() {
+        fun started(more: String) =
+            Chat().frame("""{"type":"pilot_session_started","resumed":false$more}""").map { it.kind() }
+
+        assertEquals(listOf(Kind.Started, Kind.CannotAsk), started(""","approvals":false"""))
+        assertEquals(listOf<Kind>(Kind.Started), started(""","approvals":true"""))
+        // An older Mac doesn't say it, and then the app doesn't either.
+        assertEquals(listOf<Kind>(Kind.Started), started(""))
+
+        // After a resume it can be another Jack.
+        val chat = Chat()
+        chat.frame("""{"type":"pilot_session_started","resumed":false,"approvals":false}""")
+        chat.stopped()
+        chat.frame("""{"type":"pilot_session_started","resumed":true,"approvals":true}""")
+        assertEquals(
+            listOf(Kind.Started, Kind.CannotAsk, Kind.Stopped, Kind.Resumed),
+            chat.rows.map { it.kind() },
+        )
+        assertEquals(chat.rows.size, chat.rows.map { it.key }.distinct().size)
+    }
+
+    @Test
+    fun chat_lost_approvals_are_a_row() {
+        val chat = Chat()
+        chat.frame("""{"type":"pilot_session_started","resumed":false,"approvals":true}""")
+        chat.prompt("p-1")
+        chat.init()
+        val row = chat.frame("""{"type":"pilot_approvals_lost"}""").single()
+        assertEquals(Kind.ApprovalsLost, row.kind())
+        // Jack goes on with its turn.
+        assertTrue(chat.inTurn)
+    }
+
+    @Test
     fun chat_unknown_messages_are_quiet_rows() {
         val quiet = listOf(
             """{"type":"from_the_future","detail":"example"}""",
@@ -320,6 +354,73 @@ class ChatLogTest {
 
         val error = Chat().frame("""{"type":"result","is_error":true,"result":"No model."}""")
         assertEquals(Kind.TurnFailed("No model.", null), error.single().kind())
+    }
+
+    @Test
+    fun chat_an_interrupted_turn_is_no_error() {
+        // As Jack ends a turn that somebody stopped.
+        val stopped = """{"type":"result","subtype":"error","is_error":true,"result":"",""" +
+            """"stop_reason":"interrupted"}"""
+        val chat = Chat()
+        chat.started()
+        chat.prompt("p-1")
+        chat.prompt("p-2")
+        chat.init()
+        assertEquals(Kind.Interrupted, chat.frame(stopped).single().kind())
+        assertTrue(chat.rows.none { (it as? ChatRow.Note)?.kind is Kind.TurnFailed })
+        // The turn is over, and the prompt behind it still gets its own.
+        assertTrue(chat.inTurn)
+        chat.init()
+        chat.result()
+        assertFalse(chat.inTurn)
+
+        // Any other reason is still an error.
+        val failed = chat.frame(stopped.replace("interrupted", "refusal"))
+        assertEquals(Kind.TurnFailed("", null), failed.single().kind())
+    }
+
+    @Test
+    fun `a result about work in the background ends no turn`() {
+        val chat = Chat()
+        chat.started()
+        chat.prompt("p-1")
+        chat.init()
+        assertEquals(0, chat.log.turnsEnded)
+        chat.result()
+        assertEquals(1, chat.log.turnsEnded)
+        chat.result()
+        assertEquals(1, chat.log.turnsEnded)
+        chat.prompt("p-2")
+        chat.init()
+        chat.lost()
+        assertEquals(2, chat.log.turnsEnded)
+    }
+
+    @Test
+    fun `whether a turn can be interrupted is known only from the last start`() {
+        val chat = Chat()
+        fun starts(field: String) =
+            chat.frame("""{"type":"pilot_session_started","resumed":true$field}""")
+        val lost = """{"type":"pilot_approvals_lost"}"""
+        assertNull(chat.log.canInterrupt)
+        starts(""","approvals":true""")
+        assertEquals(true, chat.log.canInterrupt)
+        chat.frame(lost)
+        assertEquals(false, chat.log.canInterrupt)
+        starts(""","approvals":true""")
+        assertEquals(true, chat.log.canInterrupt)
+        starts("")
+        assertNull(chat.log.canInterrupt)
+        starts(""","approvals":false""")
+        assertEquals(false, chat.log.canInterrupt)
+        // What is missing may be another start, or the end of the line.
+        starts(""","approvals":true""")
+        chat.gap()
+        assertNull(chat.log.canInterrupt)
+        // A start that can't be read says nothing.
+        starts(""","approvals":true""")
+        starts(""","approvals":7""")
+        assertNull(chat.log.canInterrupt)
     }
 
     @Test

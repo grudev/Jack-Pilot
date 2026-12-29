@@ -3,6 +3,8 @@ package dev.jackpilot.android.chat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.jackpilot.android.approval.RequestNews
+import dev.jackpilot.android.notify.Denial
 import dev.jackpilot.core.chat.ChatLog
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.chat.Ref
@@ -18,6 +20,10 @@ import dev.jackpilot.core.session.SavedSession
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.SessionClient
 import dev.jackpilot.core.wire.AgentFrame
+import dev.jackpilot.core.wire.Decision
+import dev.jackpilot.core.wire.PendingRequest
+import dev.jackpilot.core.wire.PermissionRequest
+import dev.jackpilot.core.wire.QuestionRequest
 import dev.jackpilot.core.wire.WirePath
 import java.io.File
 import java.time.Duration
@@ -59,12 +65,24 @@ sealed interface ChatProblem {
 
     /** Its whole text can't be read any more, so nothing was sent. */
     data class NotSentAgain(val id: String) : ChatProblem
+
+    /** There was no connection for an interrupt, and it is not sent later. */
+    data object StopNotSent : ChatProblem
+
+    /** The Mac didn't pass the interrupt on. [message] is its own text. */
+    data class StopRefused(val message: String) : ChatProblem
+
+    /** The connection broke before the Mac said anything about the interrupt. */
+    data object StopUnclear : ChatProblem
 }
 
 /** Everything that the screen shows, changed at once. */
 private data class View(
     val rows: List<ChatRow> = emptyList(),
     val inTurn: Boolean = false,
+    val canInterrupt: Boolean? = null,
+    val interrupt: Interrupt = Interrupt.None,
+    val turnsEnded: Long = 0,
     val link: LinkState = LinkState.Connecting,
     val isCaughtUp: Boolean = false,
     val waiting: List<Prompt> = emptyList(),
@@ -106,10 +124,22 @@ class OpenSession internal constructor(
     /** Ended with the connection, while the screen stays. */
     private var isLost = false
 
+    /**
+     * Whether a turn runs, by the last that this chat has heard. It stays when the connection is lost,
+     * until there is another one. False while the history comes in.
+     */
+    internal var isTurnKnown = false
+        private set
+
     override val rows: List<ChatRow> get() = view.rows
     override val inTurn: Boolean get() = view.inTurn
+
+    /** See [ChatLog.canInterrupt]. */
+    override val canInterrupt: Boolean? get() = view.canInterrupt
+    override val interrupt: Interrupt get() = view.interrupt
     override val link: LinkState get() = view.link
     override var onProblem: ((ChatProblem) -> Unit)? = null
+    override var onRequest: ((RequestNews) -> Unit)? = null
 
     /** All that the Mac had when this connection began is in [rows]. */
     override val isCaughtUp: Boolean get() = view.isCaughtUp
@@ -146,6 +176,10 @@ class OpenSession internal constructor(
     private var caughtUp = false
     private var readySeq: Long? = null
     private var isRunning = false
+    private var asking = Interrupt.None
+
+    /** [ChatLog.turnsEnded] when the last interrupt went out. */
+    private var turnAsked = 0L
 
     /** Whether Jack runs, by the last start or end in the history. */
     private var hasJack: Boolean? = null
@@ -156,6 +190,15 @@ class OpenSession internal constructor(
     private val earlier = mutableListOf<Prompt>()
     private val again = LinkedHashSet<String>()
     private val inHistory = HashSet<String>()
+
+    /** The requests that were open here. The history can have the ends of thousands of others. */
+    private val asked = HashSet<String>()
+
+    /** What the Mac said last about the open requests. */
+    private var requests: OpenRequests? = null
+
+    /** Taps on Deny in a notification, whose end is not known yet. */
+    private val denials = mutableListOf<Denial>()
 
     /** What the core has just taken off its list, for the text of a refused one. */
     private var taken = emptyList<Prompt>()
@@ -238,6 +281,67 @@ class OpenSession internal constructor(
     }
 
     /**
+     * Asks Jack to stop the turn that is on the screen, now or not at all. An interrupt names no turn,
+     * so it is not sent if that turn has ended by now: the next one may have begun.
+     */
+    override fun interrupt() {
+        if (isClosed || view.interrupt == Interrupt.Asking) return
+        val seen = view.turnsEnded
+        // At once, so that a second tap is none.
+        view = view.copy(interrupt = Interrupt.Asking)
+        act { client ->
+            val canStop = log.inTurn && log.canInterrupt == true && log.turnsEnded == seen
+            when {
+                asking == Interrupt.Asking -> Unit
+                // Before all of the history is here, nobody knows what runs.
+                !caughtUp -> trouble = ChatProblem.StopNotSent
+                !canStop -> Unit
+                client.interrupt() -> {
+                    asking = Interrupt.Asking
+                    turnAsked = seen
+                }
+                else -> trouble = ChatProblem.StopNotSent
+            }
+        }
+    }
+
+    override fun answer(request: PermissionRequest, decision: Decision) =
+        reply(request) { it.answer(request, decision) }
+
+    override fun answer(request: QuestionRequest, answers: Map<String, List<String>>) =
+        reply(request) { it.answer(request, answers) }
+
+    override fun decline(request: QuestionRequest) = reply(request) { it.decline(request) }
+
+    private fun reply(request: PendingRequest, send: (SessionClient) -> Boolean) {
+        val notSent = RequestNews.NotSent(request.requestId)
+        if (isClosed) {
+            onRequest?.invoke(notSent)
+            return
+        }
+        scheduler.post {
+            // The core sends it now, or not at all.
+            val isSent = !isGone && client?.let(send) == true
+            if (!isSent) tell(notSent)
+        }
+    }
+
+    /** From a notification. The sheet hears of it as of an answer from another device. */
+    internal fun deny(denial: Denial) = scheduler.post {
+        val client = client
+        when {
+            isGone -> denial.giveUp()
+            client == null || trouble == ChatProblem.NoSuchSession -> denial.gone()
+            else -> {
+                denials += denial
+                requests?.let { denial.look(it, client) }
+            }
+        }
+    }
+
+    private fun tell(news: RequestNews) = main { if (!isClosed) onRequest?.invoke(news) }
+
+    /**
      * Reads a part of a large text. [onRead] is not called once the screen is left. It gets nothing
      * once the connection is gone for good, because the texts are gone with it.
      */
@@ -268,7 +372,12 @@ class OpenSession internal constructor(
         if (isClosed) return
         isClosed = true
         isLost = true
-        val last = view.copy(link = why, isCaughtUp = false, inTurn = false)
+        val last = view.copy(
+            link = why,
+            isCaughtUp = false,
+            inTurn = false,
+            interrupt = Interrupt.None,
+        )
         view = if (why != LinkState.NotPaired) {
             last
         } else {
@@ -279,6 +388,7 @@ class OpenSession internal constructor(
                 needsResume = false,
             )
         }
+        onRequest?.invoke(RequestNews.Lost)
         scheduler.post(::drop)
     }
 
@@ -312,6 +422,7 @@ class OpenSession internal constructor(
 
     private fun drop() {
         isGone = true
+        denials.forEach { it.giveUp() }
         batch?.cancel()
         if (client != null) mac.unfollow(id)
         texts.delete()
@@ -359,6 +470,9 @@ class OpenSession internal constructor(
         val new = View(
             rows = shownRows,
             inTurn = log.inTurn,
+            canInterrupt = log.canInterrupt,
+            interrupt = asking,
+            turnsEnded = log.turnsEnded,
             link = state,
             isCaughtUp = caughtUp,
             waiting = unaccepted,
@@ -372,6 +486,8 @@ class OpenSession internal constructor(
             if (isClosed) return@main
             val old = view.trouble
             view = new
+            val isLive = new.link == LinkState.Live
+            isTurnKnown = if (new.isCaughtUp) new.inTurn else isTurnKnown && !isLive
             new.trouble?.takeIf { it !== old }?.let { onProblem?.invoke(it) }
         }
     }
@@ -397,6 +513,7 @@ class OpenSession internal constructor(
             }
             if (state == LinkState.Offline(OfflineReason.NoSuchSession)) {
                 trouble = ChatProblem.NoSuchSession
+                denials.forEach { it.gone() }
                 tellRuns(false)
             }
             publish()
@@ -410,7 +527,9 @@ class OpenSession internal constructor(
         override fun onHistory(item: HistoryItem) {
             if (isGone) return
             if (log.add(item).isNotEmpty()) haveRowsChanged = true
+            if (asking == Interrupt.Taken && log.turnsEnded != turnAsked) asking = Interrupt.None
             notePilot(item)
+            noteEnd(item)
             checkCaughtUp()
             tellRuns()
             publishSoon()
@@ -427,6 +546,15 @@ class OpenSession internal constructor(
                 }
                 "pilot_session_stopped" -> hasJack = false
             }
+        }
+
+        private fun noteEnd(item: HistoryItem) {
+            val (id, by) = when (val frame = (item as? HistoryItem.Message)?.frame) {
+                is AgentFrame.PermissionResolved -> frame.requestId to frame.by
+                is AgentFrame.QuestionResolved -> frame.requestId to frame.by
+                else -> return
+            }
+            if (asked.remove(id)) tell(RequestNews.Closed(id, by))
         }
 
         override fun onPrompts(waiting: List<Prompt>) {
@@ -460,8 +588,33 @@ class OpenSession internal constructor(
             publish()
         }
 
-        override fun onRequests(open: OpenRequests) = checkCaughtUp()
+        override fun onRequests(open: OpenRequests) {
+            if (isGone) return
+            checkCaughtUp()
+            open.requests.mapTo(asked) { it.requestId }
+            tell(RequestNews.Open(open))
+            requests = open
+            denials.removeAll { it.isOver }
+            client?.let { client -> denials.toList().forEach { it.look(open, client) } }
+        }
 
-        override fun onReply(requestId: String?, result: ReplyResult) = Unit
+        override fun onReply(requestId: String?, result: ReplyResult) {
+            if (isGone) return
+            denials.forEach { it.replied(requestId, result) }
+            if (requestId == null) onInterrupt(result) else tell(RequestNews.Reply(requestId, result))
+        }
+
+        private fun onInterrupt(result: ReplyResult) {
+            asking = Interrupt.None
+            when (result) {
+                // The end of the turn can overtake this answer.
+                ReplyResult.Accepted ->
+                    if (log.turnsEnded == turnAsked) asking = Interrupt.Taken
+                ReplyResult.AlreadyAnswered -> Unit
+                is ReplyResult.Failed -> trouble = ChatProblem.StopRefused(result.message)
+                ReplyResult.Unclear -> trouble = ChatProblem.StopUnclear
+            }
+            publish()
+        }
     }
 }

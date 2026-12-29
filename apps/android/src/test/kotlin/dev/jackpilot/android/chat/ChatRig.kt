@@ -57,6 +57,10 @@ class ChatRig : AutoCloseable {
     @Volatile
     var isShut = false
 
+    /** Answers the session's connections in place of [history]. */
+    @Volatile
+    var sessionListener: (() -> WebSocketListener)? = null
+
     private lateinit var server: FakeDaemon
     val history = FakeHistory { server.breakAll() }
     private val phones = mutableListOf<Phone>()
@@ -68,7 +72,8 @@ class ChatRig : AutoCloseable {
             val path = request.url.encodedPath
             val socket = when {
                 path == "/control" -> Control()
-                path == "/session/s1" && !isShut -> history.listener()
+                path == "/session/s1" && !isShut ->
+                    sessionListener?.invoke() ?: history.listener()
                 else -> null
             }
             if (socket == null) {

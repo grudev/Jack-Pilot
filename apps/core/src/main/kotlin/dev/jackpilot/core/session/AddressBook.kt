@@ -11,12 +11,14 @@ import java.net.InetAddress
  *
  * @property pairing from the pairing code. They stay, in case the Mac's own list is ever wrong.
  * @property announced the last usable list from the Mac itself
+ * @property typed by a person, and the Mac has shown its key there. It stays until another one is.
  */
 data class AddressBook(
     val pairing: List<InetAddress>,
     val announced: List<InetAddress> = emptyList(),
+    val typed: InetAddress? = null,
 ) {
-    val all: List<InetAddress> get() = (announced + pairing).distinct()
+    val all: List<InetAddress> get() = (listOfNotNull(typed) + announced + pairing).distinct()
 
     /**
      * With a new list from the Mac in place of the last one. Addresses that are not private are
@@ -30,7 +32,7 @@ data class AddressBook(
     }
 
     /** The form that [decode] reads. */
-    fun encode(): String = listOf(pairing, announced)
+    fun encode(): String = listOfNotNull(pairing, announced, typed?.let(::listOf))
         .joinToString(";") { it.joinToString(",", transform = ::formatIpAddress) }
 
     companion object {
@@ -47,18 +49,23 @@ data class AddressBook(
                 if (list.isEmpty()) return@map emptyList()
                 list.split(',').map { parseIpAddress(it) ?: return null }
             }
-            if (lists.size > 2) return null
-            return usable(lists[0], lists.getOrElse(1) { emptyList() }, allowLoopback)
+            if (lists.size > 3) return null
+            val typed = lists.getOrNull(2)?.let { it.singleOrNull() ?: return null }
+            val announced = lists.getOrElse(1) { emptyList() }
+            return usable(lists[0], announced, allowLoopback, typed)
         }
 
         private fun usable(
             pairing: List<InetAddress>,
             announced: List<InetAddress>,
             allowLoopback: Boolean,
+            typed: InetAddress? = null,
         ): AddressBook? {
             fun private(list: List<InetAddress>) =
                 list.filter { isPrivate(it, allowLoopback) }.distinct()
-            return AddressBook(private(pairing), private(announced)).takeIf { it.all.isNotEmpty() }
+            val kept = typed?.takeIf { isPrivate(it, allowLoopback) }
+            return AddressBook(private(pairing), private(announced), kept)
+                .takeIf { it.all.isNotEmpty() }
         }
     }
 }
@@ -71,7 +78,7 @@ data class AddressBook(
  *
  * Anything else is refused, also an IPv4 address written as IPv6.
  */
-internal fun isPrivate(address: InetAddress, allowLoopback: Boolean): Boolean {
+fun isPrivate(address: InetAddress, allowLoopback: Boolean): Boolean {
     if (address.isLoopbackAddress) return allowLoopback
     val bytes = address.address.map { it.toInt() and 0xff }
     val (first, second) = bytes

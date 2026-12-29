@@ -7,7 +7,7 @@ import java.net.InetAddress
  * Reads an address in the forms the daemon reads. Java's own parser would look up anything else as
  * a host name, over the network. Null for anything that is not an address.
  */
-internal fun parseIpAddress(text: String): InetAddress? =
+fun parseIpAddress(text: String): InetAddress? =
     if (':' in text) parseIpv6(text) else parseIpv4(text)?.let(InetAddress::getByAddress)
 
 private fun parseIpv4(text: String): ByteArray? {

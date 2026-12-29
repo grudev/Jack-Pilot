@@ -197,6 +197,31 @@ class ServiceLifeTest {
     }
 
     @Test
+    fun service_stays_a_moment_for_the_event_about_the_end() {
+        val bench = Bench()
+        bench.startAndClose("s1")
+        // The chat hears it first.
+        bench.life.heard("s1", runs = false)
+        assertFalse(bench.sessions.isActive)
+        assertFalse(bench.hasEnded, "the event is still on its way")
+        assertEquals(listOf(ServiceLife.LAST_EVENT), bench.waits)
+        // It isn't prolonged.
+        bench.life.heard("s1", runs = false)
+        assertEquals(1, bench.waits.size)
+        bench.timePasses()
+        assertTrue(bench.hasEnded)
+
+        // With a screen there is nothing to wait for.
+        val watched = Bench()
+        watched.startAndClose("s1")
+        watched.life.screenOpened()
+        watched.life.heard("s1", runs = false)
+        assertTrue(watched.waits.isEmpty())
+        watched.life.screenClosed()
+        assertTrue(watched.hasEnded)
+    }
+
+    @Test
     fun service_a_lost_connection_is_not_an_end() {
         val phone = active()
         phone.closeScreen()

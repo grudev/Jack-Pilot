@@ -14,8 +14,10 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- For the pairing code. Without a camera, or without the permission, it can be pasted. -->
     <uses-permission android:name="android.permission.CAMERA" />
-    <!-- To ask for a fingerprint or the screen lock before a device is removed. -->
+    <!-- To ask for a fingerprint or the screen lock before a device is removed, and before a yes. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- No other app draws over a request that waits for a yes. -->
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -27,9 +29,12 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.JackPilot"
         android:usesCleartextTraffic="false">
+        <!-- Only one at a time: if a notification began the task, the app's icon would open a second one
+             over it, and a chat in the hidden one would count as seen. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -40,6 +45,10 @@
             android:name=".service.ConnectionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <!-- For the buttons of the app's own notifications. -->
+        <receiver
+            android:name=".notify.DenyReceiver"
+            android:exported="false" />
         <!-- Only the app itself binds to it. The connector brings what the distributor calls. -->
         <service
             android:name=".push.PushReceiver"

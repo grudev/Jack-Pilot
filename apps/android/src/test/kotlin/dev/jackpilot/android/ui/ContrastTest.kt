@@ -52,10 +52,12 @@ class ContrastTest {
     @Test
     fun `coloured words are readable where they are used`() {
         check("connected in the top bar", ColorPair(JackColors.Safe, JackColors.TopBar))
+        check("reconnecting in the top bar", ColorPair(JackColors.You, JackColors.TopBar))
         check("offline in the top bar", ColorPair(JackColors.Refused, JackColors.TopBar))
         check("step in a tool row", ColorPair(JackColors.Machine, JackColors.ToolRow))
         check("done in a tool row", ColorPair(JackColors.Safe, JackColors.ToolRow))
         check("refused in a tool row", ColorPair(JackColors.Refused, JackColors.ToolRow))
+        check("a sign of ours in a command", ColorPair(JackColors.Machine, JackColors.Code))
         check("the Mac's key", ColorPair(JackColors.Machine, JackColors.Row))
         check("the phone's key", ColorPair(JackColors.You, JackColors.Row))
         check("a matching key", ColorPair(JackColors.Safe, JackColors.Row))

@@ -9,12 +9,15 @@ use anyhow::{bail, ensure, Context, Result};
 use jack_pilot_proto::tls::Trust;
 use jack_pilot_proto::Fingerprint;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::audit::{Action, Audit, Recorded, Who};
 use crate::net::Live;
 use crate::state::{Folder, VERSION};
 
 pub(crate) const FILE: &str = "devices.json";
+/// How long after a pairing a device that was away still hears of it, in milliseconds.
+const TOLD_FOR: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// No `Debug`: names of devices and people stay out of logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +27,7 @@ pub struct Device {
     pub name: String,
     /// Milliseconds since the Unix epoch, like every time here.
     pub paired_at: u64,
-    /// Who approved the pairing.
+    /// The user of the daemon. It is no proof that a person agreed: any program of that user can say yes.
     pub paired_by: String,
     /// `None` until it connects for the first time.
     pub last_seen: Option<u64>,
@@ -69,6 +72,8 @@ struct Shared {
     changing: Mutex<()>,
     /// Held during a whole [`Devices::revoke`]. Taken before the other two.
     revoking: Mutex<()>,
+    /// The connections that hear of each new pairing, with their own device: see [`Devices::follow`].
+    followers: Mutex<Vec<(Fingerprint, mpsc::UnboundedSender<Device>)>>,
 }
 
 struct List {
@@ -128,6 +133,7 @@ impl Devices {
             }),
             changing: Mutex::new(()),
             revoking: Mutex::new(()),
+            followers: Mutex::default(),
         })))
     }
 
@@ -190,8 +196,38 @@ impl Devices {
             return Err(e.context("the device was not added"));
         }
         // Only this one entry: another device may have been seen or removed in the meantime.
-        self.list_mut().known.insert(device.fingerprint, device);
+        self.list_mut()
+            .known
+            .insert(device.fingerprint, device.clone());
+        // Nobody is waited for. A client that takes nothing keeps its own queue, until it is disconnected.
+        self.followers().retain(|(follower, to)| {
+            *follower == device.fingerprint || to.send(device.clone()).is_ok()
+        });
         Ok(())
+    }
+
+    /// For a connection of this device: the pairings that it may have missed, the oldest first, and then each
+    /// new one of another device. One can be in both, but none is missing.
+    ///
+    /// Missed are those in the list that are later than its own and not older than [`TOLD_FOR`].
+    pub(crate) fn follow(
+        &self,
+        device: &Fingerprint,
+    ) -> (Vec<Device>, mpsc::UnboundedReceiver<Device>) {
+        let (to, new) = mpsc::unbounded_channel();
+        {
+            let mut followers = self.followers();
+            followers.retain(|(_, to)| !to.is_closed());
+            followers.push((*device, to));
+        }
+        // Only now, so that a pairing in between is in one of the two.
+        let mut missed = self.list();
+        let own = missed.iter().find(|d| d.fingerprint == *device);
+        // Without its own entry it was revoked just now, and hears nothing more.
+        let own = own.map_or(u64::MAX, |own| own.paired_at);
+        let since = now().saturating_sub(TOLD_FOR);
+        missed.retain(|d| d.paired_at > own && d.paired_at >= since);
+        (missed, new)
     }
 
     /// Stop trusting a device. It is refused from this moment, even if saving fails; after such an
@@ -284,6 +320,12 @@ impl Devices {
     fn changing(&self) -> MutexGuard<'_, ()> {
         // It guards no data, so there is nothing a panic could have left half-done.
         let lock = self.0.changing.lock();
+        lock.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn followers(&self) -> MutexGuard<'_, Vec<(Fingerprint, mpsc::UnboundedSender<Device>)>> {
+        // No change here can panic halfway.
+        let lock = self.0.followers.lock();
         lock.unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -480,11 +522,34 @@ mod tests {
     }
 
     #[test]
+    fn a_follower_hears_of_each_other_device_and_holds_up_nobody() {
+        let tmp = private_tempdir();
+        let devices = open(tmp.path()).unwrap().devices();
+        let own = device(1).fingerprint;
+        // It can be there before its own pairing is told.
+        let (_, mut new) = devices.follow(&own);
+        let (_, gone) = devices.follow(&own);
+        drop(gone);
+        // This one never reads.
+        let _slow = devices.follow(&device(9).fingerprint);
+        for n in 1..=5 {
+            devices.add(device(n)).unwrap();
+        }
+        // Also one that is revoked before anybody reads.
+        devices.remove(&device(3).fingerprint).unwrap();
+        let heard = std::iter::from_fn(|| new.try_recv().ok());
+        let heard: Vec<_> = heard.map(|d| d.name).collect();
+        assert_eq!(heard, [2, 3, 4, 5].map(|n| device(n).name));
+        assert_eq!(devices.followers().len(), 2, "the one that is gone is out");
+    }
+
+    #[test]
     fn a_failed_write_never_leaves_a_device_trusted() {
         let tmp = private_tempdir();
         let devices = open(tmp.path()).unwrap().devices();
         devices.add(device(1)).unwrap();
         let path = tmp.path().join(FILE);
+        let (_, mut paired) = devices.follow(&device(1).fingerprint);
 
         chmod(tmp.path(), 0o500);
         let added = devices.add(device(2));
@@ -493,6 +558,7 @@ mod tests {
 
         assert!(refusal(added).contains(path.to_str().unwrap()));
         assert!(!devices.allows(&device(2).fingerprint));
+        assert!(paired.try_recv().is_err(), "it was not paired");
         assert!(refusal(removed).contains("still in the file"));
         assert!(!devices.allows(&device(1).fingerprint));
         assert_eq!(std::fs::read(&path).unwrap(), file(&[device(1)]));

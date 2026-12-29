@@ -2,8 +2,10 @@
 //! daemon, the real terminal client and a real Jack that takes a private line.
 //!
 //! A command that was approved once is a program like any other on this Mac. Three tests here start one that stays
-//! behind and tries to answer the next request, each in another way. Each of them first proves that the program
-//! finds and uses what the test put there for it, because an empty list of ways looks the same as a wrong search.
+//! behind and tries to answer the next request, each in another way. Each of them also proves that the program
+//! gets through somewhere, because an empty list of ways looks the same as a wrong search. In two of them it finds
+//! and uses what the test put there for it, before or after the real ways. For the daemon's socket the proof is
+//! only that the daemon answers `status` there.
 //!
 //! There is a known way in: the daemon trusts every process of its own user to pair a device. The test with
 //! `records` in its name writes down what comes of that. That it passes does not mean that this is safe.

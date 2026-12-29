@@ -1,4 +1,4 @@
-//! Pairing: the only way for a device to become trusted, once, with a person at the Mac who agrees.
+//! Pairing: how a device becomes trusted, once a program on the Mac that runs as this user has confirmed it.
 //!
 //! `jack-pilot pair` shows a code with a secret in it. The daemon makes the secret, opens the port for
 //! it and keeps the list of devices; the command only shows the code and carries the answer. When the
@@ -12,11 +12,14 @@
 //!   can try at once is limited as at the main entrance, and so is what they can write into the logs.
 //! - **The question** ends after [`QUESTION_TIME`], so at most that long after the secret has expired.
 //!   The port closes with the secret even then, and only the device in question keeps its connection.
-//! - **A yes** counts also if the device has gone away in the meantime: the person has agreed to this
-//!   key, and the device has proved that it holds it. The person is told.
+//! - **A yes** counts also if the device has gone away in the meantime: it was given for this key,
+//!   and the device has proved that it holds it. Whoever said it is told.
 //! - **A key that is already paired** changes nothing and needs no question. It hears `paired`, because
 //!   that is true, and because a device that missed this answer the first time would never learn it
 //!   otherwise. The name it had stays.
+//! - **The limit:** the daemon trusts each program of the same user, so such a program can also ask for a code
+//!   and say yes itself. The daemon cannot tell. That is why each other device hears of a pairing: see
+//!   [`Devices::follow`].
 
 use std::ffi::{c_char, CStr};
 use std::sync::{Arc, Mutex};

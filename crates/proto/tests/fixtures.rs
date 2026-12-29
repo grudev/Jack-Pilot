@@ -478,6 +478,14 @@ fn control_messages() -> Samples<Incoming<ControlMessage>> {
             "control_event.attention.problem.json",
             attention(1_700_000_720_000, attention_kind::PROBLEM, 73, false),
         ),
+        (
+            "control_event.device_paired.json",
+            event(ControlEvent::DevicePaired {
+                fingerprint: Fingerprint([4; 32]),
+                name: "My tablet".into(),
+                ts: 1_700_000_120_000,
+            }),
+        ),
     ]
 }
 
@@ -929,6 +937,29 @@ fn attention_messages_match_the_samples() {
     assert_eq!(kinds, all.map(String::from).into());
 }
 
+#[test]
+fn device_paired_matches_the_sample() {
+    let messages = control_messages();
+    let wanted = "control_event.device_paired.json";
+    let (file, message) = messages.iter().find(|(file, _)| *file == wanted).unwrap();
+    check(file, message);
+    // Nothing that sounds as if somebody had approved it.
+    let json: Value = serde_json::from_str(&read(file)).unwrap();
+    let fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(fields, ["event", "fingerprint", "name", "ts"]);
+    // The same device as in the list, which has the time as `paired_at`.
+    let list: Value = serde_json::from_str(&read("control_reply.devices.json")).unwrap();
+    let tablet = &list["devices"][1];
+    assert_eq!(
+        [&json["fingerprint"], &json["name"], &json["ts"]],
+        [
+            &tablet["fingerprint"],
+            &tablet["name"],
+            &tablet["paired_at"]
+        ]
+    );
+}
+
 /// Writes a `match` without a wildcard and the list of its names from one source. A new variant does
 /// not compile until it is here, and once it is here it needs a fixture.
 macro_rules! variants {
@@ -984,6 +1015,7 @@ variants!(ControlEvent, control_event, CONTROL_EVENTS, {
     ControlEvent::TestMessage { .. } => "test_message",
     ControlEvent::TestNotification { .. } => "test_notification",
     ControlEvent::Attention(_) => "attention",
+    ControlEvent::DevicePaired { .. } => "device_paired",
 });
 variants!(ClientFrame, client_frame, CLIENT_FRAMES, {
     ClientFrame::Hello { .. } => "hello",

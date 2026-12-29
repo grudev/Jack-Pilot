@@ -42,7 +42,7 @@ enum class ConnectionStatus(
     internal val color: Color,
 ) {
     Connected(R.string.status_connected, JackIcons.Check, JackColors.Safe),
-    Connecting(R.string.status_connecting, JackIcons.Connecting, JackColors.SecondaryText),
+    Reconnecting(R.string.status_reconnecting, JackIcons.Connecting, JackColors.You),
     Offline(R.string.status_offline, JackIcons.Offline, JackColors.Refused),
 }
 

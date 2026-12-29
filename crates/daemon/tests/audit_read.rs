@@ -76,7 +76,11 @@ impl Client {
         self.asked += 1;
         request["id"] = self.asked.into();
         self.send(&request).await;
-        let reply = self.next().await;
+        let mut reply = self.next().await;
+        // The phones are paired one after the other, so an earlier one hears of the later ones first.
+        while reply["event"] == "device_paired" {
+            reply = self.next().await;
+        }
         assert_eq!(reply["id"], self.asked, "{reply}");
         reply
     }

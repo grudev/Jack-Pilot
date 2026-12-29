@@ -11,6 +11,7 @@ use jack_pilot_proto::wire::{
     attention_kind, error_code, path, Attention, ControlEvent, ControlOp, ControlResult, Decision,
     SessionInfo,
 };
+use jack_pilot_proto::Fingerprint;
 use serde_json::{json, Value};
 
 use crate::answer::How;
@@ -66,7 +67,8 @@ enum Command {
     /// Stay connected, and show and confirm the tests that `jack-pilot setup` sends from the Mac.
     ///
     /// Meanwhile it also shows when a turn in any session has finished or ended with a problem, and when Jack
-    /// asks something. It ends when the connection does. Ctrl-C ends it at once.
+    /// asks something. It also names each device that is paired meanwhile, and at its start those that were
+    /// paired after this one in the last 30 days. It ends when the connection does. Ctrl-C ends it at once.
     Listen,
     /// List the projects in which a session can start.
     Projects,
@@ -247,7 +249,7 @@ async fn listen(screen: Screen, client: &Client) -> Result<()> {
     let mut control = Control::open(client).await?;
     screen.note(
         &json!({ "client": "listening" }),
-        "Connected. Waiting for a test from the Mac, or for news of a session. Ctrl-C ends this.",
+        "Connected. Waiting for a test from the Mac, or for news of a session or another device. Ctrl-C ends this.",
     )?;
     loop {
         let (event, raw) = control.next_event().await?;
@@ -262,6 +264,14 @@ async fn listen(screen: Screen, client: &Client) -> Result<()> {
             // Nobody waits for a confirmation of this one.
             ControlEvent::Attention(event) => {
                 screen.show(&raw, &news(&event))?;
+                continue;
+            }
+            ControlEvent::DevicePaired {
+                fingerprint,
+                name,
+                ts,
+            } => {
+                screen.show(&raw, &paired(&fingerprint, &name, ts))?;
                 continue;
             }
             ControlEvent::Addresses { .. } => continue,
@@ -290,6 +300,36 @@ fn news(event: &Attention) -> String {
     };
     let [name, session] = [&event.name, &event.session].map(|text| printable(text));
     format!("{name}: {what}. Session {session}, message {}", event.seq)
+}
+
+/// On one line. It does not say that anybody approved it, because nobody here can know that.
+fn paired(device: &Fingerprint, name: &str, ts: u64) -> String {
+    format!(
+        "Another device was paired with the Mac: \"{}\", key {}, on {}. If you don't know it, look on the Mac \
+         with `jack-pilot devices` and remove it with `jack-pilot revoke`.",
+        printable(name),
+        device.short(),
+        date(ts)
+    )
+}
+
+/// Milliseconds since the Unix epoch, in the time zone of this machine.
+fn date(ms: u64) -> String {
+    let seconds = (ms / 1000) as libc::time_t;
+    // SAFETY: the struct has numbers and a pointer, for which zero is valid.
+    let mut t: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both places are valid during the call.
+    if unsafe { libc::localtime_r(&seconds, &mut t) }.is_null() {
+        return "?".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        i64::from(t.tm_year) + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min
+    )
 }
 
 /// It becomes a part of a path and the name of a file, so nothing else may be in it.

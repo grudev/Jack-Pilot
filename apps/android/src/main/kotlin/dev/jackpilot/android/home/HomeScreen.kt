@@ -45,10 +45,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.jackpilot.android.R
+import dev.jackpilot.android.net.Cause
+import dev.jackpilot.android.notify.DeviceCards
+import dev.jackpilot.android.notify.Notifier
 import dev.jackpilot.android.service.Answer
-import dev.jackpilot.android.service.isTrying
 import dev.jackpilot.android.ui.components.ButtonKind
-import dev.jackpilot.android.ui.components.ConnectionStatus
+import dev.jackpilot.android.ui.components.ConnectionBanner
 import dev.jackpilot.android.ui.components.InlineIcon
 import dev.jackpilot.android.ui.components.JackButton
 import dev.jackpilot.android.ui.components.JackIcons
@@ -58,6 +60,8 @@ import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.components.ListRow
 import dev.jackpilot.android.ui.components.OfflineBanner
 import dev.jackpilot.android.ui.components.shown
+import dev.jackpilot.android.ui.components.statusOf
+import dev.jackpilot.android.ui.components.whyOff
 import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackPairs
 import dev.jackpilot.android.ui.theme.JackPilotTheme
@@ -78,10 +82,13 @@ private val AGAIN = 15.seconds
 internal fun HomeScreen(
     model: HomeModel,
     connection: LinkState,
+    cause: Cause?,
     onChat: (SessionInfo) -> Unit,
     onDevices: () -> Unit,
     onAudit: () -> Unit,
+    onAddress: () -> Unit,
     @StringRes refused: Int? = null,
+    notifier: Notifier? = null,
 ) {
     LaunchedEffect(model, connection) { model.connection(connection) }
     val owner = LocalLifecycleOwner.current
@@ -114,24 +121,19 @@ internal fun HomeScreen(
                 .padding(horizontal = 14.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            whyOff(connection)?.let { OfflineBanner(stringResource(it)) }
+            cause?.let { ConnectionBanner(it, onAddress = onAddress) }
+            notifier?.let { DeviceCards(it, onDevices) }
             model.notice?.let { NoticeText(it, model::closeNotice) }
             Projects(model)
-            Sessions(model, onChat)
+            Sessions(model, notifier, onChat)
             refused?.let {
                 Text(stringResource(it), color = JackColors.SecondaryText, style = JackType.Small)
             }
         }
     }
-    StartSheet(model, connection)
-    RenameSheet(model, connection)
-    StopSheet(model, connection)
-}
-
-private fun statusOf(state: LinkState): ConnectionStatus = when {
-    state == LinkState.Live -> ConnectionStatus.Connected
-    state.isTrying -> ConnectionStatus.Connecting
-    else -> ConnectionStatus.Offline
+    StartSheet(model, connection, cause)
+    RenameSheet(model, connection, cause)
+    StopSheet(model, connection, cause)
 }
 
 @Composable
@@ -200,18 +202,23 @@ private fun Projects(model: HomeModel) {
 }
 
 @Composable
-private fun Sessions(model: HomeModel, onChat: (SessionInfo) -> Unit) {
+private fun Sessions(model: HomeModel, notifier: Notifier?, onChat: (SessionInfo) -> Unit) {
     val sessions = model.sessions ?: return
     Heading(R.string.home_sessions)
     if (sessions.isEmpty()) Paragraph(stringResource(R.string.home_no_sessions))
     for (session in sessions) {
         // An open menu stays with its session when the order changes.
-        key(session.session) { SessionRow(model, session, onChat) }
+        key(session.session) { SessionRow(model, notifier, session, onChat) }
     }
 }
 
 @Composable
-private fun SessionRow(model: HomeModel, session: SessionInfo, onChat: (SessionInfo) -> Unit) {
+private fun SessionRow(
+    model: HomeModel,
+    notifier: Notifier?,
+    session: SessionInfo,
+    onChat: (SessionInfo) -> Unit,
+) {
     val action = model.actions[session.session]
     val state = stringResource(
         when (action) {
@@ -222,12 +229,14 @@ private fun SessionRow(model: HomeModel, session: SessionInfo, onChat: (SessionI
         },
     )
     val name = shown(session.name)
+    val isMuted = notifier != null && session.session in notifier.muted
+    val detail = stringResource(R.string.home_session_detail, shown(session.project), state)
     Row(verticalAlignment = Alignment.CenterVertically) {
         ListRow(
             name,
             { onChat(session) },
             Modifier.weight(1f),
-            detail = stringResource(R.string.home_session_detail, shown(session.project), state),
+            detail = if (isMuted) stringResource(R.string.notify_muted, detail) else detail,
         )
         Menu(
             stringResource(R.string.home_session_menu, name),
@@ -248,12 +257,18 @@ private fun SessionRow(model: HomeModel, session: SessionInfo, onChat: (SessionI
                     model.resume(session)
                 }
             }
+            if (notifier != null) {
+                MenuItem(if (isMuted) R.string.notify_unmute else R.string.notify_mute) {
+                    close()
+                    notifier.mute(session.session, !isMuted)
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun StartSheet(model: HomeModel, connection: LinkState) {
+private fun StartSheet(model: HomeModel, connection: LinkState, cause: Cause?) {
     val project = (model.sheet as? HomeSheet.Start)?.project
     val isStarting = model.starting != null
     JackSheet(
@@ -275,12 +290,12 @@ private fun StartSheet(model: HomeModel, connection: LinkState) {
             onDone = model::start,
         )
         if (isStarting) Status(stringResource(R.string.home_starting))
-        whyOff(connection)?.let { OfflineBanner(stringResource(it)) }
+        whyOff(connection, cause)?.let { OfflineBanner(stringResource(it)) }
     }
 }
 
 @Composable
-private fun RenameSheet(model: HomeModel, connection: LinkState) {
+private fun RenameSheet(model: HomeModel, connection: LinkState, cause: Cause?) {
     val session = (model.sheet as? HomeSheet.Rename)?.session
     val isBusy = model.actions[session] != null
     JackSheet(
@@ -300,12 +315,12 @@ private fun RenameSheet(model: HomeModel, connection: LinkState) {
             enabled = !isBusy,
             onDone = model::rename,
         )
-        whyOff(connection)?.let { OfflineBanner(stringResource(it)) }
+        whyOff(connection, cause)?.let { OfflineBanner(stringResource(it)) }
     }
 }
 
 @Composable
-private fun StopSheet(model: HomeModel, connection: LinkState) {
+private fun StopSheet(model: HomeModel, connection: LinkState, cause: Cause?) {
     val stop = model.sheet as? HomeSheet.Stop
     JackSheet(
         visible = stop != null,
@@ -319,7 +334,7 @@ private fun StopSheet(model: HomeModel, connection: LinkState) {
         },
     ) {
         Paragraph(stringResource(R.string.home_stop_text))
-        whyOff(connection)?.let { OfflineBanner(stringResource(it)) }
+        whyOff(connection, cause)?.let { OfflineBanner(stringResource(it)) }
     }
 }
 
@@ -405,6 +420,6 @@ private fun HomeScreenPreview() {
     }
     model.connection(LinkState.Live)
     JackPilotTheme {
-        HomeScreen(model, LinkState.Live, {}, {}, {})
+        HomeScreen(model, LinkState.Live, null, {}, {}, {}, {})
     }
 }

@@ -901,7 +901,7 @@ fn remove_agent(place: &mut Place) -> Result<()> {
     tell(
         place,
         "The daemon is off now and does not start at login any more. The paired devices, the key of this Mac, \
-         the logs and config.json stay in this folder:",
+         the logs, config.json and events.json, which has the names of sessions, stay in this folder:",
     )?;
     place.say(&format!("  {}", path_shown(&place.folders.state.clone())))?;
     tell(place, "To delete them too, when this undo is done:")?;

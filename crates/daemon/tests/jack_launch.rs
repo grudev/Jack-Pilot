@@ -170,6 +170,8 @@ fn launch_has_exactly_the_known_options() {
             [
                 ("JACK_PERM_ASK", "Bash,Monitor,WatchOutput"),
                 ("JACK_AUTO_UPDATE", "0"),
+                ("JACK_WAIT_CONVERT", "0"),
+                ("JACK_POLL_BACKOFF", "0"),
             ]
         );
         assert!(launch.env_remove.is_empty());
@@ -224,6 +226,34 @@ fn launch_replaces_hostile_inherited_values() {
     assert_eq!(value("HERDR_PANE_ID"), Some(None));
     assert_eq!(value("JACK_OUTSIDE_READ"), Some(None));
     assert_eq!(value("SHOP_REGION"), None);
+}
+
+/// With them, Jack runs an approved command again, or another one, and asks nobody. `tests/approvals_real.rs` shows
+/// that this value turns them off.
+#[test]
+fn launch_turns_off_jacks_rewriting_of_waits() {
+    const SWITCHES: [&str; 2] = ["JACK_WAIT_CONVERT", "JACK_POLL_BACKOFF"];
+    let setup = Setup::new();
+    let id = Uuid::new_v4();
+    for session in [Session::New(id), Session::Resume(id)] {
+        for inherited in [None, Some("1"), Some("on"), Some(""), Some("0")] {
+            let env: Vec<_> = inherited
+                .iter()
+                .flat_map(|value| SWITCHES.map(|switch| (switch, *value)))
+                .collect();
+            let launch = setup.launch(GUARD.as_ref(), session, &env).unwrap();
+            // What a process started this way really gets.
+            let command = launch.command();
+            for switch in SWITCHES {
+                let what = format!("{switch}, {inherited:?}");
+                let removed = strings(&launch.env_remove).contains(&switch);
+                assert_eq!(removed, inherited.is_some(), "{what}");
+                let mut changes = command.get_envs().filter(|(name, _)| *name == switch);
+                let change = changes.next().map(|(_, value)| value);
+                assert_eq!(change, Some(Some("0".as_ref())), "{what}");
+            }
+        }
+    }
 }
 
 #[test]

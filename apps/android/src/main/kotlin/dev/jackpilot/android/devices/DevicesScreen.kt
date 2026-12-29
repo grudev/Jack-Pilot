@@ -36,10 +36,11 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.jackpilot.android.R
-import dev.jackpilot.android.home.whyOff
+import dev.jackpilot.android.net.Cause
 import dev.jackpilot.android.service.Answer
 import dev.jackpilot.android.service.Connection
 import dev.jackpilot.android.ui.components.ButtonKind
+import dev.jackpilot.android.ui.components.ConnectionBanner
 import dev.jackpilot.android.ui.components.InlineIcon
 import dev.jackpilot.android.ui.components.JackButton
 import dev.jackpilot.android.ui.components.JackIcons
@@ -47,6 +48,8 @@ import dev.jackpilot.android.ui.components.JackSheet
 import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.components.ListRow
 import dev.jackpilot.android.ui.components.OfflineBanner
+import dev.jackpilot.android.ui.components.statusOf
+import dev.jackpilot.android.ui.components.whyOff
 import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackPairs
 import dev.jackpilot.android.ui.theme.JackPilotTheme
@@ -69,11 +72,16 @@ internal fun DevicesScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     // Gone with the screen, and with it every question that it has asked.
     val model = remember(context) { DevicesModel(Connection::request, AndroidUnlock(context)) }
-    DevicesScreen(model, Connection.state, onBack)
+    DevicesScreen(model, Connection.state, Connection.cause, onBack)
 }
 
 @Composable
-private fun DevicesScreen(model: DevicesModel, connection: LinkState, onBack: () -> Unit) {
+private fun DevicesScreen(
+    model: DevicesModel,
+    connection: LinkState,
+    cause: Cause?,
+    onBack: () -> Unit,
+) {
     LaunchedEffect(model, connection) { model.connection(connection) }
     val owner = LocalLifecycleOwner.current
     LaunchedEffect(model, owner) {
@@ -92,14 +100,14 @@ private fun DevicesScreen(model: DevicesModel, connection: LinkState, onBack: ()
             .fillMaxSize()
             .background(JackColors.Screen),
     ) {
-        JackTopBar(stringResource(R.string.devices_title), status = null, onBack = onBack)
-        Devices(model, connection)
+        JackTopBar(stringResource(R.string.devices_title), statusOf(connection), onBack = onBack)
+        Devices(model, cause)
     }
-    RemoveSheet(model, connection)
+    RemoveSheet(model, connection, cause)
 }
 
 @Composable
-private fun Devices(model: DevicesModel, connection: LinkState) {
+private fun Devices(model: DevicesModel, cause: Cause?) {
     val devices = model.devices
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -110,7 +118,7 @@ private fun Devices(model: DevicesModel, connection: LinkState) {
             .asPaddingValues(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        whyOff(connection)?.let { item { OfflineBanner(stringResource(it)) } }
+        cause?.let { item { ConnectionBanner(it) } }
         model.notice?.let { item { NoticeText(it, model::closeNotice) } }
         if (devices == null) {
             if (model.isLive) item { Paragraph(stringResource(R.string.devices_asking)) }
@@ -143,7 +151,7 @@ private fun detailOf(device: DeviceRow, isRemoving: Boolean): String {
 }
 
 @Composable
-private fun RemoveSheet(model: DevicesModel, connection: LinkState) {
+private fun RemoveSheet(model: DevicesModel, connection: LinkState, cause: Cause?) {
     val chosen = model.chosen
     // Still drawn while the sheet moves away.
     val kept = remember { arrayOf(chosen) }
@@ -176,7 +184,7 @@ private fun RemoveSheet(model: DevicesModel, connection: LinkState) {
             Paragraph(stringResource(R.string.devices_remove_this_phone))
         }
         if (model.needsScreenLock) Problem(stringResource(R.string.devices_screen_lock))
-        whyOff(connection)?.let { OfflineBanner(stringResource(it)) }
+        whyOff(connection, cause)?.let { OfflineBanner(stringResource(it)) }
     }
 }
 
@@ -246,5 +254,5 @@ private fun DevicesScreenPreview() {
         unlock,
     )
     model.connection(LinkState.Live)
-    JackPilotTheme { DevicesScreen(model, LinkState.Live) {} }
+    JackPilotTheme { DevicesScreen(model, LinkState.Live, null) {} }
 }
