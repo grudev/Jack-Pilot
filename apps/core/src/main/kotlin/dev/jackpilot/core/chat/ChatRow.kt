@@ -86,6 +86,12 @@ sealed interface ChatRow {
         data object Stopped : Kind
         data object StoppedByItself : Kind
 
+        /** The Jack that has just started can't ask for a yes, and refuses by itself what needs one. */
+        data object CannotAsk : Kind
+
+        /** Jack could ask until now, and can't any more until it is resumed. */
+        data object ApprovalsLost : Kind
+
         /** @property why as the Mac says it, also a reason that this build does not know */
         data class LineDropped(val why: String, val bytes: Long) : Kind
 

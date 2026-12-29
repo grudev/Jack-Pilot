@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import dev.jackpilot.android.R
+import dev.jackpilot.android.approval.RequestNews
 import dev.jackpilot.android.net.OnSay
 import dev.jackpilot.android.service.Answer
 import dev.jackpilot.android.ui.components.shown
@@ -17,11 +18,15 @@ import dev.jackpilot.core.chat.TextStore
 import dev.jackpilot.core.session.HistoryItem
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
+import dev.jackpilot.core.session.OpenRequests
 import dev.jackpilot.core.session.Prompt
 import dev.jackpilot.core.wire.AgentFrame
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlResult
+import dev.jackpilot.core.wire.Decision
 import dev.jackpilot.core.wire.Incoming
+import dev.jackpilot.core.wire.PermissionRequest
+import dev.jackpilot.core.wire.QuestionRequest
 import dev.jackpilot.core.wire.SessionInfo
 import java.io.File
 import java.nio.file.Files
@@ -31,6 +36,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.JsonObject
 
 /** Stands in for [OpenSession]: says what a test sets, and notes what it is asked to do. */
 private class StandIn : ChatSession {
@@ -45,6 +51,7 @@ private class StandIn : ChatSession {
     override var problem by mutableStateOf<ChatProblem?>(null)
     override var needsResume by mutableStateOf(false)
     override var onProblem: ((ChatProblem) -> Unit)? = null
+    override var onRequest: ((RequestNews) -> Unit)? = null
 
     val texts = HashMap<String, String>()
     val asked = mutableListOf<String>()
@@ -80,6 +87,18 @@ private class StandIn : ChatSession {
         reads++
         val text = texts.getValue(ref.key)
         answers.addLast { onRead(text.substring(from, minOf(from + count, text.length))) }
+    }
+
+    override fun answer(request: PermissionRequest, decision: Decision) {
+        asked += "$decision ${request.requestId}"
+    }
+
+    override fun answer(request: QuestionRequest, answers: Map<String, List<String>>) {
+        asked += "answer ${request.requestId}"
+    }
+
+    override fun decline(request: QuestionRequest) {
+        asked += "decline ${request.requestId}"
     }
 
     override fun close() {
@@ -420,6 +439,38 @@ class ChatModelTest {
         requests[2].second(Answer.Result(ControlResult.Resumed(resumed)))
         assertNull(model.resumeProblem)
         assertEquals(listOf("sendNow"), session.asked)
+    }
+
+    @Test
+    fun chat_what_jack_asks_goes_to_the_sheet_until_the_chat_is_left() {
+        val session = StandIn()
+        session.rows = listOf(
+            note("1.0", ChatRow.Kind.Started),
+            note("1.1", ChatRow.Kind.CannotAsk),
+            note("2.0", ChatRow.Kind.ApprovalsLost),
+        )
+        val model = model(session)
+        assertEquals(
+            listOf(R.string.chat_started, R.string.chat_cannot_ask, R.string.chat_approvals_lost),
+            model.seen().map { (it as ChatItem.Note).text },
+        )
+
+        val request = PermissionRequest("r-1", "Bash", JsonObject(emptyMap()), "", 0, 3, 0)
+        val open = RequestNews.Open(OpenRequests(listOf(request), answerable = true))
+        checkNotNull(session.onRequest).invoke(open)
+        assertEquals(request, model.approval.sheet?.request)
+        // A new connection: nobody knows yet whether the request is still open.
+        val next = StandIn()
+        model.attach(next)
+        assertNull(session.onRequest)
+        assertFalse(model.approval.isAnswerable)
+        checkNotNull(next.onRequest).invoke(open)
+        assertTrue(model.approval.isAnswerable)
+
+        model.close()
+        assertNull(model.approval.sheet)
+        assertNull(next.onRequest)
+        assertEquals(listOf("close"), next.asked)
     }
 
     @Test

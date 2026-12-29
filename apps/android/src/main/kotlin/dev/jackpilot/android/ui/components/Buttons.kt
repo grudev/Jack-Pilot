@@ -11,6 +11,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Constraints
@@ -54,7 +56,11 @@ fun JackButton(
     }
 }
 
-/** Side by side when both labels fit on one line, otherwise one above the other. */
+/**
+ * Side by side when both labels fit on one line, otherwise one above the other.
+ *
+ * @param approveState what a screen reader says about the second button, such as why it is inactive
+ */
 @Composable
 fun DecisionButtons(
     denyText: String,
@@ -63,13 +69,16 @@ fun DecisionButtons(
     onApprove: () -> Unit,
     modifier: Modifier = Modifier,
     approveEnabled: Boolean = true,
+    denyEnabled: Boolean = true,
+    approveState: String? = null,
 ) {
     Layout(
         content = {
-            JackButton(denyText, onDeny, kind = ButtonKind.Deny)
+            JackButton(denyText, onDeny, kind = ButtonKind.Deny, enabled = denyEnabled)
             JackButton(
                 approveText,
                 onApprove,
+                Modifier.semantics { approveState?.let { stateDescription = it } },
                 kind = ButtonKind.Approve,
                 enabled = approveEnabled,
             )

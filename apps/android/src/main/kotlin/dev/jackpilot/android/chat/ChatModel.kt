@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.structuralEqualityPolicy
 import dev.jackpilot.android.R
+import dev.jackpilot.android.approval.ApprovalModel
 import dev.jackpilot.android.service.Answer
 import dev.jackpilot.android.ui.components.shown
 import dev.jackpilot.core.chat.ChatRow
@@ -60,6 +61,9 @@ internal class ChatModel(
 ) {
     var session by mutableStateOf<ChatSession?>(null)
         private set
+
+    /** What Jack asks, and the answers. */
+    val approval = ApprovalModel()
 
     /** What is being written. */
     var field by mutableStateOf("")
@@ -190,10 +194,12 @@ internal class ChatModel(
         isRevealed = false
         sheet = null
         new.onProblem = ::hear
+        approval.attach(new)
         session = new
     }
 
     fun close() {
+        approval.close()
         session?.onProblem = null
         session?.close()
     }

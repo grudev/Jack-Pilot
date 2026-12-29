@@ -1,12 +1,13 @@
 package dev.jackpilot.android.chat
 
+import dev.jackpilot.android.approval.RequestLine
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.chat.Ref
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.Prompt
 
 /** What the screen needs of [OpenSession], which says what each of these does. */
-interface ChatSession {
+interface ChatSession : RequestLine {
     val rows: List<ChatRow>
     val inTurn: Boolean
     val link: LinkState

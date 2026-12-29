@@ -175,18 +175,19 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
         if (read == null) return note(seq, ts, ChatRow.Kind.Unreadable)
         val message = (read as? Incoming.Known)?.message
         when (message) {
-            // The app has no words for the second one yet.
-            null, PilotMessage.ApprovalsLost -> note(seq, ts, ChatRow.Kind.Unknown)
+            null -> note(seq, ts, ChatRow.Kind.Unknown)
+            PilotMessage.ApprovalsLost -> note(seq, ts, ChatRow.Kind.ApprovalsLost)
             // Has its row already.
             is PilotMessage.Prompt -> Unit
             PilotMessage.TurnLost -> append(seq) { key ->
                 ChatRow.TurnLost(key, ts, waiting.map { it.second }, isMissing)
             }
-            is PilotMessage.SessionStarted -> note(
-                seq,
-                ts,
-                if (message.resumed) ChatRow.Kind.Resumed else ChatRow.Kind.Started,
-            )
+            is PilotMessage.SessionStarted -> {
+                val kind = if (message.resumed) ChatRow.Kind.Resumed else ChatRow.Kind.Started
+                note(seq, ts, kind)
+                // Absent means that nobody knows, so nothing is said.
+                if (message.approvals == false) note(seq, ts, ChatRow.Kind.CannotAsk)
+            }
             is PilotMessage.SessionStopped -> note(
                 seq,
                 ts,

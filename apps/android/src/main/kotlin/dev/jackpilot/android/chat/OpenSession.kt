@@ -3,6 +3,7 @@ package dev.jackpilot.android.chat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.jackpilot.android.approval.RequestNews
 import dev.jackpilot.core.chat.ChatLog
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.chat.Ref
@@ -18,6 +19,10 @@ import dev.jackpilot.core.session.SavedSession
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.SessionClient
 import dev.jackpilot.core.wire.AgentFrame
+import dev.jackpilot.core.wire.Decision
+import dev.jackpilot.core.wire.PendingRequest
+import dev.jackpilot.core.wire.PermissionRequest
+import dev.jackpilot.core.wire.QuestionRequest
 import dev.jackpilot.core.wire.WirePath
 import java.io.File
 import java.time.Duration
@@ -110,6 +115,7 @@ class OpenSession internal constructor(
     override val inTurn: Boolean get() = view.inTurn
     override val link: LinkState get() = view.link
     override var onProblem: ((ChatProblem) -> Unit)? = null
+    override var onRequest: ((RequestNews) -> Unit)? = null
 
     /** All that the Mac had when this connection began is in [rows]. */
     override val isCaughtUp: Boolean get() = view.isCaughtUp
@@ -156,6 +162,9 @@ class OpenSession internal constructor(
     private val earlier = mutableListOf<Prompt>()
     private val again = LinkedHashSet<String>()
     private val inHistory = HashSet<String>()
+
+    /** The requests that were open here. The history can have the ends of thousands of others. */
+    private val asked = HashSet<String>()
 
     /** What the core has just taken off its list, for the text of a refused one. */
     private var taken = emptyList<Prompt>()
@@ -237,6 +246,29 @@ class OpenSession internal constructor(
         it.sendPromptsNow()
     }
 
+    override fun answer(request: PermissionRequest, decision: Decision) =
+        reply(request) { it.answer(request, decision) }
+
+    override fun answer(request: QuestionRequest, answers: Map<String, List<String>>) =
+        reply(request) { it.answer(request, answers) }
+
+    override fun decline(request: QuestionRequest) = reply(request) { it.decline(request) }
+
+    private fun reply(request: PendingRequest, send: (SessionClient) -> Boolean) {
+        val notSent = RequestNews.NotSent(request.requestId)
+        if (isClosed) {
+            onRequest?.invoke(notSent)
+            return
+        }
+        scheduler.post {
+            // The core sends it now, or not at all.
+            val isSent = !isGone && client?.let(send) == true
+            if (!isSent) tell(notSent)
+        }
+    }
+
+    private fun tell(news: RequestNews) = main { if (!isClosed) onRequest?.invoke(news) }
+
     /**
      * Reads a part of a large text. [onRead] is not called once the screen is left. It gets nothing
      * once the connection is gone for good, because the texts are gone with it.
@@ -279,6 +311,7 @@ class OpenSession internal constructor(
                 needsResume = false,
             )
         }
+        onRequest?.invoke(RequestNews.Lost)
         scheduler.post(::drop)
     }
 
@@ -411,6 +444,7 @@ class OpenSession internal constructor(
             if (isGone) return
             if (log.add(item).isNotEmpty()) haveRowsChanged = true
             notePilot(item)
+            noteEnd(item)
             checkCaughtUp()
             tellRuns()
             publishSoon()
@@ -427,6 +461,15 @@ class OpenSession internal constructor(
                 }
                 "pilot_session_stopped" -> hasJack = false
             }
+        }
+
+        private fun noteEnd(item: HistoryItem) {
+            val (id, by) = when (val frame = (item as? HistoryItem.Message)?.frame) {
+                is AgentFrame.PermissionResolved -> frame.requestId to frame.by
+                is AgentFrame.QuestionResolved -> frame.requestId to frame.by
+                else -> return
+            }
+            if (asked.remove(id)) tell(RequestNews.Closed(id, by))
         }
 
         override fun onPrompts(waiting: List<Prompt>) {
@@ -460,8 +503,16 @@ class OpenSession internal constructor(
             publish()
         }
 
-        override fun onRequests(open: OpenRequests) = checkCaughtUp()
+        override fun onRequests(open: OpenRequests) {
+            if (isGone) return
+            checkCaughtUp()
+            open.requests.mapTo(asked) { it.requestId }
+            tell(RequestNews.Open(open))
+        }
 
-        override fun onReply(requestId: String?, result: ReplyResult) = Unit
+        override fun onReply(requestId: String?, result: ReplyResult) {
+            // Null is an interrupt, which this app doesn't send yet.
+            if (!isGone && requestId != null) tell(RequestNews.Reply(requestId, result))
+        }
     }
 }

@@ -29,6 +29,8 @@
     <string name="chat_resumed">Jack resumed</string>
     <string name="chat_stopped">The session was stopped</string>
     <string name="chat_stopped_by_itself">Jack stopped by itself</string>
+    <string name="chat_cannot_ask">This Jack can’t ask for approval, so it refuses by itself what would need a yes.</string>
+    <string name="chat_approvals_lost">Jack can’t ask for approval any more. Until it’s resumed, it refuses by itself what would need a yes.</string>
     <string name="chat_line_dropped">A message was too large and is left out (%1$s, %2$s).</string>
     <string name="chat_gap">Some messages are missing here: your Mac no longer has them.</string>
     <string name="chat_unreadable">A message that this app can’t read</string>

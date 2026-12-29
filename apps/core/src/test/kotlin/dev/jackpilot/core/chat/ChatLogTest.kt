@@ -129,7 +129,7 @@ class ChatLogTest {
         ),
         "pilot_message.session_started.json" to row(43, ts(43), Kind.Resumed),
         "pilot_message.session_started.no_approvals.json" to row(43, ts(43), Kind.Resumed),
-        "pilot_message.approvals_lost.json" to row(43, ts(43), Kind.Unknown),
+        "pilot_message.approvals_lost.json" to row(43, ts(43), Kind.ApprovalsLost),
         "pilot_message.session_stopped.json" to row(43, ts(43), Kind.Stopped),
         "pilot_message.turn_lost.json" to Becomes.Row(
             // It comes alone here, without the 42 messages before it.
@@ -285,6 +285,40 @@ class ChatLogTest {
         val pair = tool("Bash", """{"command":"${"x".repeat(198)}\ud83d\ude00"}""").detail
         assertEquals("x".repeat(198) + "\ud83d\ude00", pair)
         assertEquals("x\\u{202e}", tool("x\\u202e", "{}").verb)
+    }
+
+    @Test
+    fun chat_a_jack_without_approvals_is_a_row() {
+        fun started(more: String) =
+            Chat().frame("""{"type":"pilot_session_started","resumed":false$more}""").map { it.kind() }
+
+        assertEquals(listOf(Kind.Started, Kind.CannotAsk), started(""","approvals":false"""))
+        assertEquals(listOf<Kind>(Kind.Started), started(""","approvals":true"""))
+        // An older Mac doesn't say it, and then the app doesn't either.
+        assertEquals(listOf<Kind>(Kind.Started), started(""))
+
+        // After a resume it can be another Jack.
+        val chat = Chat()
+        chat.frame("""{"type":"pilot_session_started","resumed":false,"approvals":false}""")
+        chat.stopped()
+        chat.frame("""{"type":"pilot_session_started","resumed":true,"approvals":true}""")
+        assertEquals(
+            listOf(Kind.Started, Kind.CannotAsk, Kind.Stopped, Kind.Resumed),
+            chat.rows.map { it.kind() },
+        )
+        assertEquals(chat.rows.size, chat.rows.map { it.key }.distinct().size)
+    }
+
+    @Test
+    fun chat_lost_approvals_are_a_row() {
+        val chat = Chat()
+        chat.frame("""{"type":"pilot_session_started","resumed":false,"approvals":true}""")
+        chat.prompt("p-1")
+        chat.init()
+        val row = chat.frame("""{"type":"pilot_approvals_lost"}""").single()
+        assertEquals(Kind.ApprovalsLost, row.kind())
+        // Jack goes on with its turn.
+        assertTrue(chat.inTurn)
     }
 
     @Test

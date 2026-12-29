@@ -21,6 +21,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.jackpilot.android.R
+import dev.jackpilot.android.approval.ApprovalModel
+import dev.jackpilot.android.approval.said
 import dev.jackpilot.android.ui.components.ButtonKind
 import dev.jackpilot.android.ui.components.InputBar
 import dev.jackpilot.android.ui.components.JackButton
@@ -45,6 +47,7 @@ internal fun Writing(model: ChatModel) {
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        ApprovalBar(model.approval)
         ResumeBar(model)
         model.notice?.let {
             Card {
@@ -62,6 +65,23 @@ internal fun Writing(model: ChatModel) {
             onSend = model::send,
             placeholder = stringResource(R.string.chat_placeholder),
         )
+    }
+}
+
+/** What became of a request that is not on the sheet, and the way back to those that are open. */
+@Composable
+private fun ApprovalBar(model: ApprovalModel) {
+    model.notice?.takeIf { model.sheet == null }?.let {
+        Card {
+            Said(said(it.word))
+            JackButton(stringResource(R.string.approval_close), model::closeNotice)
+        }
+    }
+    if (model.showsBar) {
+        Card {
+            Said(stringResource(R.string.approval_waits))
+            JackButton(stringResource(R.string.approval_show), model::openAgain)
+        }
     }
 }
 

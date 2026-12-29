@@ -27,6 +27,12 @@ android {
         buildConfig = true
         compose = true
     }
+
+    lint {
+        // The app is in English only. The few Bulgarian labels in src/debug are for the gallery, but
+        // because of them lint wants every text in Bulgarian. Take this out with the first real translation.
+        disable += "MissingTranslation"
+    }
 }
 
 dependencies {

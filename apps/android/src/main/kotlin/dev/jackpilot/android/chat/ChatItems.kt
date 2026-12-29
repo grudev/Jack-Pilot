@@ -183,6 +183,8 @@ private fun noteOf(key: String, kind: ChatRow.Kind): ChatItem.Note {
         ChatRow.Kind.Resumed -> note(R.string.chat_resumed)
         ChatRow.Kind.Stopped -> note(R.string.chat_stopped)
         ChatRow.Kind.StoppedByItself -> note(R.string.chat_stopped_by_itself)
+        ChatRow.Kind.CannotAsk -> note(R.string.chat_cannot_ask)
+        ChatRow.Kind.ApprovalsLost -> note(R.string.chat_approvals_lost)
         is ChatRow.Kind.LineDropped ->
             note(R.string.chat_line_dropped, kind.bytes, shown(kind.why))
         is ChatRow.Kind.Gap, is ChatRow.Kind.WentBack -> note(R.string.chat_gap)

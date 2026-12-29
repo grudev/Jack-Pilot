@@ -1,6 +1,7 @@
 package dev.jackpilot.android.chat
 
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,12 +29,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import dev.jackpilot.android.R
+import dev.jackpilot.android.approval.ApprovalSheet
 import dev.jackpilot.android.service.Connection
 import dev.jackpilot.android.service.isTrying
 import dev.jackpilot.android.ui.components.ConnectionStatus
@@ -56,7 +57,7 @@ private const val AGAIN_MS = 500L
 
 @Composable
 internal fun ChatScreen(session: String, name: String, onBack: () -> Unit) {
-    val activity = LocalContext.current as ComponentActivity
+    val activity = LocalActivity.current as ComponentActivity
     val holder = remember(activity) { ViewModelProvider(activity)[ChatHolder::class.java] }
     val model = remember(holder, session) { holder.chat(session) }
     DisposableEffect(model) {
@@ -85,6 +86,8 @@ internal fun ChatScreen(session: String, name: String, onBack: () -> Unit) {
         }
     }
     DetailSheet(model)
+    // After the other one, so that it is above it.
+    if (!model.isRemoved) ApprovalSheet(model.approval)
 }
 
 private fun statusOf(state: LinkState): ConnectionStatus = when {

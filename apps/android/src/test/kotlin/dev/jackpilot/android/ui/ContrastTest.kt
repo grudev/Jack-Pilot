@@ -56,6 +56,7 @@ class ContrastTest {
         check("step in a tool row", ColorPair(JackColors.Machine, JackColors.ToolRow))
         check("done in a tool row", ColorPair(JackColors.Safe, JackColors.ToolRow))
         check("refused in a tool row", ColorPair(JackColors.Refused, JackColors.ToolRow))
+        check("a sign of ours in a command", ColorPair(JackColors.Machine, JackColors.Code))
         check("the Mac's key", ColorPair(JackColors.Machine, JackColors.Row))
         check("the phone's key", ColorPair(JackColors.You, JackColors.Row))
         check("a matching key", ColorPair(JackColors.Safe, JackColors.Row))
