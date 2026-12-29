@@ -16,7 +16,7 @@ Explain to the user what is missing on this Mac for Jack Pilot, which lets a pai
 
 Run `jack-pilot doctor --json`
 
-It only reads. If that does not work:
+It changes nothing. If push is set up, it also sends one message to a random topic on the user's own ntfy server, to try the server and the token. If the command does not work:
 
 - **The command is not found:** Jack Pilot is not installed, or its folder is not in the PATH of this session. This plugin does not bring the program. The user installs it from the source, in a terminal, in the folder of their clone of https://github.com/grudev/Jack-Pilot, with `cargo install --locked --path crates/daemon`. It needs Rust, and the README there has the details. Then they start Jack again and use `/jack-pilot:setup` once more. Stop here.
 - **You may not run it, or it fails:** say so, with the error. Ask the user to look at `jack-pilot doctor` in a terminal. Stop here.
@@ -38,6 +38,7 @@ What each `id` is about:
 | `model_settings` | Whether the daemon has the settings with which Jack finds its model. A daemon that starts at login does not get them from a terminal. Name the variables, never a value |
 | `key` | The key by which a phone knows this Mac. The daemon makes it at its first start |
 | `projects` | The folders in which a phone may start sessions, and whether Jack trusts them |
+| `push` | Whether the user's own ntfy server takes messages, through which a phone also hears of events while the app is not connected. It is optional, and this does not try a phone |
 | `daemon` | Whether the part of Jack Pilot runs that owns the sessions and that the phone connects to |
 | `listening` | The addresses at which a phone can reach this Mac |
 | `devices` | Whether a phone or another device is paired |
@@ -56,7 +57,7 @@ Name one, the first of these that fits:
 2. `key` needs attention, and its `next` is about the rights of a file or a folder: that `next`. The same if `devices` needs attention because its list is damaged or open to others.
 3. One of `model_settings`, `key`, `projects`, `daemon`, `listening` or `devices` needs attention: the user runs `jack-pilot setup` in a terminal, in a normal window and not in Jack. It explains each step, asks before each change, and can be stopped and run again. JACK_BASE_URL and JACK_MODEL have to be set in that terminal, unless `model_settings` says that there is a file with them already.
 4. One of `vpn`, `remote_login` or `sleep` needs attention: Jack Pilot works in the same network without them. If the user wants to reach this Mac when they are away, the user runs `jack-pilot setup` in a terminal.
-5. Anything else needs attention, such as `filevault`: the `next` of the first one.
+5. Anything else needs attention, such as `push` or `filevault`: the `next` of the first one.
 6. Nothing needs attention: nothing is left to do.
 
 If the user asks why you do not do it yourself: the setup shows a pairing code and changes settings of this Mac, so it needs a person at a terminal, and it refuses to run from Jack.

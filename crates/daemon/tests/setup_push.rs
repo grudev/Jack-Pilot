@@ -118,7 +118,7 @@ fn setup_push_is_optional_and_a_no_changes_nothing() {
         assert_eq!(run(&mac, answers), Ended::Well);
         assert_eq!(files(&mac), BTreeMap::new(), "{answers:?}");
         mac.says(&["everything else works without it", "Push: skipped."]);
-        assert!(!mac.said().contains("The app asks about push"));
+        assert!(!mac.said().contains("Once the app is connected to this Mac"));
     }
     assert_eq!(ntfy.connections(), 0);
 
@@ -164,7 +164,7 @@ fn setup_push_writes_address_and_token_apart() {
         &format!("point after the write of {folder}/push-token"),
         "point after the change of config.json",
         "Done and checked.",
-        "The app asks about push the next time that it connects",
+        "Once the app is connected to this Mac",
         "Push: changed",
     ]);
 
@@ -172,7 +172,7 @@ fn setup_push_writes_address_and_token_apart() {
     let done = files(&mac);
     assert_eq!(run(&mac, &[]), Ended::Well);
     mac.says(&["Already right: the ntfy server in config.json just took a message"]);
-    assert!(!mac.said().contains("The app asks about push"));
+    assert!(!mac.said().contains("Once the app is connected to this Mac"));
     assert_eq!(files(&mac), done);
 
     let requests = ntfy.requests();

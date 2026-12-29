@@ -1,6 +1,6 @@
 ---
 name: help
-description: Answers questions about Jack Pilot, the program that lets a paired phone follow and steer the Jack sessions on a Mac. Use it when the user asks how to pair a phone, what to do about a lost phone, what the phone may do, when it gets a notification, why the phone can't reach the Mac, why Jack can't start in a session from the phone, or how to undo the setup.
+description: Answers questions about Jack Pilot, the program that lets a paired phone follow and steer the Jack sessions on a Mac. Use it when the user asks how to pair a phone, what to do about a lost phone, what the phone may do, when it gets a notification, what push is and what it needs, why the phone can't reach the Mac, why Jack can't start in a session from the phone, or how to undo the setup.
 ---
 
 # Help with Jack Pilot
@@ -30,7 +30,7 @@ The code works once, for 5 minutes. Nobody else may see it. A device that was pa
 1. The user runs `jack-pilot devices` in a terminal, which lists the paired devices with their names and fingerprints.
 2. The user runs `jack-pilot revoke <name>` in a terminal. That device is not trusted any more, and its connections close at once. It also works while the daemon does not run. If two devices have the same name, the fingerprint names one.
 
-Another paired phone can do it too, under "Devices" in the app. The sessions go on. If the phone also had access to a VPN, its administrator has to take that away. Any paired device can remove any other one, so a stolen phone could do that too: it is best to be quick, and to do it at the Mac.
+Another paired phone can do it too, under "Devices" in the app. The sessions go on. If the phone also had access to a VPN, its administrator has to take that away. If it had push, its account on the user's ntfy server should be switched off too. Any paired device can remove any other one, so a stolen phone could do that too: it is best to be quick, and to do it at the Mac.
 
 ## A new device that the user does not know
 
@@ -47,7 +47,7 @@ It can't choose folders, pair a device or change the setup. And today:
 - **Interrupting Jack in the middle of its work** needs such a Jack too. Then the app has Stop in the chat, and `jack-pilot-client` has Ctrl-C in its chat and the command `interrupt`. With any Jack, the phone can stop the whole session.
 - **A stop can have no effect.** The Jack that this was tried with doesn't stop a turn that it began by itself, which can happen when a command in the background has ended. It may also refuse a stop for a moment right after a prompt, and another one works then. The app and `jack-pilot-client` say that the stop had no effect. A request that was open is denied then, unless somebody has answered it, and Jack may ask again. Stopping the session ends the turn, but a command that runs may go on: the steps to end it are below.
 - **An approved command can outlast both.** Jack can move one that has run for about 15 seconds to the background, and there it goes on, also after an interrupt. Stopping the session doesn't end a running command either: it goes on until it ends by itself, or until the user ends it with the steps below.
-- Approvals, answers, Stop and notifications in the app have not been tried on a real phone yet.
+- Approvals, answers, Stop, notifications and push have not been tried on a real phone yet.
 
 Jack does change files in the folder of the session without asking, and MCP tools run without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.jack` and `.git`, and it keeps these tools out of Jack Pilot's own folder. It refuses before Jack asks anybody, so no answer lifts that.
 
@@ -59,10 +59,30 @@ The app tells the user when Jack is done or hit a problem, with any Jack. That J
 
 If none comes:
 
-- The app is only connected while it is open on the screen, or while a session is active that this phone started, resumed or opened. There is no push yet. What it missed, it tells when it connects again, as far as the Mac still has it.
+- The app is only connected while it is open on the screen, or while a session is active that this phone started, resumed or opened. Without push, the user hears nothing until it connects again. Then it tells what it missed, as far as the Mac still has it.
+- With push, Android may stop the ntfy app, unless its battery setting is "Unrestricted". Push brings only the notifications about a session, not the one about a new device.
 - Android may cut the connection while the phone sleeps, unless the app is allowed to stay connected. The app asks for that.
 - Notifications may be off for the app in Android's settings, or the session may be muted in its menu on the home screen.
 - There is none for a session whose chat is on the screen, and none for a turn or a session that somebody stopped.
+
+## Push
+
+Push is optional, and everything else works without it. With it, the phone also hears while the app is not connected that Jack is done or hit a problem. That Jack has a question comes only with a Jack that has `--bridge-fd`. Nobody has tried push with a real phone yet.
+
+It needs:
+
+- An ntfy server of the user's own, such as `https://ntfy.example.internal`, that the Mac and the phone can both reach. The public ntfy server is refused. Anonymous write access is not needed.
+- An account there for the Mac, with an access token. It only has to write to topics that begin with `up`.
+- An account there for the phone, with a name and a password. It only has to read these topics.
+- The ntfy app from F-Droid on the phone.
+
+On the Mac, the user runs `jack-pilot setup` in a terminal, which has a step for push and asks for the address and the token. Never ask for the token here. After that, once the app is connected, the menu on its home screen has "Push", which leads through the steps on the phone up to "Switch on".
+
+The Mac encrypts each event for the phone. The ntfy server can read neither the name of the session nor what happened. It still sees that something was sent, when, and to which topic. A push decides nothing: it answers no question and starts nothing on the Mac. It can be late or missing, and the app catches up when it connects again.
+
+`jack-pilot doctor` tries the server and the token with one message to a random topic. It does not try whether a phone gets a push.
+
+A version of Jack Pilot from before push can't read `config.json` once push is set up, nor `devices.json` once a phone has switched push on. Before the user installs such a version, they tap "Switch off" under "Push" in the app of each such phone, while it is connected. Then they delete the part `push` from `config.json` in `~/.jack-pilot`.
 
 ## What trust means
 
@@ -93,7 +113,8 @@ Go through these in order:
 
 The user runs `jack-pilot setup --undo` in a terminal. It takes back what the setup changed, the newest first, and can be stopped and run again.
 
-- Paired devices stay trusted: they can connect as soon as a daemon runs. The undo says so on the way, and only for those that the setup itself paired. `jack-pilot devices` lists all of them.
+- Paired devices stay trusted: they can connect as soon as a daemon runs. The undo says so on the way, and only for those that the setup itself paired. `jack-pilot devices` lists all of them. If a phone has switched push on, its address for push stays with it in `devices.json`. Without a push server, nothing is sent there.
+- Of push, the undo takes the address of the ntfy server out of `config.json`, or puts back the one from before the setup. It asks before it deletes the access token. A token from before the setup was not kept and can't come back.
 - The key of the Mac, the logs, `config.json` and `events.json` stay in `~/.jack-pilot`. `events.json` has the names of sessions. The undo says so when it removes the daemon, and shows how to delete them.
 - So its last line can say that nothing is left to undo, although a phone is still paired.
 - At the end it lists what else is left, for example a change that the user chose to keep, or files of a change to SSH that never began. If it shows a command that deletes such files, that command is for right then and not to be kept.

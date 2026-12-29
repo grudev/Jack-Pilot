@@ -264,9 +264,9 @@ impl Step for PushServer {
     }
 
     fn explain(&self) -> String {
-        "With push, your phone also hears that Jack has a question, is done or has a problem while the app is not \
-         connected. It needs an ntfy server of your own and the ntfy app on the phone, and everything else works \
-         without it."
+        "With push, your phone also hears while the app is not connected that Jack is done or has a problem, and \
+         that Jack has a question if your Jack has the option `--bridge-fd`. It needs an ntfy server of your own \
+         and the ntfy app on the phone, and everything else works without it."
             .into()
     }
 
@@ -443,7 +443,8 @@ impl Step for PushServer {
         if self.changed && !undoing {
             tell(
                 place,
-                "\nThe app asks about push the next time that it connects to this Mac.",
+                "\nOnce the app is connected to this Mac, the menu on its home screen has \"Push\", with the \
+                 steps on the phone.",
             )?;
         }
         Ok(LastLook::default())
