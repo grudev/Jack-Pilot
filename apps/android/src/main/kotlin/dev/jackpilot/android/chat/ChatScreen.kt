@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -36,14 +38,13 @@ import androidx.lifecycle.ViewModelProvider
 import dev.jackpilot.android.R
 import dev.jackpilot.android.approval.ApprovalSheet
 import dev.jackpilot.android.service.Connection
-import dev.jackpilot.android.service.isTrying
-import dev.jackpilot.android.ui.components.ConnectionStatus
+import dev.jackpilot.android.ui.components.ConnectionBanner
 import dev.jackpilot.android.ui.components.JackButton
 import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.components.shown
+import dev.jackpilot.android.ui.components.statusOf
 import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackType
-import dev.jackpilot.core.session.LinkState
 import kotlinx.coroutines.delay
 
 /** Past the end of any row: the list stops at its own end. */
@@ -56,7 +57,12 @@ private const val LONGEST_LOADING_MS = 2_000L
 private const val AGAIN_MS = 500L
 
 @Composable
-internal fun ChatScreen(session: String, name: String, onBack: () -> Unit) {
+internal fun ChatScreen(
+    session: String,
+    name: String,
+    onAddress: () -> Unit,
+    onBack: () -> Unit,
+) {
     val activity = LocalActivity.current as ComponentActivity
     val holder = remember(activity) { ViewModelProvider(activity)[ChatHolder::class.java] }
     val model = remember(holder, session) { holder.chat(session) }
@@ -77,23 +83,26 @@ internal fun ChatScreen(session: String, name: String, onBack: () -> Unit) {
             .background(JackColors.Screen),
     ) {
         val title = shown(name).ifEmpty { stringResource(R.string.chat_title) }
-        JackTopBar(title, statusOf(link ?: connection), onBack = onBack)
+        val state = link ?: connection
+        JackTopBar(title, statusOf(state), onBack = onBack)
         if (model.isRemoved) {
             Removed(onBack)
         } else {
-            History(model, Modifier.weight(1f))
+            // Together they get what the field leaves, so the banner never pushes it out of view.
+            Column(Modifier.weight(1f)) {
+                Connection.causeOf(state)?.let {
+                    Box(Modifier.verticalScroll(rememberScrollState())) {
+                        ConnectionBanner(it, Modifier.padding(listPadding()), onAddress)
+                    }
+                }
+                History(model, Modifier.weight(1f))
+            }
             Writing(model)
         }
     }
     DetailSheet(model)
     // After the other one, so that it is above it.
     if (!model.isRemoved) ApprovalSheet(model.approval)
-}
-
-private fun statusOf(state: LinkState): ConnectionStatus = when {
-    state == LinkState.Live -> ConnectionStatus.Connected
-    state.isTrying -> ConnectionStatus.Connecting
-    else -> ConnectionStatus.Offline
 }
 
 /** As wide as the top bar's own padding, and clear of what is at the sides of the screen. */

@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -11,6 +12,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -33,9 +36,15 @@ import dev.jackpilot.android.ui.theme.JackType
 
 private const val MAX_LINES = 6
 
+/** [Asking] from a tap on [Stop] until its answer comes. */
+enum class StopButton { Stop, Asking }
+
 /**
  * Grows with the text up to a few lines, then scrolls. With [enabled] off nothing can be typed
  * or sent, so [placeholder] should say why.
+ *
+ * @param stop null if there is nothing to stop. It stands in place of the send button, or beside it
+ * when there is something to send.
  */
 @Composable
 fun InputBar(
@@ -45,6 +54,8 @@ fun InputBar(
     placeholder: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    stop: StopButton? = null,
+    onStop: () -> Unit = {},
 ) {
     Row(
         modifier = modifier
@@ -78,7 +89,33 @@ fun InputBar(
                 }
             },
         )
-        SendButton(onSend, enabled = enabled && value.isNotBlank())
+        if (stop != null) StopTurn(stop, onStop)
+        if (stop == null || value.isNotBlank()) {
+            SendButton(onSend, enabled = enabled && value.isNotBlank())
+        }
+    }
+}
+
+@Composable
+private fun StopTurn(stop: StopButton, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = JackSizes.TouchTarget),
+        enabled = stop == StopButton.Stop,
+        shape = CircleShape,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = JackPairs.Deny.container,
+            contentColor = JackPairs.Deny.content,
+            disabledContainerColor = JackPairs.Disabled.container,
+            disabledContentColor = JackPairs.Disabled.content,
+        ),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        val text = when (stop) {
+            StopButton.Stop -> R.string.chat_stop
+            StopButton.Asking -> R.string.chat_stopping
+        }
+        Text(stringResource(text), style = JackType.BodyStrong)
     }
 }
 
@@ -108,6 +145,8 @@ private fun InputBarPreview() {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             InputBar("", {}, {}, "Message Jack")
             InputBar("Fix the flaky login test", {}, {}, "Message Jack")
+            InputBar("", {}, {}, "Message Jack", stop = StopButton.Stop)
+            InputBar("And the logout", {}, {}, "Message Jack", stop = StopButton.Asking)
             InputBar("", {}, {}, "Offline. You can write when you’re back.", enabled = false)
         }
     }

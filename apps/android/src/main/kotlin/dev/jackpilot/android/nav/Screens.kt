@@ -14,8 +14,10 @@ import androidx.compose.runtime.setValue
 import dev.jackpilot.android.audit.AuditScreen
 import dev.jackpilot.android.chat.ChatScreen
 import dev.jackpilot.android.devices.DevicesScreen
+import dev.jackpilot.android.home.AddressModel
 import dev.jackpilot.android.home.HomeModel
 import dev.jackpilot.android.home.HomeScreen
+import dev.jackpilot.android.service.Connection
 import dev.jackpilot.core.session.LinkState
 
 internal sealed interface Screen {
@@ -96,6 +98,7 @@ internal class Navigator(stack: List<Screen> = listOf(Screen.Home)) {
 internal fun Screens(
     navigator: Navigator,
     home: HomeModel,
+    address: AddressModel,
     connection: LinkState,
     @StringRes refused: Int?,
 ) {
@@ -115,12 +118,14 @@ internal fun Screens(
             Screen.Home -> HomeScreen(
                 home,
                 connection,
+                Connection.causeOf(connection),
                 onChat = { navigator.open(Screen.Chat(it.session, it.name)) },
                 onDevices = { navigator.open(Screen.Devices) },
                 onAudit = { navigator.open(Screen.Audit) },
+                onAddress = address::open,
                 refused = refused,
             )
-            is Screen.Chat -> ChatScreen(screen.session, screen.name, navigator::back)
+            is Screen.Chat -> ChatScreen(screen.session, screen.name, address::open, navigator::back)
             Screen.Devices -> DevicesScreen(navigator::back)
             Screen.Audit -> AuditScreen(navigator::back)
         }

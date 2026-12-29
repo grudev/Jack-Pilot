@@ -55,6 +55,17 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
     /** Whether Jack works on something now. */
     val inTurn: Boolean get() = told ?: (!hasEnded && answered < prompts)
 
+    /**
+     * Whether a turn of this Jack can be interrupted. Null if it is not known: the Mac didn't say, or
+     * a part of the history is missing.
+     */
+    var canInterrupt: Boolean? = null
+        private set
+
+    /** Grows with each end of a turn, and when Jack ends. */
+    var turnsEnded = 0L
+        private set
+
     /** Takes the Mac's word, for when a part of the history is missing. */
     fun setInTurn(value: Boolean) {
         told = value
@@ -73,14 +84,17 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
             is HistoryItem.Unknown -> note(seq, null, ChatRow.Kind.Unknown)
             is HistoryItem.Unreadable -> {
                 isMissing = true
+                canInterrupt = null
                 note(seq, null, ChatRow.Kind.Unreadable)
             }
             is HistoryItem.Gap -> {
                 isMissing = true
+                canInterrupt = null
                 note(seq, null, ChatRow.Kind.Gap(item.first, item.last))
             }
             is HistoryItem.WentBack -> {
                 isMissing = true
+                canInterrupt = null
                 note(seq, null, ChatRow.Kind.WentBack(item.lastSeen))
             }
         }
@@ -144,12 +158,15 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
     }
 
     private fun onResult() {
+        // One without a new `init` is about work in the background, and ends no turn.
+        if (begun > answered) turnsEnded++
         answered = begun
         while (waiting.firstOrNull()?.let { it.first < answered } == true) waiting.removeFirst()
         if (told != null) told = false
     }
 
     private fun onEnd() {
+        turnsEnded++
         hasEnded = true
         if (told != null) told = false
     }
@@ -176,7 +193,10 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
         val message = (read as? Incoming.Known)?.message
         when (message) {
             null -> note(seq, ts, ChatRow.Kind.Unknown)
-            PilotMessage.ApprovalsLost -> note(seq, ts, ChatRow.Kind.ApprovalsLost)
+            PilotMessage.ApprovalsLost -> {
+                canInterrupt = false
+                note(seq, ts, ChatRow.Kind.ApprovalsLost)
+            }
             // Has its row already.
             is PilotMessage.Prompt -> Unit
             PilotMessage.TurnLost -> append(seq) { key ->
@@ -185,6 +205,7 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
             is PilotMessage.SessionStarted -> {
                 val kind = if (message.resumed) ChatRow.Kind.Resumed else ChatRow.Kind.Started
                 note(seq, ts, kind)
+                canInterrupt = message.approvals
                 // Absent means that nobody knows, so nothing is said.
                 if (message.approvals == false) note(seq, ts, ChatRow.Kind.CannotAsk)
             }
@@ -208,6 +229,7 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
         isMissing = false
         hasEnded = false
         told = null
+        canInterrupt = null
     }
 
     private fun onPrompt(seq: Long, ts: Long, author: String?, read: Incoming<PilotMessage>?) {
@@ -312,6 +334,10 @@ class ChatLog(private val store: TextStore, private val myName: String? = null) 
     }
 
     private fun onTurnResult(seq: Long, ts: Long, msg: JsonObject) {
+        // Jack calls this an error too, but somebody wanted it.
+        if (textOrNull(msg["stop_reason"]) == "interrupted") {
+            return note(seq, ts, ChatRow.Kind.Interrupted)
+        }
         when (booleanOrNull(msg["is_error"])) {
             // Its text is the last one that Jack wrote.
             false -> Unit

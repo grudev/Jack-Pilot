@@ -2,7 +2,7 @@
 <!-- For the gallery only: checks the components with Cyrillic labels. -->
 <resources>
     <string name="status_connected">Свързан</string>
-    <string name="status_connecting">Свързване</string>
+    <string name="status_reconnecting">Повторно свързване</string>
     <string name="status_offline">Няма връзка</string>
     <string name="sender_you">Вие</string>
     <string name="sender_jack">Jack</string>

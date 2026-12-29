@@ -37,14 +37,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.jackpilot.android.R
-import dev.jackpilot.android.home.whyOff
+import dev.jackpilot.android.net.Cause
 import dev.jackpilot.android.service.Answer
 import dev.jackpilot.android.service.Connection
 import dev.jackpilot.android.ui.components.CodeBlock
+import dev.jackpilot.android.ui.components.ConnectionBanner
 import dev.jackpilot.android.ui.components.JackButton
 import dev.jackpilot.android.ui.components.JackSheet
 import dev.jackpilot.android.ui.components.JackTopBar
-import dev.jackpilot.android.ui.components.OfflineBanner
+import dev.jackpilot.android.ui.components.statusOf
 import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackPairs
 import dev.jackpilot.android.ui.theme.JackPilotTheme
@@ -63,25 +64,30 @@ private const val SHEET_SHARE = 0.5f
 internal fun AuditScreen(onBack: () -> Unit) {
     // Gone with the screen, and with it all of the log that was read.
     val model = remember { AuditModel(Connection::request) }
-    AuditScreen(model, Connection.state, onBack)
+    AuditScreen(model, Connection.state, Connection.cause, onBack)
 }
 
 @Composable
-private fun AuditScreen(model: AuditModel, connection: LinkState, onBack: () -> Unit) {
+private fun AuditScreen(
+    model: AuditModel,
+    connection: LinkState,
+    cause: Cause?,
+    onBack: () -> Unit,
+) {
     LaunchedEffect(model, connection) { model.connection(connection) }
     Column(
         Modifier
             .fillMaxSize()
             .background(JackColors.Screen),
     ) {
-        JackTopBar(stringResource(R.string.audit_title), status = null, onBack = onBack)
-        Entries(model, connection)
+        JackTopBar(stringResource(R.string.audit_title), statusOf(connection), onBack = onBack)
+        Entries(model, cause)
     }
     EntrySheet(model)
 }
 
 @Composable
-private fun Entries(model: AuditModel, connection: LinkState) {
+private fun Entries(model: AuditModel, cause: Cause?) {
     val list = rememberLazyListState()
     Watch(model, list)
     val rows = model.rows
@@ -96,7 +102,7 @@ private fun Entries(model: AuditModel, connection: LinkState) {
             .asPaddingValues(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        whyOff(connection)?.let { item { OfflineBanner(stringResource(it)) } }
+        cause?.let { item { ConnectionBanner(it) } }
         if (model.isAnotherLog) item { Notice(stringResource(R.string.audit_another_log)) }
         if (rows != null && !model.hasNewer) {
             item {
@@ -275,5 +281,5 @@ private fun AuditScreenPreview() {
         }
     })
     model.connection(LinkState.Live)
-    JackPilotTheme { AuditScreen(model, LinkState.Live) {} }
+    JackPilotTheme { AuditScreen(model, LinkState.Live, null) {} }
 }

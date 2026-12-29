@@ -35,6 +35,7 @@
     <string name="chat_gap">Some messages are missing here: your Mac no longer has them.</string>
     <string name="chat_unreadable">A message that this app can’t read</string>
     <string name="chat_unknown">A message that this app doesn’t know</string>
+    <string name="chat_interrupted">This turn was interrupted</string>
     <string name="chat_turn_failed">Jack ended with an error: %1$s</string>
     <string name="chat_asked_question">Jack asked: %1$s</string>
     <string name="chat_asked_tool">Jack asked to use %1$s</string>
@@ -66,6 +67,13 @@
     <string name="chat_not_withdrawn">Your Mac may have it already, so it stays here until your Mac answers.</string>
     <string name="chat_may_still_run">Your Mac may have it already.</string>
     <string name="chat_not_sent_again">It couldn’t be sent again.</string>
+
+    <string name="chat_stop">Stop</string>
+    <string name="chat_stopping">Asking…</string>
+    <string name="chat_stop_taken">Your Mac took it. The turn is over once Jack says so here. A command that has run for a while may go on in the background.</string>
+    <string name="chat_cannot_interrupt">This Jack can’t be interrupted.</string>
+    <string name="chat_stop_refused">Your Mac couldn’t pass on the stop: %1$s</string>
+    <string name="chat_stop_unclear">The connection broke. Jack may have been told to stop all the same.</string>
 
     <string name="chat_not_running">Jack isn’t running in this session.</string>
     <string name="chat_resume_refused">Your Mac couldn’t resume it: %1$s</string>

@@ -39,15 +39,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.service.Connection
-import dev.jackpilot.android.service.isTrying
 import dev.jackpilot.android.ui.components.ButtonKind
-import dev.jackpilot.android.ui.components.ConnectionStatus
 import dev.jackpilot.android.ui.components.JackButton
 import dev.jackpilot.android.ui.components.JackTopBar
 import dev.jackpilot.android.ui.components.KeyDisplay
 import dev.jackpilot.android.ui.components.KeyOwner
 import dev.jackpilot.android.ui.components.OfflineBanner
 import dev.jackpilot.android.ui.components.ShortKey
+import dev.jackpilot.android.ui.components.statusOf
 import dev.jackpilot.android.ui.theme.JackColors
 import dev.jackpilot.android.ui.theme.JackType
 import dev.jackpilot.core.session.LinkState
@@ -107,12 +106,6 @@ fun ConnectScreen(model: ConnectModel) {
             Note(model.keyPlace)
         }
     }
-}
-
-private fun statusOf(state: LinkState): ConnectionStatus = when {
-    state == LinkState.Live -> ConnectionStatus.Connected
-    state.isTrying -> ConnectionStatus.Connecting
-    else -> ConnectionStatus.Offline
 }
 
 @Composable

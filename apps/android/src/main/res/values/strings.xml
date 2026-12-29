@@ -3,7 +3,7 @@
     <string name="app_name" translatable="false">Jack Pilot</string>
 
     <string name="status_connected">Connected</string>
-    <string name="status_connecting">Connecting</string>
+    <string name="status_reconnecting">Reconnecting</string>
     <string name="status_offline">Offline</string>
     <string name="sender_you">You</string>
     <string name="sender_jack">Jack</string>

@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -27,9 +28,15 @@ import dev.jackpilot.android.ui.theme.JackShapes
 import dev.jackpilot.android.ui.theme.JackType
 import dev.jackpilot.android.ui.theme.LocalJackMotion
 
-/** Says that the connection is lost, and what the app does about it. */
+/** Says that the connection is lost, and why. The button with [action] is there if it does something. */
 @Composable
-fun OfflineBanner(text: String, modifier: Modifier = Modifier, visible: Boolean = true) {
+fun OfflineBanner(
+    text: String,
+    modifier: Modifier = Modifier,
+    visible: Boolean = true,
+    action: String = "",
+    onAction: (() -> Unit)? = null,
+) {
     val motion = LocalJackMotion.current
     AnimatedVisibility(
         visible = visible,
@@ -51,12 +58,10 @@ fun OfflineBanner(text: String, modifier: Modifier = Modifier, visible: Boolean 
                 stringResource(R.string.status_offline),
                 JackPairs.Offline.content,
             )
-            Text(
-                text = text,
-                modifier = Modifier.weight(1f),
-                color = JackPairs.Offline.content,
-                style = JackType.Body,
-            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(text, color = JackPairs.Offline.content, style = JackType.Body)
+                if (onAction != null) JackButton(action, onAction)
+            }
         }
     }
 }

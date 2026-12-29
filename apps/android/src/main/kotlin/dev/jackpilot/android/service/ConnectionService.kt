@@ -17,13 +17,17 @@ import dev.jackpilot.android.BuildConfig
 import dev.jackpilot.android.chat.OpenSession
 import dev.jackpilot.android.chat.SavedPrompts
 import dev.jackpilot.android.net.DaemonClient
+import dev.jackpilot.android.net.NetworkWatch
 import dev.jackpilot.android.net.PhoneIdentity
 import dev.jackpilot.android.net.PhoneKeyStore
+import dev.jackpilot.core.session.AddressBook
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.Scheduler
+import dev.jackpilot.core.session.TriedAddress
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.WirePath
 import java.io.File
+import java.net.InetAddress
 import java.time.Duration
 import kotlin.concurrent.thread
 
@@ -65,6 +69,7 @@ class ConnectionService : Service() {
         Connection.service = this
         network = connectivity.activeNetwork
         connectivity.registerDefaultNetworkCallback(networks, main)
+        connectivity.registerNetworkCallback(NetworkWatch.REQUEST, watch, main)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -119,6 +124,8 @@ class ConnectionService : Service() {
 
     override fun onDestroy() {
         connectivity.unregisterNetworkCallback(networks)
+        connectivity.unregisterNetworkCallback(watch)
+        Connection.networks = null
         Connection.service = null
         Connection.hasNewSession = false
         life.close()
@@ -151,6 +158,11 @@ class ConnectionService : Service() {
             settle()
             onAnswer(answer)
         }
+    }
+
+    fun tryAddress(address: InetAddress, onResult: (TriedAddress) -> Unit) {
+        val link = link
+        if (link == null) onResult(TriedAddress.NotTried) else link.tryAddress(address, onResult)
     }
 
     /** After what can change which sessions are active, or whether a test holds the connection. */
@@ -253,6 +265,7 @@ class ConnectionService : Service() {
     fun connect(): Boolean {
         val saved = saved() ?: return false
         sessions.belongTo(saved.daemon)
+        Connection.addresses = saved.addresses.all
         life.pingInterval = saved.pingInterval
         life.connecting()
         notifications.hideGivenUp()
@@ -344,12 +357,19 @@ class ConnectionService : Service() {
             settle()
         }
 
+        override fun onAddresses(addresses: AddressBook) {
+            Connection.addresses = addresses.all
+        }
+
         override fun onWrongKey() = tell(ServiceEvent.WrongKey)
 
         override fun onTrying(isTrying: Boolean) {
             if (isTrying) stayAwake() else if (awake.isHeld) awake.release()
         }
     }
+
+    /** Only to say why there is no connection. The one below decides when to connect. */
+    private val watch = NetworkWatch { Connection.networks = it }
 
     private val networks = object : ConnectivityManager.NetworkCallback() {
         // Also called once right after registering, with the network that is already there.

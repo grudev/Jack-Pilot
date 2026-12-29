@@ -100,6 +100,9 @@ sealed interface ChatRow {
         data object Unreadable : Kind
         data object Unknown : Kind
 
+        /** A person stopped the turn, on this device or another one. */
+        data object Interrupted : Kind
+
         /** A turn ended with an error. [text] is what Jack says about it. */
         data class TurnFailed(val text: String, val rest: Ref?) : Kind
 

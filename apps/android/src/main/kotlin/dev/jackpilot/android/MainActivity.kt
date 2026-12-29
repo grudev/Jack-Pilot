@@ -11,6 +11,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.jackpilot.android.home.AddressModel
+import dev.jackpilot.android.home.AddressSheet
 import dev.jackpilot.android.home.HomeModel
 import dev.jackpilot.android.home.QuestionSheet
 import dev.jackpilot.android.home.Questions
@@ -30,6 +32,9 @@ class MainActivity : ComponentActivity() {
     private val home by viewModels<HomeModel> {
         viewModelFactory { initializer { HomeModel(Connection::request) } }
     }
+    private val address by viewModels<AddressModel> {
+        viewModelFactory { initializer { AddressModel(attempt = Connection::tryAddress) } }
+    }
     private val questions by viewModels<Questions> {
         viewModelFactory { initializer { Questions.of(application) } }
     }
@@ -46,13 +51,15 @@ class MainActivity : ComponentActivity() {
                 val navigator = rememberSaveable(saver = Navigator.Saver) { Navigator() }
                 val state = pairing.stateWith(Connection.state)
                 if (state == null) {
-                    Screens(navigator, home, Connection.state, questions.refused)
+                    Screens(navigator, home, address, Connection.state, questions.refused)
+                    AddressSheet(address, Connection.state)
                     QuestionSheet(questions, Connection.hasNewSession)
                 } else {
                     // What was open belongs to a Mac that this phone may not have any more.
                     LaunchedEffect(Unit) {
                         navigator.reset()
                         home.forget()
+                        address.done()
                     }
                     PairingScreens(pairing, state)
                 }

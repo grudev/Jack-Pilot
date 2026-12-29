@@ -11,6 +11,7 @@ import dev.jackpilot.core.session.MacClient
 import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.Transport
+import dev.jackpilot.core.session.TriedAddress
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlResult
 import java.io.File
@@ -51,6 +52,9 @@ internal class MacLink(
 
         /** What the open chat hears: whether Jack runs in its session. */
         fun onRuns(session: String, runs: Boolean) = Unit
+
+        /** Where the Mac may be is another list now. It is stored already. */
+        fun onAddresses(addresses: AddressBook) = Unit
     }
 
     /** What is still on its way to the main thread then belongs to an older connection. */
@@ -71,6 +75,9 @@ internal class MacLink(
 
     /** Who waits for each request. Only on the thread of the [scheduler]. */
     private val waiting = mutableMapOf<Long, (Answer) -> Unit>()
+
+    /** Who waits for what becomes of a typed address. Only on the thread of the [scheduler]. */
+    private var onTried: ((TriedAddress) -> Unit)? = null
 
     private val mac = MacClient(
         saved.daemon, saved.port, saved.addresses, clientName,
@@ -163,6 +170,15 @@ internal class MacLink(
         if (id == null) answer(onAnswer, Answer.NotSent) else waiting[id] = onAnswer
     }
 
+    /**
+     * Tries an address that a person has typed, see [MacClient.tryAddress]. [onResult] is called
+     * once, on the main thread.
+     */
+    fun tryAddress(address: InetAddress, onResult: (TriedAddress) -> Unit) = scheduler.post {
+        val isTried = mac.tryAddress(address)
+        if (isTried) onTried = onResult else main { onResult(TriedAddress.NotTried) }
+    }
+
     private fun tell(action: () -> Unit) = main { if (!isOver) action() }
 
     /** Unlike [tell], never dropped: somebody waits for it. */
@@ -189,6 +205,13 @@ internal class MacLink(
         override fun onAddresses(addresses: AddressBook) = tell {
             saved = saved.copy(addresses = addresses)
             SavedConnection.save(preferences, saved)
+            listener.onAddresses(addresses)
+        }
+
+        override fun onTried(address: InetAddress, result: TriedAddress) {
+            val onResult = onTried ?: return
+            onTried = null
+            main { onResult(if (isOver) TriedAddress.NotTried else result) }
         }
 
         override fun onWrongKey(address: InetAddress) = tell {

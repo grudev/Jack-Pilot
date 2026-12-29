@@ -59,11 +59,14 @@ internal fun Writing(model: ChatModel) {
         model.returned.firstOrNull()?.let { ReturnedCard(model, it) }
         model.fieldProblem?.let { Hint(stringResource(it)) }
         if (model.saysGoesLater) Hint(stringResource(R.string.chat_goes_later))
+        model.turnHint?.let { Hint(stringResource(it)) }
         InputBar(
             value = model.field,
             onValueChange = model::write,
             onSend = model::send,
             placeholder = stringResource(R.string.chat_placeholder),
+            stop = model.stop,
+            onStop = model::stop,
         )
     }
 }

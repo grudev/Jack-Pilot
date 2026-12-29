@@ -146,18 +146,110 @@ class MacClientTest {
         val books = listOf(
             AddressBook(listOf(lan)),
             AddressBook(listOf(lan, address("fd00::1")), listOf(address("10.77.0.1"), lan)),
+            AddressBook(listOf(lan), typed = address("fd00::2")),
+            AddressBook(listOf(lan), listOf(lan), address("10.77.0.2")),
         )
         for (book in books) assertEquals(book, AddressBook.decode(book.encode()))
         // As the first version of the app stored it.
         val old = AddressBook(listOf(lan, address("fd00::1")))
         assertEquals(old, AddressBook.decode("192.168.7.10,fd00:0:0:0:0:0:0:1"))
+        assertEquals("192.168.7.10;", AddressBook(listOf(lan)).encode())
 
-        val unreadable = listOf("", ";", "mac.local", "192.168.7.10,", "192.168.7.10;x", "192.168.7.10;;")
+        val unreadable = listOf(
+            "", ";", "mac.local", "192.168.7.10,", "192.168.7.10;x", "192.168.7.10;;",
+            "192.168.7.10;;10.77.0.1,10.77.0.2", "192.168.7.10;;10.77.0.1;",
+        )
         for (text in unreadable) assertNull(AddressBook.decode(text), text)
         // The rule for private addresses holds here too.
         assertNull(AddressBook.decode("192.0.2.10,127.0.0.1;8.8.8.8"))
         assertEquals(AddressBook(listOf(lan)), AddressBook.decode("192.0.2.10,192.168.7.10;8.8.8.8"))
         assertNotNull(AddressBook.decode("127.0.0.1", allowLoopback = true))
+        assertEquals(AddressBook(listOf(lan)), AddressBook.decode("192.168.7.10;;192.0.2.10"))
+    }
+
+    @Test
+    fun session_a_typed_address_is_kept_only_with_the_right_key() {
+        val new = address("192.168.7.20")
+        val setup = Setup()
+        val (network, app) = setup.network to setup.app
+        network.hosts.clear()
+        setup.start()
+        val before = setup.mac.addresses
+
+        // Never one that is not private.
+        assertFalse(setup.mac.tryAddress(address("192.0.2.10")))
+        assertFalse(setup.mac.tryAddress(address("127.0.0.1")))
+
+        // Nobody there: it is out again after the round.
+        assertTrue(setup.mac.tryAddress(new))
+        network.settle()
+        assertEquals(listOf(new to TriedAddress.NoAnswer), app.tried)
+        val sockets = network.sockets.size
+        setup.timePasses()
+        assertTrue(network.sockets.drop(sockets).none { it.address == new })
+
+        // A stranger. The round has ended by its answer, and that is no silence.
+        network.hosts[new] = key("a stranger")
+        app.tried.clear()
+        assertTrue(setup.mac.tryAddress(new))
+        network.settle()
+        assertEquals(listOf(new to TriedAddress.AnotherKey), app.tried)
+        assertTrue(network.sockets.all { it.sent.isEmpty() })
+        assertEquals(before, setup.mac.addresses)
+        assertEquals(emptyList(), app.books)
+
+        // The Mac: every connection moves there.
+        network.hosts[new] = network.macKey
+        app.tried.clear()
+        val last = network.sockets.size
+        assertTrue(setup.mac.tryAddress(new))
+        network.settle()
+        assertEquals(listOf(new to TriedAddress.Kept), app.tried)
+        assertEquals(listOf(new, setup.lan, new, setup.lan), network.sockets.drop(last).map { it.address })
+        assertEquals(LinkState.Live, app.states.last())
+        assertEquals(LinkState.Live, setup.screen.states.last())
+        assertEquals(listOf(before.copy(typed = new)), app.books)
+
+        // The Mac's own list doesn't push it out. With a connection there is nothing to try.
+        assertEquals(new, app.books.last().learn(listOf(setup.vpn)).typed)
+        assertFalse(setup.mac.tryAddress(setup.vpn))
+    }
+
+    @Test
+    fun session_a_typed_address_is_given_up_without_a_network() {
+        val new = address("192.168.7.20")
+        val setup = Setup(automatic = false)
+        setup.start()
+        assertTrue(setup.mac.tryAddress(new))
+        setup.mac.networkLost()
+        assertEquals(listOf(new to TriedAddress.NotTried), setup.app.tried)
+        assertFalse(setup.mac.tryAddress(new))
+        setup.mac.networkChanged()
+        assertTrue(setup.network.live.none { it.address == new })
+
+        assertTrue(setup.mac.tryAddress(new))
+        setup.mac.stop()
+        assertEquals(2, setup.app.tried.size)
+        assertFalse(setup.mac.tryAddress(new))
+    }
+
+    @Test
+    fun session_a_typed_address_is_not_kept_if_the_mac_is_elsewhere() {
+        val new = address("192.168.7.20")
+        val setup = Setup(automatic = false)
+        setup.start()
+        assertTrue(setup.mac.tryAddress(new))
+        setup.network.isAutomatic = true
+        // The old address answers after all, and the typed one never does.
+        setup.network.live.filter { it.address == setup.lan }.forEach { it.opens(setup.network.macKey) }
+        setup.network.settle()
+        assertEquals(LinkState.Live, setup.app.states.last())
+        // Said once, or whoever waits for the end of the try would wait for good.
+        assertEquals(listOf(new to TriedAddress.FoundElsewhere), setup.app.tried)
+        assertNull(setup.mac.addresses.typed)
+        setup.reconnect()
+        assertEquals(1, setup.app.tried.size)
+        assertTrue(setup.network.live.none { it.address == new })
     }
 
     @Test

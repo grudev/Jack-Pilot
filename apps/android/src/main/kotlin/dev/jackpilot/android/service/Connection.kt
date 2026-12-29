@@ -12,9 +12,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.jackpilot.android.chat.OpenSession
 import dev.jackpilot.android.chat.SavedPrompts
+import dev.jackpilot.android.net.Cause
+import dev.jackpilot.android.net.PhoneNetwork
+import dev.jackpilot.android.net.causeOf
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.session.OfflineReason
+import dev.jackpilot.core.session.TriedAddress
 import dev.jackpilot.core.wire.ControlOp
+import java.net.InetAddress
 
 /**
  * The one connection to a Mac, for the screens. [ConnectionService] owns it, and is there while a
@@ -36,6 +41,18 @@ object Connection {
      */
     var state by mutableStateOf<LinkState>(Off)
         internal set
+
+    /** What Android says about the phone's networks. Null until it has. */
+    internal var networks by mutableStateOf<List<PhoneNetwork>?>(null)
+
+    /** Where the Mac may be, as it is stored. */
+    internal var addresses by mutableStateOf<List<InetAddress>>(emptyList())
+
+    /** Why there is no connection. Null if there is one, or if nobody knows yet. */
+    internal val cause: Cause? get() = causeOf(state)
+
+    /** For the connection of a session too. */
+    internal fun causeOf(state: LinkState): Cause? = causeOf(state, networks, addresses)
 
     var observer: Observer? = null
 
@@ -115,6 +132,15 @@ object Connection {
     fun request(op: ControlOp, onAnswer: (Answer) -> Unit) {
         val service = service
         if (service == null) onAnswer(Answer.NotSent) else service.request(op, onAnswer)
+    }
+
+    /**
+     * Tries another address of the Mac. It is kept only if the right key answers there. [onResult] is
+     * called once, on the main thread.
+     */
+    internal fun tryAddress(address: InetAddress, onResult: (TriedAddress) -> Unit) {
+        val service = service
+        if (service == null) onResult(TriedAddress.NotTried) else service.tryAddress(address, onResult)
     }
 
     /**

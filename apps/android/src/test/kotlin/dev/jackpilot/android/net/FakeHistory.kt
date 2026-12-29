@@ -33,6 +33,9 @@ enum class OnSay {
     NotRunning,
 }
 
+/** What a [FakeHistory] does with the next `interrupt`. Nothing in the history changes by itself. */
+enum class OnInterrupt { Accept, Refuse, /** Until [FakeHistory.answerInterrupt]. */ Hold }
+
 /** One session of a [FakeDaemon]: its history, and what became of the prompts. */
 class FakeHistory(private val session: String = "s1", private val cut: () -> Unit) {
     private val frames = ArrayList<AgentFrame.Frame>()
@@ -57,6 +60,13 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
     val cuts = ConcurrentLinkedQueue<Int>()
 
     val said = CopyOnWriteArrayList<ClientFrame.Say>()
+
+    @Volatile
+    var onInterrupt = OnInterrupt.Accept
+
+    /** Every one that has arrived. */
+    val interrupts = CopyOnWriteArrayList<ClientFrame.Interrupt>()
+    private var held: () -> Unit = {}
     val ran = ConcurrentHashMap<String, Int>()
     val connections = AtomicInteger()
 
@@ -77,7 +87,10 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
     fun prompt(id: String, text: String, author: String = "My Android") =
         add("""{"type":"pilot_prompt","id":"$id","text":${JsonPrimitive(text)}}""", author)
 
-    fun started() = add("""{"type":"pilot_session_started","resumed":false}""")
+    fun started(approvals: Boolean? = null): AgentFrame.Frame {
+        val field = approvals?.let { ""","approvals":$it""" }.orEmpty()
+        return add("""{"type":"pilot_session_started","resumed":false$field}""")
+    }
 
     fun says(text: String) = add(
         """{"type":"assistant","parent_tool_use_id":null,"message":{"content":[""" +
@@ -152,11 +165,26 @@ class FakeHistory(private val session: String = "s1", private val cut: () -> Uni
         }
     }
 
+    private fun interrupt(socket: WebSocket, message: ClientFrame.Interrupt) {
+        interrupts += message
+        val accept = { socket.send(AgentFrame.Accepted(message.id).encode()) }
+        when (onInterrupt) {
+            OnInterrupt.Accept -> accept()
+            OnInterrupt.Hold -> synchronized(this) { held = { accept() } }
+            OnInterrupt.Refuse ->
+                socket.send(AgentFrame.Error("busy", message.id, "the line is busy").encode())
+        }
+    }
+
+    @Synchronized
+    fun answerInterrupt() = held()
+
     fun listener(): WebSocketListener = object : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
             when (val message = (ClientFrame.decode(text) as Incoming.Known).message) {
                 is ClientFrame.Hello -> hello(webSocket, message)
                 is ClientFrame.Say -> say(webSocket, message)
+                is ClientFrame.Interrupt -> interrupt(webSocket, message)
                 else -> Unit
             }
         }

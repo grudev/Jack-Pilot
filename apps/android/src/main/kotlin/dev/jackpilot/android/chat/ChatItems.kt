@@ -96,6 +96,8 @@ internal fun ChatRow.endsTools(): Boolean = this is ChatRow.TurnLost ||
     this is ChatRow.Note && when (kind) {
         ChatRow.Kind.Started, ChatRow.Kind.Resumed -> true
         ChatRow.Kind.Stopped, ChatRow.Kind.StoppedByItself -> true
+        // One that went on in the background may still get one, and shows it then.
+        ChatRow.Kind.Interrupted -> true
         else -> false
     }
 
@@ -190,6 +192,7 @@ private fun noteOf(key: String, kind: ChatRow.Kind): ChatItem.Note {
         is ChatRow.Kind.Gap, is ChatRow.Kind.WentBack -> note(R.string.chat_gap)
         ChatRow.Kind.Unreadable -> note(R.string.chat_unreadable)
         ChatRow.Kind.Unknown -> note(R.string.chat_unknown)
+        ChatRow.Kind.Interrupted -> note(R.string.chat_interrupted)
         is ChatRow.Kind.TurnFailed -> {
             val isCut = kind.rest != null || kind.text.length > LINE
             ChatItem.Note(

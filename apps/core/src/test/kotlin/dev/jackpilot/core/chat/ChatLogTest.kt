@@ -357,6 +357,73 @@ class ChatLogTest {
     }
 
     @Test
+    fun chat_an_interrupted_turn_is_no_error() {
+        // As Jack ends a turn that somebody stopped.
+        val stopped = """{"type":"result","subtype":"error","is_error":true,"result":"",""" +
+            """"stop_reason":"interrupted"}"""
+        val chat = Chat()
+        chat.started()
+        chat.prompt("p-1")
+        chat.prompt("p-2")
+        chat.init()
+        assertEquals(Kind.Interrupted, chat.frame(stopped).single().kind())
+        assertTrue(chat.rows.none { (it as? ChatRow.Note)?.kind is Kind.TurnFailed })
+        // The turn is over, and the prompt behind it still gets its own.
+        assertTrue(chat.inTurn)
+        chat.init()
+        chat.result()
+        assertFalse(chat.inTurn)
+
+        // Any other reason is still an error.
+        val failed = chat.frame(stopped.replace("interrupted", "refusal"))
+        assertEquals(Kind.TurnFailed("", null), failed.single().kind())
+    }
+
+    @Test
+    fun `a result about work in the background ends no turn`() {
+        val chat = Chat()
+        chat.started()
+        chat.prompt("p-1")
+        chat.init()
+        assertEquals(0, chat.log.turnsEnded)
+        chat.result()
+        assertEquals(1, chat.log.turnsEnded)
+        chat.result()
+        assertEquals(1, chat.log.turnsEnded)
+        chat.prompt("p-2")
+        chat.init()
+        chat.lost()
+        assertEquals(2, chat.log.turnsEnded)
+    }
+
+    @Test
+    fun `whether a turn can be interrupted is known only from the last start`() {
+        val chat = Chat()
+        fun starts(field: String) =
+            chat.frame("""{"type":"pilot_session_started","resumed":true$field}""")
+        val lost = """{"type":"pilot_approvals_lost"}"""
+        assertNull(chat.log.canInterrupt)
+        starts(""","approvals":true""")
+        assertEquals(true, chat.log.canInterrupt)
+        chat.frame(lost)
+        assertEquals(false, chat.log.canInterrupt)
+        starts(""","approvals":true""")
+        assertEquals(true, chat.log.canInterrupt)
+        starts("")
+        assertNull(chat.log.canInterrupt)
+        starts(""","approvals":false""")
+        assertEquals(false, chat.log.canInterrupt)
+        // What is missing may be another start, or the end of the line.
+        starts(""","approvals":true""")
+        chat.gap()
+        assertNull(chat.log.canInterrupt)
+        // A start that can't be read says nothing.
+        starts(""","approvals":true""")
+        starts(""","approvals":7""")
+        assertNull(chat.log.canInterrupt)
+    }
+
+    @Test
     fun a_missing_or_wrong_field_is_never_an_exception() {
         val messages = listOf(
             """{"type":"system","subtype":"init","parent_tool_use_id":null}""",

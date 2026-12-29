@@ -62,11 +62,15 @@ class MacClient(
          * was lost before it came. Then the Mac may have done it all the same.
          */
         fun onReply(requestId: Long, result: ControlResult?)
+
+        /** What became of [tryAddress], once for each address that was tried. */
+        fun onTried(address: InetAddress, result: TriedAddress) = Unit
     }
 
     private val mac = Mac(
         daemon, port, transport, scheduler, addresses,
-        onWrongKey = { listener.onWrongKey(it) },
+        onRightKey = ::rightKeyAt,
+        onWrongKey = ::wrongKeyAt,
         onRefused = ::stopAll,
     )
     private val control = Link(mac, WirePath.CONTROL, ControlOwner())
@@ -97,6 +101,21 @@ class MacClient(
     fun networkLost() {
         mac.hasNetwork = false
         links().forEach(Link::networkLost)
+        tried(TriedAddress.NotTried)
+    }
+
+    /**
+     * Tries an address that a person has typed, at once and before the others. It is kept once the
+     * right key has answered there, and is forgotten otherwise. False if nothing is tried: the
+     * address is not private, there is no network, or the Mac is connected.
+     */
+    fun tryAddress(address: InetAddress): Boolean {
+        val canTry = stopped == null && mac.hasNetwork && !control.isReady
+        if (!canTry || !isPrivate(address, allowLoopback)) return false
+        tried(TriedAddress.NotTried)
+        mac.candidate = address
+        for (link in links()) if (!link.isReady) link.networkChanged()
+        return true
     }
 
     /**
@@ -139,6 +158,36 @@ class MacClient(
         stopped = reason
         // A listener may start again in the middle of this.
         for (link in links()) if (stopped === reason) link.stop(reason)
+        tried(TriedAddress.NotTried)
+    }
+
+    private fun tried(result: TriedAddress) {
+        val address = mac.candidate ?: return
+        mac.candidate = null
+        listener.onTried(address, result)
+    }
+
+    private fun rightKeyAt(address: InetAddress) {
+        val isTyped = address == mac.candidate
+        // One that was typed may be given up already, and answer on the connection of a session.
+        if (!isTyped && address in mac.addresses.all) return
+        val book = mac.addresses.copy(typed = address)
+        if (book != mac.addresses) {
+            mac.addresses = book
+            listener.onAddresses(book)
+        }
+        if (isTyped) tried(TriedAddress.Kept)
+    }
+
+    private fun wrongKeyAt(address: InetAddress) {
+        if (address == mac.candidate) {
+            if (address == mac.addresses.typed) {
+                mac.addresses = mac.addresses.copy(typed = null)
+                listener.onAddresses(mac.addresses)
+            }
+            tried(TriedAddress.AnotherKey)
+        }
+        listener.onWrongKey(address)
     }
 
     private fun answered(id: Long, result: ControlResult?) {
@@ -159,6 +208,13 @@ class MacClient(
             val unanswered = if (state == LinkState.Live) emptyList() else requests.toList()
             requests.removeAll(unanswered.toSet())
             listener.onState(state)
+            when {
+                // This one doesn't matter any more.
+                state == LinkState.Live -> tried(TriedAddress.FoundElsewhere)
+                // The round is over.
+                state is LinkState.Reconnecting && state.retryIn != null ->
+                    tried(TriedAddress.NoAnswer)
+            }
             for (id in unanswered) listener.onReply(id, null)
         }
 
@@ -206,4 +262,22 @@ class MacClient(
             if ("result" in raw) numberOrNull(raw["id"])?.let { answered(it, null) }
         }
     }
+}
+
+/** What became of an address that a person typed. */
+enum class TriedAddress {
+    /** The Mac has shown its key there. */
+    Kept,
+
+    /** Another machine is there. It got nothing from us, and the address is forgotten. */
+    AnotherKey,
+
+    /** Nobody answered in this round. The address is forgotten. */
+    NoAnswer,
+
+    /** The Mac was found at another address first, and is connected. This one is forgotten. */
+    FoundElsewhere,
+
+    /** The try was not made, or not to its end. The address is forgotten. */
+    NotTried,
 }

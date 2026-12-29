@@ -64,12 +64,24 @@ sealed interface ChatProblem {
 
     /** Its whole text can't be read any more, so nothing was sent. */
     data class NotSentAgain(val id: String) : ChatProblem
+
+    /** There was no connection for an interrupt, and it is not sent later. */
+    data object StopNotSent : ChatProblem
+
+    /** The Mac didn't pass the interrupt on. [message] is its own text. */
+    data class StopRefused(val message: String) : ChatProblem
+
+    /** The connection broke before the Mac said anything about the interrupt. */
+    data object StopUnclear : ChatProblem
 }
 
 /** Everything that the screen shows, changed at once. */
 private data class View(
     val rows: List<ChatRow> = emptyList(),
     val inTurn: Boolean = false,
+    val canInterrupt: Boolean? = null,
+    val interrupt: Interrupt = Interrupt.None,
+    val turnsEnded: Long = 0,
     val link: LinkState = LinkState.Connecting,
     val isCaughtUp: Boolean = false,
     val waiting: List<Prompt> = emptyList(),
@@ -113,6 +125,10 @@ class OpenSession internal constructor(
 
     override val rows: List<ChatRow> get() = view.rows
     override val inTurn: Boolean get() = view.inTurn
+
+    /** See [ChatLog.canInterrupt]. */
+    override val canInterrupt: Boolean? get() = view.canInterrupt
+    override val interrupt: Interrupt get() = view.interrupt
     override val link: LinkState get() = view.link
     override var onProblem: ((ChatProblem) -> Unit)? = null
     override var onRequest: ((RequestNews) -> Unit)? = null
@@ -152,6 +168,10 @@ class OpenSession internal constructor(
     private var caughtUp = false
     private var readySeq: Long? = null
     private var isRunning = false
+    private var asking = Interrupt.None
+
+    /** [ChatLog.turnsEnded] when the last interrupt went out. */
+    private var turnAsked = 0L
 
     /** Whether Jack runs, by the last start or end in the history. */
     private var hasJack: Boolean? = null
@@ -246,6 +266,31 @@ class OpenSession internal constructor(
         it.sendPromptsNow()
     }
 
+    /**
+     * Asks Jack to stop the turn that is on the screen, now or not at all. An interrupt names no turn,
+     * so it is not sent if that turn has ended by now: the next one may have begun.
+     */
+    override fun interrupt() {
+        if (isClosed || view.interrupt == Interrupt.Asking) return
+        val seen = view.turnsEnded
+        // At once, so that a second tap is none.
+        view = view.copy(interrupt = Interrupt.Asking)
+        act { client ->
+            val canStop = log.inTurn && log.canInterrupt == true && log.turnsEnded == seen
+            when {
+                asking == Interrupt.Asking -> Unit
+                // Before all of the history is here, nobody knows what runs.
+                !caughtUp -> trouble = ChatProblem.StopNotSent
+                !canStop -> Unit
+                client.interrupt() -> {
+                    asking = Interrupt.Asking
+                    turnAsked = seen
+                }
+                else -> trouble = ChatProblem.StopNotSent
+            }
+        }
+    }
+
     override fun answer(request: PermissionRequest, decision: Decision) =
         reply(request) { it.answer(request, decision) }
 
@@ -300,7 +345,12 @@ class OpenSession internal constructor(
         if (isClosed) return
         isClosed = true
         isLost = true
-        val last = view.copy(link = why, isCaughtUp = false, inTurn = false)
+        val last = view.copy(
+            link = why,
+            isCaughtUp = false,
+            inTurn = false,
+            interrupt = Interrupt.None,
+        )
         view = if (why != LinkState.NotPaired) {
             last
         } else {
@@ -392,6 +442,9 @@ class OpenSession internal constructor(
         val new = View(
             rows = shownRows,
             inTurn = log.inTurn,
+            canInterrupt = log.canInterrupt,
+            interrupt = asking,
+            turnsEnded = log.turnsEnded,
             link = state,
             isCaughtUp = caughtUp,
             waiting = unaccepted,
@@ -443,6 +496,7 @@ class OpenSession internal constructor(
         override fun onHistory(item: HistoryItem) {
             if (isGone) return
             if (log.add(item).isNotEmpty()) haveRowsChanged = true
+            if (asking == Interrupt.Taken && log.turnsEnded != turnAsked) asking = Interrupt.None
             notePilot(item)
             noteEnd(item)
             checkCaughtUp()
@@ -511,8 +565,21 @@ class OpenSession internal constructor(
         }
 
         override fun onReply(requestId: String?, result: ReplyResult) {
-            // Null is an interrupt, which this app doesn't send yet.
-            if (!isGone && requestId != null) tell(RequestNews.Reply(requestId, result))
+            if (isGone) return
+            if (requestId == null) onInterrupt(result) else tell(RequestNews.Reply(requestId, result))
+        }
+
+        private fun onInterrupt(result: ReplyResult) {
+            asking = Interrupt.None
+            when (result) {
+                // The end of the turn can overtake this answer.
+                ReplyResult.Accepted ->
+                    if (log.turnsEnded == turnAsked) asking = Interrupt.Taken
+                ReplyResult.AlreadyAnswered -> Unit
+                is ReplyResult.Failed -> trouble = ChatProblem.StopRefused(result.message)
+                ReplyResult.Unclear -> trouble = ChatProblem.StopUnclear
+            }
+            publish()
         }
     }
 }

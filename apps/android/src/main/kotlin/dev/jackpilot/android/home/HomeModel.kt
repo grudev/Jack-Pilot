@@ -8,9 +8,7 @@ import androidx.lifecycle.ViewModel
 import dev.jackpilot.android.R
 import dev.jackpilot.android.service.Answer
 import dev.jackpilot.android.ui.components.shown
-import dev.jackpilot.core.session.LinkProblem
 import dev.jackpilot.core.session.LinkState
-import dev.jackpilot.core.session.OfflineReason
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlResult
 import dev.jackpilot.core.wire.SessionInfo
@@ -39,25 +37,6 @@ internal sealed interface HomeSheet {
 
 /** What the Mac is doing with a session right now. */
 internal enum class SessionAction { Resume, Stop, Rename }
-
-/** Why the actions are off. Null when they are not. */
-@StringRes
-internal fun whyOff(connection: LinkState): Int? = when (connection) {
-    LinkState.Live -> null
-    LinkState.Connecting -> R.string.home_off_connecting
-    is LinkState.Reconnecting -> if (connection.problem == LinkProblem.WrongKey) {
-        R.string.home_off_wrong_key
-    } else {
-        R.string.home_off_trying
-    }
-    LinkState.WrongVersion -> R.string.home_off_version
-    is LinkState.Offline -> if (connection.reason == OfflineReason.NoNetwork) {
-        R.string.home_off_network
-    } else {
-        R.string.home_off
-    }
-    LinkState.NotPaired -> R.string.home_off
-}
 
 /**
  * The home screen: what the Mac has, and what the user asks of it. It lives on through a rotation, so

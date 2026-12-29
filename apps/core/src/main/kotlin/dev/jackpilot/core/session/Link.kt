@@ -11,10 +11,19 @@ internal class Mac(
     val transport: Transport,
     val scheduler: Scheduler,
     var addresses: AddressBook,
+    private val onRightKey: (InetAddress) -> Unit,
     private val onWrongKey: (InetAddress) -> Unit,
     private val onRefused: (LinkState) -> Unit,
 ) {
     var hasNetwork = true
+
+    /** A person typed it, and nobody knows yet who answers there. */
+    var candidate: InetAddress? = null
+
+    /** What a round tries, in this order. */
+    val tried: List<InetAddress> get() = (listOfNotNull(candidate) + addresses.all).distinct()
+
+    fun rightKeyAt(address: InetAddress) = onRightKey(address)
 
     fun wrongKeyAt(address: InetAddress) = onWrongKey(address)
 
@@ -120,7 +129,7 @@ internal class Link(private val mac: Mac, private val path: String, private val 
     private fun startRound(shown: LinkState) {
         drop()
         onlyWrongKeys = true
-        tries += mac.addresses.all.map(::Try)
+        tries += mac.tried.map(::Try)
         alarm.set(PATIENCE) { fail(LinkProblem.Unreachable) }
         for (each in tries) {
             each.connection = mac.transport.open(each.address, mac.port, path, mac.key, each)
@@ -156,12 +165,14 @@ internal class Link(private val mac: Mac, private val path: String, private val 
         for (other in tries) if (other !== one) other.connection?.cancel()
         tries.retainAll { it === one }
         send(owner.hello())
+        mac.rightKeyAt(one.address)
     }
 
     private fun wrongKey(one: Try) {
         one.connection?.cancel()
-        ended(one, isWrongKey = true)
+        // Before the round can end, or its end would say that nobody has answered there.
         mac.wrongKeyAt(one.address)
+        if (one in tries) ended(one, isWrongKey = true)
     }
 
     /** The round goes on while another address can still answer. */

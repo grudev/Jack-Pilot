@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="connection_no_network">No network. This phone has no connection of any kind.</string>
+    <string name="connection_vpn_needed">VPN needed. None of this phone’s networks leads to an address that this app knows for your Mac. Turn on the VPN that leads there.</string>
+    <string name="connection_machine_offline">Machine offline. Your Mac doesn’t answer. It may be asleep or off, or it may have another address now.</string>
+    <string name="connection_no_answer">Your Mac doesn’t answer.</string>
+    <string name="connection_another_computer">Another computer answered. It isn’t your Mac, and it gets nothing from this phone.</string>
+    <string name="connection_bad_message">Your Mac answered with something that this app can’t read.</string>
+    <string name="connection_update_needed">Update needed. Your Mac uses another version of Jack Pilot. Update it on both sides.</string>
+    <string name="connection_removed">This phone was removed. Your Mac no longer lets it in.</string>
+    <string name="connection_off">There’s no connection to your Mac.</string>
+    <string name="connection_trying">Connecting to your Mac…</string>
+
+    <string name="connection_type_address">Type another address</string>
+    <string name="address_title">Another address for your Mac</string>
+    <string name="address_label">Address</string>
+    <string name="address_hint">An IPv4 or IPv6 address in a private network, without a port. This app keeps it only if your Mac answers there with its key.</string>
+    <string name="address_try">Try it</string>
+    <string name="address_trying">Trying this address…</string>
+    <string name="address_not_one">This isn’t an IP address. Type it without a name and without a port.</string>
+    <string name="address_not_private">This address isn’t in a private network, so this app doesn’t connect to it.</string>
+    <string name="address_another_key">Another computer answered at this address, not your Mac. It got nothing from this phone, and what you typed isn’t kept.</string>
+    <string name="address_no_answer">Your Mac didn’t answer at this address. What you typed isn’t kept.</string>
+    <string name="address_not_tried">This address couldn’t be tried just now. Try it again.</string>
+</resources>

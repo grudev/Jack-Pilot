@@ -42,6 +42,8 @@ import kotlinx.serialization.json.JsonObject
 private class StandIn : ChatSession {
     override var rows by mutableStateOf(emptyList<ChatRow>())
     override var inTurn by mutableStateOf(false)
+    override var canInterrupt by mutableStateOf<Boolean?>(null)
+    override var interrupt by mutableStateOf(Interrupt.None)
     override var link by mutableStateOf<LinkState>(LinkState.Live)
     override var isCaughtUp by mutableStateOf(true)
     override var waiting by mutableStateOf(emptyList<Prompt>())
@@ -81,6 +83,10 @@ private class StandIn : ChatSession {
 
     override fun sendNow() {
         asked += "sendNow"
+    }
+
+    override fun interrupt() {
+        asked += "interrupt"
     }
 
     override fun read(ref: Ref, from: Int, count: Int, onRead: (String) -> Unit) {

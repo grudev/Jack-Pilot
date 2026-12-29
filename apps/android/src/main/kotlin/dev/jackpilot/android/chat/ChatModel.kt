@@ -10,6 +10,7 @@ import androidx.compose.runtime.structuralEqualityPolicy
 import dev.jackpilot.android.R
 import dev.jackpilot.android.approval.ApprovalModel
 import dev.jackpilot.android.service.Answer
+import dev.jackpilot.android.ui.components.StopButton
 import dev.jackpilot.android.ui.components.shown
 import dev.jackpilot.core.chat.ChatRow
 import dev.jackpilot.core.session.LinkState
@@ -26,7 +27,7 @@ private const val MESSAGE = 300
 
 internal enum class LostButton { None, Send, Sent }
 
-/** A prompt that did not get through, until the person has seen it. */
+/** A prompt or an interrupt that did not get through, until the person has seen it. */
 internal data class Returned(
     val number: Int,
     @StringRes val why: Int,
@@ -119,6 +120,29 @@ internal class ChatModel(
         get() {
             val link = session?.link ?: return false
             return !isLoading && link != LinkState.Live
+        }
+
+    /** Null where nothing can be stopped, or where nobody knows whether it can. */
+    val stop: StopButton?
+        get() {
+            val session = session ?: return null
+            if (session.link != LinkState.Live) return null
+            if (session.interrupt == Interrupt.Asking) return StopButton.Asking
+            val canStop = session.isCaughtUp && session.inTurn && session.canInterrupt == true
+            return StopButton.Stop.takeIf { canStop }
+        }
+
+    /** One quiet line about the turn that runs. */
+    @get:StringRes
+    val turnHint: Int?
+        get() {
+            val session = session ?: return null
+            if (!session.isCaughtUp || !session.inTurn) return null
+            return when {
+                session.canInterrupt == false -> R.string.chat_cannot_interrupt
+                session.interrupt == Interrupt.Taken -> R.string.chat_stop_taken
+                else -> null
+            }
         }
 
     /**
@@ -272,6 +296,10 @@ internal class ChatModel(
         toEnd()
     }
 
+    fun stop() {
+        if (stop == StopButton.Stop) session?.interrupt()
+    }
+
     fun sendLeftOver(id: String) {
         session?.sendLeftOver(id)
         toEnd()
@@ -421,6 +449,10 @@ internal class ChatModel(
                 val isTyped = typed.remove(problem.text)
                 giveBack(R.string.chat_not_saved, null, problem.text.takeIf { isTyped && !isListed })
             }
+            ChatProblem.StopNotSent -> giveBack(R.string.home_not_sent, null, null)
+            is ChatProblem.StopRefused ->
+                giveBack(R.string.chat_stop_refused, shown(problem.message, MESSAGE), null)
+            ChatProblem.StopUnclear -> giveBack(R.string.chat_stop_unclear, null, null)
             else -> Unit
         }
     }
