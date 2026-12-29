@@ -45,11 +45,11 @@
     <string name="home_start_unknown">The connection broke. The session may have started all the same: look at the list.</string>
 
     <string name="ask_notifications_title">Allow notifications?</string>
-    <string name="ask_notifications_why">Android asks next, so that you hear when Jack is done or needs you.</string>
+    <string name="ask_notifications_why">Android asks next, so that you hear when Jack is done or hit a problem and, with a Jack that has --bridge-fd, when Jack has a question.</string>
     <string name="ask_battery_title">Stay connected while the phone sleeps?</string>
     <string name="ask_battery_why">Android otherwise cuts the connection while the phone sleeps.</string>
     <string name="ask_not_now">Not now</string>
-    <string name="home_no_notifications">Without notifications, you don’t hear when Jack is done or needs you. Android’s settings for this app have them.</string>
+    <string name="home_no_notifications">Without notifications, you don’t hear when Jack is done or hit a problem, nor, with a Jack that has --bridge-fd, when Jack has a question. Android’s settings for this app have them.</string>
     <string name="home_no_battery">While the phone sleeps, Android may cut the connection. Android’s settings for this app have this under “Battery”.</string>
-    <string name="home_no_both">You don’t hear when Jack is done or needs you, and Android may cut the connection while the phone sleeps. Android’s settings for this app have both: “Notifications” and “Battery”.</string>
+    <string name="home_no_both">You don’t hear when Jack is done or hit a problem, nor, with a Jack that has --bridge-fd, when Jack has a question. And Android may cut the connection while the phone sleeps. Android’s settings for this app have both: “Notifications” and “Battery”.</string>
 </resources>

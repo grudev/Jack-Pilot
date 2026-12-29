@@ -46,6 +46,12 @@
     <string name="chat_tool_denied">%1$s was denied by %2$s</string>
     <string name="chat_request_answered">A request was answered by %1$s</string>
     <string name="chat_request_denied">A request was denied by %1$s</string>
+    <string name="chat_question_answered_at_mac">“%1$s” was answered at your Mac</string>
+    <string name="chat_question_declined_at_mac">“%1$s” was declined at your Mac</string>
+    <string name="chat_tool_allowed_at_mac">%1$s was allowed at your Mac</string>
+    <string name="chat_tool_denied_at_mac">%1$s was denied at your Mac</string>
+    <string name="chat_request_answered_at_mac">A request was answered at your Mac</string>
+    <string name="chat_request_denied_at_mac">A request was denied at your Mac</string>
     <string name="chat_nobody_answered">“%1$s”: nobody could answer any more</string>
     <string name="chat_request_nobody">A request: nobody could answer any more</string>
 

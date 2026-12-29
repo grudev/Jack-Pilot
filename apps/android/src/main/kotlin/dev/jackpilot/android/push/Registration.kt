@@ -32,6 +32,9 @@ internal enum class PushProblem(@StringRes val text: Int) {
 
     /** That app has ended it. */
     Ended(R.string.push_ended),
+
+    /** That app is not on this phone any more. Push stays on until the person switches it off. */
+    Gone(R.string.push_gone),
 }
 
 /**
@@ -120,7 +123,8 @@ internal class Registration(private val preferences: SharedPreferences, private 
             // It was switched off without a connection.
             !isOn -> if (push.registered) takeBack()
             address != null -> send()
-            isDue || !push.registered -> ask()
+            // Nobody has tapped anything here, so it doesn't end.
+            isDue || !push.registered -> if (!ask()) onGone()
         }
     }
 
@@ -135,12 +139,15 @@ internal class Registration(private val preferences: SharedPreferences, private 
         if (!isLive || server == null) return
         isOn = true
         problem = null
-        ask()
+        if (!ask()) end(PushProblem.NoApp)
     }
 
     fun switchOff() = end(null)
 
-    fun noApp() = end(PushProblem.NoApp)
+    /** There was no app to switch it on with. Trying again in vain doesn't switch it off. */
+    fun noApp() {
+        if (!isOn) end(PushProblem.NoApp)
+    }
 
     // The app that receives for us.
 
@@ -171,11 +178,19 @@ internal class Registration(private val preferences: SharedPreferences, private 
         if (isOn) end(PushProblem.Ended)
     }
 
-    private fun ask() {
+    /** The Mac keeps the address, where nobody receives now, until the person decides. */
+    fun onGone() {
+        if (!isOn) return
+        problem = PushProblem.Gone
+        store()
+    }
+
+    /** False if no app can receive for us. */
+    private fun ask(): Boolean {
         isDue = true
         isRegistered = false
         store()
-        if (!host.register()) end(PushProblem.NoApp)
+        return host.register()
     }
 
     private fun send() {

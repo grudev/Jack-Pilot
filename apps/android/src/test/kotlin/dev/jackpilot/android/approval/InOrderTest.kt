@@ -9,6 +9,20 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonPrimitive
 
+/**
+ * What the eye meets from left to right on a line that begins at the left, by the rules of
+ * Unicode that Android follows too. The override itself has no width.
+ */
+internal fun seen(line: String): String {
+    if (line.isEmpty()) return line
+    val bidi = Bidi(line, Bidi.DIRECTION_LEFT_TO_RIGHT)
+    val levels = ByteArray(line.length) { bidi.getLevelAt(it).toByte() }
+    // On an odd level a bracket is drawn as its mirror image.
+    val signs = Array<Any>(line.length) { if (levels[it] % 2 == 0) line[it] else "<${line[it]}>" }
+    Bidi.reorderVisually(levels, 0, signs, 0, signs.size)
+    return signs.joinToString("").replace("\u202d", "")
+}
+
 /** Letters that are written from right to left, in what a person says yes to. */
 class InOrderTest {
     /** Hebrew, Arabic, Arabic digits with a sign between them, and letters outside the first plane. */
@@ -19,20 +33,6 @@ class InOrderTest {
         "kill \u0663-\u0665",
         "cat \ud83a\udd00\ud83a\udd01 x",
     )
-
-    /**
-     * What the eye meets from left to right on a line that begins at the left, by the rules of
-     * Unicode that Android follows too. The override itself has no width.
-     */
-    private fun seen(line: String): String {
-        if (line.isEmpty()) return line
-        val bidi = Bidi(line, Bidi.DIRECTION_LEFT_TO_RIGHT)
-        val levels = ByteArray(line.length) { bidi.getLevelAt(it).toByte() }
-        // On an odd level a bracket is drawn as its mirror image.
-        val signs = Array<Any>(line.length) { if (levels[it] % 2 == 0) line[it] else "<${line[it]}>" }
-        Bidi.reorderVisually(levels, 0, signs, 0, signs.size)
-        return signs.joinToString("").replace("\u202d", "")
-    }
 
     private fun seenLines(text: String) = text.split("\n").joinToString("\n", transform = ::seen)
 
@@ -103,6 +103,21 @@ class InOrderTest {
         // An answer goes out as it came.
         val choice = Choice(question("a", false, turning[0])).apply { tap(0) }
         assertEquals(listOf(turning[0]), choice.answer)
+    }
+
+    @Test
+    fun approval_an_unknown_right_to_left_character_keeps_its_place() {
+        // No character yet, but its place is among those of Hebrew, so a line can turn at it.
+        val unknown = 0x590
+        assertEquals(Character.DIRECTIONALITY_UNDEFINED, Character.getDirectionality(unknown))
+        val text = "kill \u0590 12 34"
+        assertNotEquals(text, seen(text), "this sample turns nothing")
+        assertEquals(text, seen(inOrder(text)))
+        val marked = marked(text).single()
+        assertEquals(text, seen(inOrder(marked).text))
+        assertEquals("kill \\u{590} 12 34", inNumbers(text))
+        val pieces = piecesOf(permission("r", """{"command":"$text"}"""))
+        assertEquals(1, pieces.count { it == RequestPiece.Note(R.string.approval_order) })
     }
 
     @Test

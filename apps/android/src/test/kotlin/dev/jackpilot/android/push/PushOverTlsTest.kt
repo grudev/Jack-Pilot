@@ -12,6 +12,8 @@ import dev.jackpilot.android.notify.Target
 import dev.jackpilot.android.notify.attention
 import dev.jackpilot.android.notify.publicWords
 import dev.jackpilot.android.notify.words
+import dev.jackpilot.android.service.Answer
+import dev.jackpilot.android.service.FakePreferences
 import dev.jackpilot.android.service.NoService
 import dev.jackpilot.android.service.ServiceRig
 import dev.jackpilot.core.Fingerprint
@@ -24,6 +26,7 @@ import dev.jackpilot.core.wire.ControlEvent
 import dev.jackpilot.core.wire.ControlOp
 import dev.jackpilot.core.wire.ControlRequest
 import dev.jackpilot.core.wire.Decision
+import dev.jackpilot.core.wire.PushInfo
 import java.time.Duration
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -554,5 +557,83 @@ class PushOverTlsTest {
         assertFalse(since.isDone)
         // What else went wrong stays, whatever is installed.
         assertEquals(R.string.push_other_server, since.copy(problem = PushProblem.OtherServer).words)
+    }
+
+    @Test
+    fun push_without_an_app_that_receives_the_screen_says_one_thing() {
+        fun ServiceRig.Phone.shows(app: PushApp) = onMain {
+            with(registration) { PushState(server, isOn, isRegistered, problem, app) }
+        }
+        fun assertGone(state: PushState, button: Int?) {
+            assertEquals(R.string.push_gone, state.words)
+            assertFalse(state.isDone)
+            // Step 2 would say that ntfy's address is right.
+            assertFalse(state.isServerChecked)
+            assertEquals(button, state.onButton)
+        }
+        val here = PushApp(isThere = true)
+        val gone = PushApp(isThere = false)
+        val phone = rig.Phone().isAway()
+        assertEquals(R.string.push_on, phone.shows(here).words)
+        assertTrue(phone.shows(here).isDone && phone.shows(here).isServerChecked)
+        assertNull(phone.shows(here).onButton)
+
+        // ntfy was uninstalled. First only the screen sees it, and then the connector says it.
+        assertGone(phone.shows(gone), button = null)
+        phone.onMain { phone.registration.onGone() }
+        assertGone(phone.shows(gone), button = null)
+        // Trying again in vain, and another connection, switch nothing off.
+        phone.onMain { phone.registration.noApp() }
+        val hellos = rig.hellos.size
+        rig.daemon.breakAll()
+        phone.until("connected again") { rig.hellos.size > hellos && phone.state == LinkState.Live }
+        phone.aWhile()
+        assertEquals(true to 0, phone.onMain { phone.registration.isOn } to phone.addressesReturned)
+        assertEquals(address, rig.pushAddress?.endpoint)
+        assertGone(phone.shows(gone), button = null)
+
+        // It is installed again. The old address is still dead, also after a restart of the app.
+        assertGone(phone.shows(here), button = R.string.push_switch_on)
+        phone.kill()
+        val next = rig.Phone()
+        next.restartedByAndroid()
+        next.until("connected") { next.registration.server != null }
+        assertGone(next.shows(here), button = R.string.push_switch_on)
+        val new = "$server/upAbCdEf654321?up=1"
+        rig.givenAddress = new
+        next.onMain { next.registration.switchOn() }
+        next.until("on") { next.registration.isRegistered }
+        assertEquals(new, rig.pushAddress?.endpoint)
+        assertEquals(R.string.push_on, next.shows(here).words)
+
+        // Or the person switches it off, and the Mac loses the address.
+        next.onMain { next.registration.onGone() }
+        next.onMain { next.registration.switchOff() }
+        next.until("the Mac has no address") { rig.pushAddress == null }
+        assertEquals(R.string.push_off, next.shows(gone).words)
+        assertEquals(R.string.push_switch_on, next.shows(gone).onButton)
+    }
+
+    @Test
+    fun `a Mac that forgot the address of an app that is gone switches nothing off`() {
+        val asked = mutableListOf<ControlOp>()
+        val registration = Registration(
+            FakePreferences(),
+            object : Registration.Host {
+                var isThere = true
+                override fun register() = isThere.also { isThere = false }
+                override fun unregister() = error("nobody has switched it off")
+                override fun request(op: ControlOp, onAnswer: (Answer) -> Unit) {
+                    asked += op
+                }
+            },
+        )
+        registration.onReady(PushInfo(server, registered = false))
+        registration.switchOn()
+        assertNull(registration.problem)
+        registration.offline()
+        registration.onReady(PushInfo(server, registered = false))
+        assertEquals(PushProblem.Gone to true, registration.problem to registration.isOn)
+        assertEquals(emptyList(), asked)
     }
 }

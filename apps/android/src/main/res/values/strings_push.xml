@@ -38,4 +38,5 @@
     <string name="push_no_app">No app on this phone can receive for Jack Pilot, so push is off. Begin with step 1.</string>
     <string name="push_failed">ntfy didn’t get an address for this phone. Look in ntfy whether your server and your user are right, and then try again.</string>
     <string name="push_ended">ntfy has ended the registration, so push is off. You can switch it on again.</string>
+    <string name="push_gone">The app that received for Jack Pilot was removed from this phone, so no push arrives. Your Mac may still have the old address, where nobody receives. Install ntfy again if it’s missing, go through the steps above, and then switch on again. Or switch off.</string>
 </resources>

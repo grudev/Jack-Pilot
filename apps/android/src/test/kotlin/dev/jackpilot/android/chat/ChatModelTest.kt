@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import dev.jackpilot.android.R
 import dev.jackpilot.android.approval.RequestNews
+import dev.jackpilot.android.approval.seen
 import dev.jackpilot.android.net.OnSay
 import dev.jackpilot.android.service.Answer
 import dev.jackpilot.android.ui.components.shown
@@ -35,6 +36,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonObject
@@ -940,5 +942,57 @@ class ChatModelTest {
             ),
             notes.map { it.text to it.args },
         )
+    }
+
+    @Test
+    fun chat_an_answer_at_the_mac_names_the_mac() {
+        fun closed(key: String, isQuestion: Boolean?, subject: String?, refused: Boolean) =
+            note(key, ChatRow.Kind.Asked(isQuestion, subject, ResolvedBy.MAC, refused))
+        val session = StandIn()
+        session.rows = listOf(
+            closed("1.0", false, "Bash", refused = false),
+            closed("2.0", false, "Bash", refused = true),
+            closed("3.0", true, "Which color?", refused = false),
+            closed("4.0", true, "Which color?", refused = true),
+            closed("5.0", null, null, refused = false),
+            closed("6.0", null, null, refused = true),
+        )
+        val notes = model(session).seen().filterIsInstance<ChatItem.Note>()
+        assertEquals(
+            listOf(
+                R.string.chat_tool_allowed_at_mac to listOf<Any>("Bash"),
+                R.string.chat_tool_denied_at_mac to listOf<Any>("Bash"),
+                R.string.chat_question_answered_at_mac to listOf<Any>("Which color?"),
+                R.string.chat_question_declined_at_mac to listOf<Any>("Which color?"),
+                R.string.chat_request_answered_at_mac to emptyList(),
+                R.string.chat_request_denied_at_mac to emptyList(),
+            ),
+            notes.map { it.text to it.args },
+        )
+
+        // The words of the approval sheet.
+        fun texts(file: String) = Regex("name=\"(\\w+)\">([^<]+)<")
+            .findAll(File("src/main/res/values/$file").readText())
+            .associate { it.groupValues[1] to it.groupValues[2] }
+        val words = "at your Mac"
+        assertContains(texts("strings_approval.xml").getValue("approval_answered_at_mac"), words)
+        val ours = texts("strings_chat.xml").filterKeys { it.endsWith("_at_mac") }
+        assertEquals(6, ours.size)
+        for ((name, text) in ours) assertTrue(text.endsWith(words), name)
+    }
+
+    @Test
+    fun chat_a_notice_with_right_to_left_letters_keeps_its_order() {
+        for (tool in listOf("\u05d0\u05d1 12 34", "\u0627\u0628\u062c (x)", "\u0590 12 34")) {
+            val sentence = "\u201c$tool\u201d was answered at your Mac."
+            assertNotEquals(sentence, seen(sentence), "this sample turns nothing")
+            val words = cardWords(sentence)
+            assertEquals(sentence, seen(words.drawn))
+            // What is read aloud has no sign of ours, and the note says how it is shown.
+            assertEquals(sentence, words.spoken)
+            assertTrue(words.explainsOrder)
+        }
+        val plain = "\u201cBash\u201d was answered at your Mac."
+        assertEquals(CardWords(plain, plain, explainsOrder = false), cardWords(plain))
     }
 }
