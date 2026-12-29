@@ -1,7 +1,7 @@
 //! What clients ask for on a control connection: the projects, to list, start, resume, name and stop
 //! sessions, to list and revoke devices, and to read the audit log. And what the daemon says by itself: what the
-//! setup sends to a device to try it out, see [`Tests`], and which session wants to be looked at, see
-//! `events.rs`.
+//! setup sends to a device to try it out, see [`Tests`], which session wants to be looked at, see
+//! `events.rs`, and which other device was paired, see [`Devices::follow`].
 //!
 //! What changes something is in the audit log first, with the device that asked. If that fails, it does not
 //! happen. A client names a project by a name from the list and a session by its id, and never a path.
@@ -254,11 +254,17 @@ async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
     };
     // From here on, so that a client which knows that it is connected misses nothing.
     let mut events = manager.events().follow(last);
+    let (missed, mut pairings) = here.devices.follow(&connection.device);
     let ready = ControlMessage::Link(ControlLink::Ready { proto: PROTO });
     if send(&to_client, &ready).await.is_err()
         || send_addresses(&to_client, &mut listening).await.is_err()
     {
         return;
+    }
+    for device in missed {
+        if send_paired(&to_client, device).await.is_err() {
+            return;
+        }
     }
 
     let ready = here.tests.enter(connection.device, to_client.clone());
@@ -295,6 +301,11 @@ async fn serve(mut connection: Connection, manager: Manager, tests: Tests) {
                     }
                 }
             }
+            Some(device) = pairings.recv() => {
+                if send_paired(&to_client, device).await.is_err() {
+                    break;
+                }
+            }
         }
     }
     // What has begun is in the audit log, so it is also done, with or without the client. That includes
@@ -315,6 +326,16 @@ async fn send_addresses(
         &ControlMessage::Event(ControlEvent::Addresses { addrs }),
     )
     .await
+}
+
+/// The name goes out as it is stored, and the client makes it safe to show.
+async fn send_paired(to_client: &Outgoing, device: Device) -> Result<(), SendError> {
+    let event = ControlEvent::DevicePaired {
+        fingerprint: device.fingerprint,
+        name: device.name,
+        ts: device.paired_at,
+    };
+    send(to_client, &ControlMessage::Event(event)).await
 }
 
 async fn send(to_client: &Outgoing, message: &ControlMessage) -> Result<(), SendError> {

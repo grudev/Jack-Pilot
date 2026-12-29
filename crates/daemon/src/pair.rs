@@ -17,6 +17,9 @@
 //! - **A key that is already paired** changes nothing and needs no question. It hears `paired`, because
 //!   that is true, and because a device that missed this answer the first time would never learn it
 //!   otherwise. The name it had stays.
+//! - **The limit:** the daemon trusts each program of the same user, so such a program can also ask for a code
+//!   and say yes itself. The daemon cannot tell. That is why each other device hears of a pairing: see
+//!   [`Devices::follow`].
 
 use std::ffi::{c_char, CStr};
 use std::sync::{Arc, Mutex};

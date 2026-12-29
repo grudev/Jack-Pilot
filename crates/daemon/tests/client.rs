@@ -1607,3 +1607,47 @@ fn client_build_leaves_the_program_of_the_daemon_alone() {
     assert_eq!(inode(&build_client()), first);
     assert_eq!(about(), before);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_listen_names_a_new_device() {
+    let mut setup = Setup::new(json!([])).await;
+    setup.pair();
+    let open = setup.pairing();
+    let listening = setup.client(&["listen"]);
+    until(&listening.errors, "Waiting for");
+    let dir = setup.root.join("tablet");
+    setup.pair_with(open, &dir, "Tab\u{202e}let");
+
+    let key = Identity::load_or_create(&dir).unwrap().fingerprint;
+    let list = std::fs::read(setup.root.join("state/devices.json")).unwrap();
+    let list: Value = serde_json::from_slice(&list).unwrap();
+    let mut devices = list["devices"].as_array().unwrap().iter();
+    let device = devices.find(|d| d["fingerprint"] == key.to_string());
+    let paired_at = device.unwrap()["paired_at"].as_u64().unwrap();
+    // The time as this machine shows it.
+    let mut date = std::process::Command::new("/bin/date");
+    date.args(["-r", &(paired_at / 1000).to_string(), "+%Y-%m-%d %H:%M"]);
+    let date = String::from_utf8(date.output().unwrap().stdout).unwrap();
+    let line = format!(
+        "Another device was paired with the Mac: \"Tab\\u202elet\", key {}, on {}. If you don't know it, \
+         look on the Mac with `jack-pilot devices` and remove it with `jack-pilot revoke`.\n",
+        key.short(),
+        date.trim()
+    );
+    until(&listening.said, &line);
+
+    // One that starts later says it too. A program gets the message as it came.
+    let later = setup.client(&["listen"]);
+    until(&later.said, &line);
+    let program = setup.client(&["--json", "listen"]);
+    let event = program.until(1, "a new device", |m| m["event"] == "device_paired");
+    let expected = json!({
+        "event": "device_paired",
+        "fingerprint": key.to_string(),
+        "name": "Tab\u{202e}let",
+        "ts": paired_at,
+    });
+    assert_eq!(event, expected);
+    // Every other command prints only its own answer.
+    assert_eq!(setup.ask(&["sessions"])["result"], "sessions");
+}

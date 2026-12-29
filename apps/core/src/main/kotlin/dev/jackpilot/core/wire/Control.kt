@@ -273,6 +273,28 @@ sealed interface ControlEvent : ControlMessage {
         }
     }
 
+    /**
+     * Another device was paired. That says nothing about who wanted it: a program that runs on the Mac as the
+     * same user can pair a key too, so never show it as approved. It can come again, also with each new
+     * connection: to show it once, compare [fingerprint] and [ts].
+     *
+     * @property fingerprint names the device in [ControlOp.RevokeDevice]. Show its short form
+     * @property name as the device sent it, so escape it before showing it
+     * @property ts when it was paired, in milliseconds since the Unix epoch
+     */
+    data class DevicePaired(
+        val fingerprint: Fingerprint,
+        val name: String,
+        val ts: Long,
+    ) : ControlEvent {
+        override fun toJson() = buildJsonObject {
+            put("event", "device_paired")
+            put("fingerprint", fingerprint.toString())
+            put("name", name)
+            put("ts", ts)
+        }
+    }
+
     companion object {
         internal fun read(fields: Fields, name: String): ControlEvent? = when (name) {
             "addresses" -> Addresses(
@@ -290,6 +312,9 @@ sealed interface ControlEvent : ControlMessage {
                     seq = number("seq"),
                     handled = flag("handled"),
                 )
+            }
+            "device_paired" -> with(fields) {
+                DevicePaired(fingerprint(), text("name"), number("ts"))
             }
             else -> null
         }

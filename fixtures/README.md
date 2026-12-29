@@ -73,7 +73,7 @@ In the last two cases, an `oldest_seq` above 1 in `ready` means that older histo
 - **`action`:** `log_created`, `paired`, `pairing_refused`, `connected`, `refused_key`, `refused_keys_left_out`, `started`, `resumed`, `stopped`, `renamed`, `prompt`, `interrupt`, `approved`, `denied`, `answered`, `answer_failed`, `revoked` or `unreadable`. More will come: show an unknown one with its name. An entry says that something was about to happen, not that it worked.
 - **`approved`, `denied`, `answered`:** what a device answered to a request, written before Jack gets the answer. `text` has the whole request: the tool and each field of its input, or the questions with what was chosen for them. If a device wanted to answer no question, it says `(declined)`. What the daemon denies by itself is only in the messages of the session.
 - **`answer_failed`:** the answer in an earlier entry of the same session did not count, or the daemon cannot know whether it did. `reason` says why. The daemon writes it, so it has no `by`.
-- **`by`:** the device that did it. Absent means at the Mac itself. A `paired` entry has the new device in `by`, and the person at the Mac approved it.
+- **`by`:** the device that did it. Absent means at the Mac itself. A `paired` entry has the new device in `by`. The yes to it came from the Mac, but not always from a person: a program that runs there as the same user can pair a key too, and the entry looks the same.
 - **`unreadable`:** the line in the log is damaged or cut off. It has no other field, and its `ts` is 0, so show no time and no device for it.
 - **Fields:** `session` (its `id`, and the `name` it had then), `device` (the revoked one), `text` (a prompt, or a request with its answer), `new_name`, `reason`, `count` and `last` (the short fingerprint of the last device that `count` counts). Each is there only for the actions that have it. A device may have no `name`.
 - **Escaping:** the daemon has made invisible and direction-changing characters visible, as `\u202e` and the like. Line breaks and tabs stay in `text`. In every field but `text`, the path of the home folder is `~`. A prompt can hold anything a person typed, also a password.
@@ -104,13 +104,27 @@ In the last two cases, an `oldest_seq` above 1 in `ready` means that older histo
 
 A client that comes back says in `last_event` of its `hello` which event it has: the largest `id` that it ever got, not the one that came last.
 
-- **With `last_event`:** after `ready` and `addresses` it gets the events after that one, and then new ones as they come. One that was handled meanwhile comes only as handled. It also gets the earlier questions that were handled when the event in `last_event` was the newest one, or later. The client may know that already, for example if it lost the connection while it was catching up. So an update with `handled` `true` can come again. No other event does, as long as the daemon has the one in `last_event`.
+- **With `last_event`:** after `ready` and `addresses` it gets the events after that one, and then new ones as they come. One that was handled meanwhile comes only as handled. It also gets the earlier questions that were handled when the event in `last_event` was the newest one, or later. The client may know that already, for example if it lost the connection while it was catching up. So an update with `handled` `true` can come again. No other `attention` does, as long as the daemon has the one in `last_event`.
 - **Without `last_event`:** nothing old, only new ones. A client that has no event yet sends none. With `0` it gets all that are kept.
 - **How many are kept:** 100, for all sessions together, also over a restart of the daemon. When there are more, the oldest goes. An event stays as long as its question is open, however old it is, and once it is handled it counts as new again. So a client that is connected hears that a question was handled, however many events came since it was asked. A client that was away for too many events can miss it: `pending` in the `ready` of the session says what is still open. If the daemon is killed or the disk is full, the newest can be missing.
-- **If the daemon does not have the event in `last_event`:** it is too old, or from another list because the state folder is a new one. Then the client gets all that are kept. Questions that were open for long can be among them although the client has them: it knows them by their `id`.
+- **If the daemon does not have the event in `last_event`:** it is too old, or from another list because the state folder is a new one, or it was sent but never saved, because the disk was full and the daemon was killed then. The client gets all that are kept, and it can have some of them already: questions that were open for long, and after a full disk and a kill also turns that have finished or ended with a problem. The client cannot know which case it is. So it compares the `id` of **every** event with those that it has, and not only with the largest one. One that it has is not new: it takes only `handled` from it.
 - **A client that takes its messages slowly:** it holds up no session. It gets each event in its last state, and misses those that are not kept any more by then.
 
 A client that does not know `attention` ignores it, like any unknown event.
+
+### When another device was paired
+
+`device_paired` is a control event that makes each pairing visible on the other devices. The daemon sends it to every control connection of every other paired device, once the new device is saved. The new device itself does not get it.
+
+- **What it means:** the daemon trusts a new key. It does not say who wanted that. The daemon trusts each program that runs on the Mac as the same user, so a command that somebody allowed once can pair a key of its own. Never show the event as a pairing that somebody approved. Show what was paired and when, and how to look and to remove it: `list_devices` and `revoke_device`, or `jack-pilot devices` and `jack-pilot revoke` on the Mac.
+- **`fingerprint`:** the full one, as in `list_devices`.
+- **`name`:** as the device sent it. Escape it before showing it. Anybody can choose any name, also that of another device, so show the short fingerprint too.
+- **`ts`:** when it was paired, the `paired_at` of `list_devices`.
+- **A device that was away:** right after `ready` and `addresses`, a new control connection gets one event for each device in the list, other than itself, that was paired later than itself and in the last 30 days, the oldest first. The hello has no field for it.
+- **It can come again:** with each new connection, and now and then twice on one connection. A client that wants to show it once compares `fingerprint` and `ts`. A key that was revoked and paired again has another `ts`, and that is news.
+- **What a device that was away is not told:** of a device that was revoked again meanwhile, of one that was paired more than 30 days ago, and of one that was paired later but has an earlier time, because the clock of the Mac was set back between the two pairings. `list_devices` has each device that is paired now, however old its pairing is.
+
+A client that does not know `device_paired` ignores it, like any unknown event.
 
 ### Permission requests and questions
 

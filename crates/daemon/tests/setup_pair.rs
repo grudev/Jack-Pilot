@@ -149,9 +149,12 @@ impl Device {
         timeout(PATIENCE, next).await.expect("no message came")
     }
 
-    /// The id of the test that comes next.
+    /// The id of the test that comes next. Before it, the device can hear of one that was paired after it.
     async fn test(&mut self) -> String {
-        let event = self.next().await;
+        let mut event = self.next().await;
+        while event["event"] == "device_paired" {
+            event = self.next().await;
+        }
         assert_eq!(event["event"], "test_message", "{event}");
         event["id"].as_str().unwrap().into()
     }

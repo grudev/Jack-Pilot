@@ -13,8 +13,9 @@
 //! **Control**, for everything that is not inside one session:
 //! 1. client: [`ControlHello`];
 //! 2. daemon: [`ControlLink::Ready`];
-//! 3. daemon: [`ControlEvent::Addresses`], and then each [`ControlEvent::Attention`] that the client missed,
-//!    if its hello named the last one it has;
+//! 3. daemon: [`ControlEvent::Addresses`], then a [`ControlEvent::DevicePaired`] for each device that was
+//!    paired after this one and not long ago, and then each [`ControlEvent::Attention`] that the client
+//!    missed, if its hello named the last one it has;
 //! 4. client: any number of [`ControlRequest`]s. The daemon answers each with one [`ControlReply`]
 //!    that has the same `id`, not always in order. A [`ControlEvent`] can come at any time. To
 //!    [`ControlEvent::TestMessage`] and [`ControlEvent::TestNotification`] the client answers with
@@ -423,6 +424,7 @@ impl Tagged for ControlMessage {
                 "test_message",
                 "test_notification",
                 "attention",
+                "device_paired",
             ],
         ),
     ];
@@ -457,6 +459,17 @@ pub enum ControlEvent {
     TestNotification { id: String, text: String },
     /// A session wants to be looked at. It comes again with the same `id` when it is `handled`.
     Attention(Attention),
+    /// Another device was paired. That says nothing about who wanted it: a program that runs on the Mac as the
+    /// same user can pair a key too. It can come again, also with each new connection: a client that wants to
+    /// show it once compares `fingerprint` and `ts`.
+    DevicePaired {
+        /// In full, as in [`DeviceInfo`].
+        fingerprint: Fingerprint,
+        /// As the device sent it, so escape it before showing it.
+        name: String,
+        /// When it was paired, in milliseconds since the Unix epoch.
+        ts: u64,
+    },
 }
 
 /// What a notification is made from. It can be on a lock screen, so apart from the name of the session it says

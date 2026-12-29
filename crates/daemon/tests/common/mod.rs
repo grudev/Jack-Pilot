@@ -605,7 +605,13 @@ impl Setup {
 
     /// The same for a client with its key in this folder.
     pub fn pair_as(&mut self, dir: &Path, name: &str) {
-        let (mut window, code) = self.pairing();
+        let open = self.pairing();
+        self.pair_with(open, dir, name);
+    }
+
+    /// The same with a pairing that is open already. The daemon stays the same, so whoever has connected since
+    /// then stays connected.
+    pub fn pair_with(&self, (mut window, code): (Window, PairingCode), dir: &Path, name: &str) {
         let command = self.client_command_in(dir, &["--json", "pair", "-", "--name", name]);
         let mut client = Client::start(command);
         client.types(&code.to_uri());

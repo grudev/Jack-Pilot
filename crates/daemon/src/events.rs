@@ -297,8 +297,10 @@ impl Events {
     /// The events for one client, from now on, and before them what it missed since `last`, the newest that it
     /// has. Without `last` it is a client that knows nothing of events, or a new one, and nothing is old news.
     ///
-    /// If `last` is not there, it is too old to be kept, or from another list. Then the client gets all that are
-    /// there. Of those it can have only questions that were open for long.
+    /// If `last` is not there, it is too old to be kept, from another list, or it was shown but never saved: the
+    /// disk was full, and then the daemon was killed. Then the client gets all that are there. It can have some of
+    /// them already: questions that were open for long, and in the last case finished turns too. So a client
+    /// compares the `id` of every event with those that it has.
     pub fn follow(&self, last: Option<u64>) -> Follower {
         let mut shown = self.0.shown.subscribe();
         let list = self.list();

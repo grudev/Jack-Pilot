@@ -218,6 +218,8 @@ class SamplesTest {
             attention(1_700_000_360_000, AttentionKind.DONE, seq = 58, handled = false),
         "control_event.attention.problem.json" to
             attention(1_700_000_720_000, AttentionKind.PROBLEM, seq = 73, handled = false),
+        "control_event.device_paired.json" to
+            Known(ControlEvent.DevicePaired(tabletKey, "My tablet", 1_700_000_120_000)),
     )
 
     /** The daemon takes the time as the id, unless that is not larger than the last one. */
@@ -465,6 +467,18 @@ class SamplesTest {
         val kinds = events.values.map { ((it as Known).message as ControlEvent.Attention).kind }
         val all = setOf(AttentionKind.DONE, AttentionKind.PROBLEM, AttentionKind.QUESTION)
         assertEquals(all, kinds.toSet())
+    }
+
+    @Test
+    fun device_paired_matches_the_sample() {
+        val file = "control_event.device_paired.json"
+        checkAll(mapOf(file to controlMessages.getValue(file)), ControlMessage::decode)
+        // Nothing that sounds as if somebody had approved it.
+        assertEquals(setOf("event", "fingerprint", "name", "ts"), json(read(file)).keys)
+        // The same device as in the list, which has the time as `paired_at`.
+        val event = (controlMessages.getValue(file) as Known).message as ControlEvent.DevicePaired
+        val tablet = devices.single { it.fingerprint == event.fingerprint }
+        assertEquals(tablet.name to tablet.pairedAt, event.name to event.ts)
     }
 
     @Test
