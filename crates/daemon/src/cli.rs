@@ -75,7 +75,7 @@ enum Command {
     /// Pair a phone: show a code for it, and ask before it is trusted.
     ///
     /// The code works once, for 5 minutes. This needs the running daemon, and only runs in a terminal,
-    /// also over SSH, and not from Jack.
+    /// also over SSH, and not from Jack. The other paired devices are told of the new one.
     Pair {
         #[command(flatten)]
         state: StateDir,

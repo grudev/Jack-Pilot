@@ -307,7 +307,8 @@ async fn setup_pair_says_what_failed() {
     assert_eq!(go(&wizard, PATIENCE, NEVER), Ended::Well);
     let what =
         "not confirmed. The device is connected, but it did not answer. An older app does not \
-                know the test.";
+                know the test. A phone does not confirm a notification while Android's settings do not \
+                allow the app to show any.";
     wizard.says(&[
         &format!("Test message: {what}"),
         &format!("Test notification: {what}"),

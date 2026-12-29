@@ -400,7 +400,7 @@ p{max-width:34em;text-wrap:pretty}
         <div data-at="0" data-out=".19"><h2>Ask your Mac for a code</h2><p class="soft">Run one command. You can do it over SSH too, so you needn’t be at the desk.</p></div>
         <div data-at=".19" data-out=".38"><h2>Point the phone at it</h2><p class="soft">The code holds your Mac’s private address, its key’s fingerprint and a secret that works once, for five minutes.</p></div>
         <div data-at=".38" data-out=".57"><h2>The phone checks the Mac</h2><p class="soft">It compares the key it meets on the network with the one in the code. An impostor would fail here, before the secret is sent.</p></div>
-        <div data-at=".57" data-out=".78"><h2>You confirm the phone</h2><p class="soft">The phone sends its own key. Nothing is trusted until you say yes in the terminal.</p></div>
+        <div data-at=".57" data-out=".78"><h2>You confirm the phone</h2><p class="soft">The phone sends its own key. Compare it with the one in the terminal and say yes. Your other paired devices hear of it.</p></div>
         <div data-at=".78"><h2>Plugged in, code burned</h2><p class="soft">Both sides now know each other’s key. The code is useless, even to someone who took a photo of it.</p></div>
       </div>
       <ol class="steps" id="steps" aria-label="Pairing steps"></ol>
@@ -439,8 +439,8 @@ p{max-width:34em;text-wrap:pretty}
         <div data-at="0" data-out=".1"><h2>Pick a project, start flying</h2><p class="soft">The phone lists only the folders you’ve allowed. Name the session, and its alerts carry that name.</p></div>
         <div data-at=".1" data-out=".28"><h2>Say what you want</h2><p class="soft">Your Mac and your phone show the same session, step for step.</p></div>
         <div data-at=".28" data-out=".4"><h2>Put the phone away</h2><p class="soft">The session lives on your Mac, so Jack carries on without you.</p></div>
-        <div data-at=".4" data-out=".5"><h2>Jack asks before it acts</h2><p class="soft">The lock screen names the session and says Jack has a question. The command itself stays private.</p></div>
-        <div data-at=".5" data-out=".64"><h2>You decide, with a fingerprint</h2><p class="soft">You see the exact command. Approving needs your fingerprint. Go on, choose one on the phone.</p></div>
+        <div data-at=".4" data-out=".5"><h2>Jack asks before it acts</h2><p class="soft">The lock screen says Jack has a question, and names the session unless your phone hides that. The command itself stays private.</p></div>
+        <div data-at=".5" data-out=".64"><h2>You decide, with a fingerprint</h2><p class="soft">You see the exact command. Approving needs your fingerprint or your screen lock. Go on, choose one on the phone.</p></div>
         <div data-at=".64" data-out=".8"><h2>Lose signal, lose nothing</h2><p class="soft">Every step is numbered. When you’re back, the phone asks for whatever it missed.</p></div>
         <div data-at=".8"><h2 id="endT">Landed</h2><p class="soft" id="endP">The fix is in and the tests pass. You never sat down at your desk.</p></div>
       </div>
@@ -492,7 +492,7 @@ p{max-width:34em;text-wrap:pretty}
 
 <section class="alerts wrap" id="alerts" data-bg="#142250">
   <h2>If the app is asleep</h2>
-  <p class="soft" style="margin-top:1.2rem">Android may shut the app down to save battery. Alerts then take a second private route, on servers your team runs. Google’s push service isn’t involved.</p>
+  <p class="soft" style="margin-top:1.2rem">Android may shut the app down to save battery. Alerts then take a second private route, on servers your team runs. Google’s push service isn’t involved. This route isn’t built yet.</p>
   <div class="relay" id="relay"><div class="prog"></div>
     <div class="node" style="--c:var(--blue)"><h4>Your Mac</h4><p>Encrypts the alert so only your phone can read it.</p></div>
     <div class="node" style="--c:var(--mint)"><h4>Your ntfy server</h4><p>Passes it on unread, and keeps it for up to 12 hours if the phone is offline.</p></div>
@@ -516,11 +516,11 @@ p{max-width:34em;text-wrap:pretty}
 <section class="scene homing" id="done" data-bg="#0b2a4a" aria-label="How your phone hears that Jack is done">
   <div class="pin wrap">
     <div class="caps">
-      <div data-at="0" data-out=".16"><h2>Jack finishes the job</h2><p class="soft">Your phone is in your pocket and the app is asleep. Here’s how the news reaches you.</p></div>
+      <div data-at="0" data-out=".16"><h2>Jack finishes the job</h2><p class="soft">Your phone is in your pocket and the app is asleep. Here’s how the news will reach you once that route is built.</p></div>
       <div data-at=".16" data-out=".34"><h2>Your Mac seals the news</h2><p class="soft">It writes a short alert, then encrypts it. Only Jack Pilot on your phone can open it.</p></div>
       <div data-at=".34" data-out=".6"><h2>Your own server passes it on</h2><p class="soft">The alert crosses the private network to ntfy, which your team runs. Google’s push service isn’t involved.</p></div>
       <div data-at=".6" data-out=".74"><h2>The phone catches it</h2><p class="soft">The ntfy app keeps one quiet connection open. It hands the sealed alert to Jack Pilot, which wakes up and opens it.</p></div>
-      <div data-at=".74" data-out=".89"><h2>Your phone buzzes</h2><p class="soft">The lock screen shows the session’s name and that Jack is done. You choose the name, so it reveals only what you want.</p></div>
+      <div data-at=".74" data-out=".89"><h2>Your phone buzzes</h2><p class="soft">The lock screen says that Jack is done, and names the session unless your phone hides that. You choose the name.</p></div>
       <div data-at=".89"><h2>One tap and you’re back</h2><p class="soft">Jack Pilot reconnects to your Mac and fetches everything you missed.</p></div>
     </div>
     <div class="flight" id="flight" aria-hidden="true">
@@ -557,13 +557,13 @@ p{max-width:34em;text-wrap:pretty}
 <section class="close wrap" id="close" data-bg="#0f1338">
   <h2>Your Mac flies. You hold the stick.</h2>
   <ol class="miles">
-    <li class="now"><b>The connection</b>Daemon, pairing and guided setup. Being built now.</li>
-    <li><b>Approvals</b>A small addition to Jack gives the daemon its private control line.</li>
-    <li><b>The Android app</b>Chat, approvals with a fingerprint, and alerts.</li>
-    <li><b>Alerts while asleep</b>ntfy running on our own server.</li>
-    <li><b>Teams</b>Separate permissions to view, steer and approve.</li>
+    <li><b>The connection</b>Daemon, pairing and guided setup. Built, and still early.</li>
+    <li><b>Approvals</b>Built, but they need a small addition to Jack that no released version has.</li>
+    <li class="now"><b>The Android app</b>Chat, approvals with a fingerprint, and alerts while it’s connected. Built, but approvals and alerts haven’t been tried on a real phone.</li>
+    <li><b>Alerts while asleep</b>Planned: ntfy running on your own server.</li>
+    <li><b>Teams</b>Planned: separate permissions to view, steer and approve.</li>
   </ol>
-  <p class="fine">This page shows the planned design. Projects, keys and commands on it are examples.</p>
+  <p class="fine">This page shows the planned design. The README says what works today. Projects, keys and commands on it are examples.</p>
 </section>
 </main>
 <script>const QR="1111111001101000101111111100000100001001110100000110111010110110001010111011011101010001110101011101101110101011000000101110110000010110110110010000011111111010101010101111111000000001010101000000000010111110000011111011111001000110100000100110001000100100101001101110000011100110101001010110001000110010011100011110001111101100011000100110010010110010110111101001111101101111010110111101011010110000101010101111010111111010000000000101101011000110001111111000001010101011011100000101100001010001000010111010110111111111111001011101010010101001011111101110101110111100010000110000010000100101100000011111111010111110010111111";

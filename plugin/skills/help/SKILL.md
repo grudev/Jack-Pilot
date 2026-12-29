@@ -1,6 +1,6 @@
 ---
 name: help
-description: Answers questions about Jack Pilot, the program that lets a paired phone follow and steer the Jack sessions on a Mac. Use it when the user asks how to pair a phone, what to do about a lost phone, what the phone may do, why the phone can't reach the Mac, why Jack can't start in a session from the phone, or how to undo the setup.
+description: Answers questions about Jack Pilot, the program that lets a paired phone follow and steer the Jack sessions on a Mac. Use it when the user asks how to pair a phone, what to do about a lost phone, what the phone may do, when it gets a notification, why the phone can't reach the Mac, why Jack can't start in a session from the phone, or how to undo the setup.
 ---
 
 # Help with Jack Pilot
@@ -23,7 +23,7 @@ Answer from this text, in plain words, and only what was asked. If the answer is
 
 The code works once, for 5 minutes. Nobody else may see it. A device that was paired before is recognized, and nothing changes.
 
-**The test in the setup.** After the pairing, the setup sends a test message and a test notification. Today's app reads them but does not confirm them yet, so the setup says that the device is connected but did not answer, and that an older app does not know the test. It says that for the newest app too. The phone is paired all the same, and a no to "Try again?" ends the setup well. `jack-pilot-client listen` confirms both tests.
+**The test in the setup.** After the pairing, the setup sends a test message and a test notification. The app confirms each one that it could show, and so does `jack-pilot-client listen`. If the setup says that the device is connected but did not answer, there are two usual reasons. An older app does not know the test. And the app does not confirm a notification while Android does not allow it to show any. That is so on a new phone, because the app asks for it only when its first session runs. The user can allow notifications for Jack Pilot in Android's settings and answer "Try again?" with y. The phone is paired all the same, and a no ends the setup well.
 
 ## A lost phone
 
@@ -32,17 +32,33 @@ The code works once, for 5 minutes. Nobody else may see it. A device that was pa
 
 Another paired phone can do it too, under "Devices" in the app. The sessions go on. If the phone also had access to a VPN, its administrator has to take that away. Any paired device can remove any other one, so a stolen phone could do that too: it is best to be quick, and to do it at the Mac.
 
+## A new device that the user does not know
+
+When a device is paired, the other paired devices are told: the app shows its name, its key and the time, and so does `jack-pilot-client listen`. One that was not connected hears of it when it connects again, if the new device is still in the list and was paired in the last 30 days. The Mac cannot know who confirmed a pairing: any program that runs as the user can do it. So this makes such a pairing visible, not impossible. If the user does not know the device, they remove it like a lost phone.
+
 ## What the phone may do
 
 It can see the names of the project folders that were chosen on the Mac, start, resume, rename and stop sessions there, send prompts and read what happens in the sessions. It can list and remove paired devices, and read the audit log.
 
 It can't choose folders, pair a device or change the setup. And today:
 
-- **Nobody can approve anything from the phone yet.** Jack asks before it runs a shell command. A released Jack can't pass that question on, so shell commands are refused. It needs a Jack with the option `--bridge-fd`. With one, a paired computer can answer in `jack-pilot-client chat`, but the phone app can't yet. A command that somebody approves can do whatever the user can do on this Mac, so they should approve only what they understand. It could also let in a device of its own, or use the key of a terminal client on this Mac, and approve later requests with it. So it is good to look at the list of devices now and then, with `jack-pilot devices`.
-- It can't interrupt Jack in the middle of its work. That needs such a Jack too, and then only `jack-pilot-client` can do it. The phone can stop the session.
-- There is no notification when Jack is done.
+- **With a released Jack, nobody can approve or answer anything.** Jack asks before it runs a shell command. A released Jack can't pass that question on, so it refuses shell commands by itself. It needs a Jack with the option `--bridge-fd`, which no released one has.
+- **With such a Jack**, the app can approve, deny and answer. For a yes, Android asks for the fingerprint, or for the screen lock on a phone where no fingerprint and no equally strong face is set up. A paired computer can do it in `jack-pilot-client chat`, or with the commands `approve`, `deny` and `answer` of `jack-pilot-client`. A command that somebody approves can do whatever the user can do on this Mac, so they should approve only what they understand. It could also let in a device of its own, or use the key of a terminal client on this Mac, and approve later requests with it. So it is good to look at the list of devices now and then, with `jack-pilot devices`.
+- **Interrupting Jack in the middle of its work** needs such a Jack too. Then the app has Stop in the chat, and `jack-pilot-client` has Ctrl-C in its chat and the command `interrupt`. With any Jack, the phone can stop the whole session.
+- Approvals, answers, Stop and notifications in the app have not been tried on a real phone yet.
 
 Jack does change files in the folder of the session without asking, and MCP tools run without asking. A guard refuses calls of Jack's file tools that would change files which can start commands later, such as those in `.jack` and `.git`, and it keeps these tools out of Jack Pilot's own folder. It refuses before Jack asks anybody, so no answer lifts that.
+
+## Notifications
+
+The app tells the user when Jack is done or hit a problem, with any Jack. That Jack has a question is told only with a Jack that has `--bridge-fd`. On a locked screen the notification has the name of the session, or only "Jack is done" if Android hides private things there. Commands, questions, projects and results are in neither.
+
+If none comes:
+
+- The app is only connected while it is open on the screen, or while a session is active that this phone started, resumed or opened. There is no push yet. What it missed, it tells when it connects again, as far as the Mac still has it.
+- Android may cut the connection while the phone sleeps, unless the app is allowed to stay connected. The app asks for that.
+- Notifications may be off for the app in Android's settings, or the session may be muted in its menu on the home screen.
+- There is none for a session whose chat is on the screen.
 
 ## What trust means
 
@@ -74,7 +90,7 @@ Go through these in order:
 The user runs `jack-pilot setup --undo` in a terminal. It takes back what the setup changed, the newest first, and can be stopped and run again.
 
 - Paired devices stay trusted: they can connect as soon as a daemon runs. The undo says so on the way, and only for those that the setup itself paired. `jack-pilot devices` lists all of them.
-- The key of the Mac, the logs and `config.json` stay in `~/.jack-pilot`. The undo says so when it removes the daemon, and shows how to delete them.
+- The key of the Mac, the logs, `config.json` and `events.json` stay in `~/.jack-pilot`. `events.json` has the names of sessions. The undo says so when it removes the daemon, and shows how to delete them.
 - So its last line can say that nothing is left to undo, although a phone is still paired.
 - At the end it lists what else is left, for example a change that the user chose to keep, or files of a change to SSH that never began. If it shows a command that deletes such files, that command is for right then and not to be kept.
 - If the setup was stopped while it had the daemon off, the next run starts it again, or says that it is off and how to start it. The undo removes the daemon that the setup installed, so that one stays off. Only if a launchd agent from before the setup is left, the undo starts that one again, or says how to start it.

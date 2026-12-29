@@ -1,6 +1,7 @@
 //! The audit log: who sent, approved or denied what, and when. `audit.log` in the state folder, one
-//! JSON object per line, only ever added to. Paired devices can read it in pages,
-//! without the name of who approved a pairing; nothing can change or delete an entry.
+//! JSON object per line, only ever added to. Paired devices can read it in pages, without
+//! `approved_by` of a pairing; nothing can change or delete an entry. A pairing was confirmed by a
+//! program that runs as the user in `approved_by`, which is no proof that a person said yes.
 //!
 //! An action that cannot be recorded must not happen. So [`Audit::record`] comes first, and the
 //! function that acts asks for the [`Recorded`] that only it can give:
@@ -119,7 +120,7 @@ pub enum Action<'a> {
     LogCreated,
     /// The device in [`Who`] becomes a trusted one.
     Paired {
-        /// The person who approved it.
+        /// The user of this daemon. A program that runs as this user confirmed it; nobody knows more.
         approved_by: &'a str,
     },
     PairingRefused {

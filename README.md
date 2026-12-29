@@ -110,10 +110,10 @@ The last step of the setup pairs a device. To pair another one later, run `jack-
 2. In the app, tap **Scan code**, or paste the text. The app then shows the key of the Mac, which has to be the one that the terminal shows. Tap **Pair this phone**. On a computer, run `jack-pilot-client pair` and paste the text.
 3. The device shows its own key, and the terminal asks whether to allow the device with this key. Compare the two, and type `y` if they are the same. The question ends after a minute.
 
-**The test in the setup.** A device is paired after step 3, but only the terminal client confirms the test today:
+**The test in the setup.** A device is paired after step 3. Then the setup sends it the test:
 
-- **Terminal client:** run `jack-pilot-client listen` on it. It shows and confirms the message and the notification.
-- **Phone:** the app reads the test but doesn't confirm it yet. So the setup says that the device is connected, but did not answer, and that "an older app does not know the test". It says so for the newest app too. Your phone is paired all the same. Answer the question "Try again?" with Enter, and the setup ends well.
+- **Phone:** leave the app open. It shows the message and the notification, and confirms each one that it could show. Android allows a new app no notifications until you say yes, and this app asks for that only when its first session runs. So on a new phone the notification is not confirmed at first. Allow notifications for Jack Pilot in Android's settings, and answer the question "Try again?" with `y`. An older app doesn't know the test at all. The phone is paired in any case, and with Enter the setup ends well.
+- **Terminal client:** run `jack-pilot-client listen` on it. It shows and confirms both.
 
 **A lost phone:** remove it at once.
 
@@ -123,6 +123,29 @@ jack-pilot revoke <name>    # its connections close, and it can't connect again
 ```
 
 You can also do this in the app of another paired phone. If the lost phone had access to your VPN, ask its administrator to take that away.
+
+## What the app does
+
+- **Sessions:** it starts, resumes, renames and stops sessions in the folders that you chose on the Mac. You send prompts and read what Jack does.
+- **Devices and audit log:** it lists the paired devices, removes one, and shows the audit log.
+- **Notifications:** it tells you when Jack is done or hit a problem. See [below](#notifications).
+- **Approve, deny, answer, and stop a turn:** only [with a Jack that has `--bridge-fd`](#with-a-jack-that-has---bridge-fd), and no released one has it. With the Jack that you can get today, Jack refuses by itself what would need a yes.
+
+Approvals, answers, stopping a turn and notifications have **not been tried on a real phone yet**. Approving, denying and answering were tried on an Android emulator, with a Jack that has the option and a scripted model.
+
+### Notifications
+
+"Jack is done" and "Jack hit a problem" come with any Jack. "Jack has a question" needs a Jack with `--bridge-fd`. The app also tells you when another device was paired with your Mac, and when it has lost the Mac for two minutes while it knows that Jack is working.
+
+**On a locked screen** a notification about a session has the session's name, such as "login-fix: Jack is done". If Android hides private things there, it says only "Jack is done". Commands, questions, projects and results are in neither.
+
+**When none comes:**
+
+- **The app isn't connected.** It stays connected only while it is open on the screen or has an active session: one that this phone started, resumed or opened, and that still runs. There is no push yet that could wake it. When it connects again, it tells you what it missed, as far as the Mac still has it: about the last 100 events.
+- **Android can cut the connection** while the phone sleeps. The app asks whether it may stay connected then.
+- **The Mac was away for too long.** After about 12 hours in which it didn't answer, the app stops trying and says so.
+- **Notifications aren't allowed** for the app in Android's settings, or the session is muted in its menu on the home screen.
+- **The chat of that session is on the screen.**
 
 ## See what is set up
 
@@ -143,7 +166,7 @@ This takes back what the setup changed, the newest first. You can stop it and ru
 Two things stay, and the undo says so on the way, not at the end:
 
 - **Paired devices** stay trusted: they can connect as soon as a daemon runs. The undo only mentions those that the setup itself paired. See all of them with `jack-pilot devices` and remove one with `jack-pilot revoke`.
-- **The key of this Mac, the logs and `config.json`** stay in `~/.jack-pilot`. When the undo removes the daemon, it says so and shows how to delete them.
+- **The key of this Mac, the logs, `config.json` and `events.json`** stay in `~/.jack-pilot`. `events.json` has the latest events for notifications, with the names of the sessions. When the undo removes the daemon, it says so and shows how to delete them.
 
 So the last line can say that nothing is left to undo, although your phone is still paired.
 
@@ -153,8 +176,9 @@ If you stopped the setup while it had the daemon off for a moment, the next `set
 
 ## Security
 
-- **Each device has a key of its own.** You approve it once, at the Mac. The phone keeps its key in the Android Keystore. Being in your network or VPN is not enough to connect.
+- **Each device has a key of its own.** The Mac trusts it after a pairing, which a program on the Mac that runs as your user has to confirm. `jack-pilot pair` does that after your `y`. The phone keeps its key in the Android Keystore. Being in your network or VPN is not enough to connect.
 - **Both sides prove their key** on every connection, with TLS 1.3. The phone knows the key of the Mac from the pairing code.
+- **A new pairing is told to the other paired devices.** Any program that runs as your user can pair a device and confirm that itself, and the Mac can't tell this from your `y`. So the app and `jack-pilot-client listen` show each new device with its name, its key and the time. One that wasn't connected hears of it when it connects again, if the new device is still in the list and was paired in the last 30 days. This makes such a pairing visible, not impossible. If you don't know a device, remove it.
 - **Private addresses only.** The daemon refuses to listen on a public address or on all interfaces at once.
 - **No outside service.** Jack Pilot contacts none while it runs: no account, no relay, no telemetry. Jack itself still talks to the model that you gave it.
 - **Shell commands are refused in these sessions.** Jack asks before it runs one, and a released Jack can't pass that question on. That needs a Jack with the option `--bridge-fd`: see [below](#with-a-jack-that-has---bridge-fd).
@@ -170,19 +194,20 @@ Sessions only start in folders that Jack trusts. Jack reads the settings, hooks,
 
 No released Jack has this option. With a released one, `jack-pilot-client chat` says at the start of a session that approvals and interrupts are not available. With one that has the option:
 
-- **Approvals:** Jack asks before it runs a shell command, and waits. A paired device answers with the terminal client, in `jack-pilot-client chat` or with its commands `approve` and `deny`. Questions that Jack asks are answered in that chat too, or with `answer`. The first answer that Jack takes counts. It is in the audit log with the whole command or question.
-- **Interrupting:** Ctrl-C in that chat, or `jack-pilot-client interrupt`, stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device. A command that has run for about 15 seconds by then may go on running, because Jack moves it to the background.
-- **The phone app** can do none of this yet.
-- **Not fully tested yet:** automatic tests approve, deny, answer and interrupt with the terminal client, the daemon and a real Jack that has this option. They use a scripted model, and everything runs on one Mac as the same user. The check with the terminal client on another account or another machine is still open: a person has to do it. A check with a real model is still open too.
+- **Approvals in the app:** Jack asks before it runs a shell command, and waits. The app shows the whole request. Approve works once you have seen its end, and then Android asks for your fingerprint, or for a face if Android counts it as equally strong (class 3). On a phone where neither is set up, it asks for the screen lock. Without a screen lock the phone can deny, but not approve. Deny needs none of this, and neither do answers to Jack's questions. A notification has a button to deny, but none to approve.
+- **Approvals in the terminal client:** in `jack-pilot-client chat`, or with its commands `approve` and `deny`. Questions that Jack asks are answered in that chat too, or with `answer`.
+- **Several devices:** the first answer that Jack takes counts. It is in the audit log with the whole command or question.
+- **Interrupting:** Stop in the app's chat, Ctrl-C in the terminal client's chat, or `jack-pilot-client interrupt` stops the turn that runs when the interrupt reaches Jack. That can be the turn of the next prompt already, also of one from another device. A command that has run for about 15 seconds by then may go on running, because Jack moves it to the background.
+- **Not fully tested yet:** nobody has tried this with the app on a real phone. For the terminal client, tests approve, deny, answer and interrupt with the terminal client, the daemon and a real Jack that has this option. They use a scripted model, everything runs on one Mac as the same user, and a plain `cargo test` leaves them out. The check with the terminal client on another account or another machine is still open: a person has to do it. A check with a real model is still open too.
 
-**A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
+**A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. The other paired devices would hear of the new one, but not that another program uses a key that is already paired. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
 
 ## What doesn't work yet
 
-- **Approvals and questions:** you can't allow a shell command or answer a question. That needs a Jack with the option `--bridge-fd`, which no released one has, and even then it works only [with the terminal client](#with-a-jack-that-has---bridge-fd), not in the app.
-- **Notifications:** the phone doesn't tell you when Jack is done or needs you.
-- **Interrupting:** you can stop a session, but not a single answer. The same holds here: it needs such a Jack and the terminal client.
-- **The test of the setup** isn't confirmed by the app, see [Pairing](#pairing).
+- **Approvals and questions:** you can't allow a shell command or answer a question. The app and the terminal client can do it, but only [with a Jack that has `--bridge-fd`](#with-a-jack-that-has---bridge-fd), and no released one has it.
+- **Interrupting:** you can stop a session, but not a single turn. That needs such a Jack too.
+- **Notifications while the app isn't connected:** there is no push yet, see [Notifications](#notifications).
+- **On a real phone** nobody has tried approvals, answers, stopping a turn or notifications yet.
 - **Away from home** you need a WireGuard that somebody else runs. Without one, phone and Mac have to be in the same network.
 - **After a restart** of the Mac nothing runs until you have logged in.
 
@@ -214,5 +239,7 @@ No released Jack has this option. With a released one, `jack-pilot-client chat` 
 cargo test --workspace --locked
 cd apps && ./gradlew test
 ```
+
+`cargo test` leaves out the tests that start a real Jack, and those that start an agent in launchd. They are marked with `#[ignore]`.
 
 [MIT License](LICENSE)
