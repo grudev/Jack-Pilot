@@ -11,8 +11,11 @@ import kotlinx.serialization.json.JsonPrimitive
 /** The most characters of a request in Android's own question. The sheet has all of it. */
 private const val IN_QUESTION = 200
 
-/** What says most about a request, so it comes first. The others follow as Jack sent them. */
-private val MainFields = listOf("command", "file_path", "notebook_path", "url")
+/**
+ * What says most about a request, so it comes first. The others follow in the order in which they came.
+ * That can be the alphabet's, which would put the new text of an edit above the old one.
+ */
+private val MainFields = listOf("command", "file_path", "notebook_path", "url", "old_string")
 
 private val Edits = setOf("Write", "Edit", "MultiEdit", "NotebookEdit")
 

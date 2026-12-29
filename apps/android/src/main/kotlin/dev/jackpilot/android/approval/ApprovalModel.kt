@@ -139,6 +139,15 @@ internal class ApprovalModel(
         if (place.top >= place.viewTop && place.bottom <= place.viewBottom) open.isEndSeen = true
     }
 
+    /**
+     * The sheet's window has come to the front. Whatever lay over it, nobody saw the sheet under it, and a
+     * second tap may still be for what was there. Only Android's question for this yes changes nothing:
+     * its success can come after its window has gone.
+     */
+    fun uncovered(open: OpenRequest) {
+        if (sheet === open && yes == null) open.lookAnew()
+    }
+
     /** The activity stops, turns or ends, or the sheet is not drawn any more. */
     fun stopped() {
         withdraw()

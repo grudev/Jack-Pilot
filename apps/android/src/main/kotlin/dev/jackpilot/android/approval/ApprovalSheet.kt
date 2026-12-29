@@ -29,7 +29,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -60,8 +62,15 @@ import dev.jackpilot.android.ui.theme.JackSizes
 import dev.jackpilot.android.ui.theme.JackType
 import dev.jackpilot.core.wire.QuestionRequest
 
-/** The most height of the texts above the buttons: a long one scrolls and leaves room for the buttons. */
-private val ProblemsHeight = 140.dp
+/** The most height of the texts above the buttons. What is longer scrolls. */
+private val TextsHeight = 224.dp
+
+/**
+ * How high the texts above the buttons may be in a sheet with this much [room], in pixels. The list gets
+ * what they leave. With large letters on a phone that lies on its side that could be less than its last
+ * item needs, and then nobody could ever get to the end and approve.
+ */
+internal fun textsHeight(room: Int, most: Int): Int = minOf(most, room / 3)
 
 /** What Jack asks, for as long as the Mac says that it is open. */
 @Composable
@@ -104,7 +113,11 @@ internal fun ApprovalSheet(model: ApprovalModel) {
 /** Tells the model what is on the screen. It is a part of the sheet, so it begins with its window. */
 @Composable
 private fun Watch(model: ApprovalModel, open: OpenRequest, look: SheetLook) {
-    LaunchedEffect(model, open, look, open.look) {
+    // Another sheet of ours or Android's own windows can lie over this one, and then nobody sees it.
+    val isInFront = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(model, open, isInFront) { if (isInFront) model.uncovered(open) }
+    LaunchedEffect(model, open, look, open.look, isInFront) {
+        if (!isInFront) return@LaunchedEffect
         withFrameNanos {}
         model.shown(open)
         snapshotFlow { placeOf(look) }.collect { place ->
@@ -151,15 +164,7 @@ private fun Actions(
     val isShort = why == R.string.approval_more && !look.list.canScrollForward
     val reason = why?.let { stringResource(it) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Problems(open.problem, model.noticeOn(open)?.word)
-        reason?.takeIf { !isShort }?.let {
-            Text(
-                it,
-                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                color = JackColors.SecondaryText,
-                style = JackType.Small,
-            )
-        }
+        Texts(open.problem, model.noticeOn(open)?.word, reason?.takeIf { !isShort })
         DecisionButtons(
             denyText = stringResource(
                 if (isQuestion) R.string.approval_decline else R.string.approval_deny,
@@ -310,18 +315,35 @@ private fun Quiet(text: String) {
     )
 }
 
-/** What stands in the way of a yes, and what became of the last answer. The newer one is first. */
+/**
+ * What stands in the way of a yes, what became of the last answer, and why a button waits. The first of
+ * them is the newer one of the first two, and the last one is also the state of Approve or Send.
+ */
 @Composable
-private fun Problems(problem: Word?, notice: Word?) {
-    if (problem == null && notice == null) return
+private fun Texts(problem: Word?, notice: Word?, reason: String?) {
+    if (problem == null && notice == null && reason == null) return
     val scroll = rememberScrollState()
     LaunchedEffect(problem, notice) { scroll.scrollTo(0) }
     Column(
-        Modifier.heightIn(max = ProblemsHeight).verticalScroll(scroll),
+        Modifier
+            .layout { texts, room ->
+                val most = textsHeight(room.maxHeight, TextsHeight.roundToPx())
+                val placed = texts.measure(room.copy(minHeight = 0, maxHeight = most))
+                layout(placed.width, placed.height) { placed.place(0, 0) }
+            }
+            .verticalScroll(scroll),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         problem?.let { Problem(said(it)) }
         notice?.let { Problem(said(it)) }
+        reason?.let {
+            Text(
+                it,
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = JackColors.SecondaryText,
+                style = JackType.Small,
+            )
+        }
     }
 }
 

@@ -32,6 +32,17 @@ class RequestTextTest {
         return fields
     }
 
+    /** The fields as the Mac sends them: sorted by name. */
+    @Test
+    fun approval_an_edit_shows_the_old_text_before_the_new() {
+        val edit = """{"file_path":"src/cart.rs","new_string":"b","old_string":"a","replace_all":false}"""
+        assertEquals(
+            listOf("file_path", "old_string", "new_string", "replace_all"),
+            read(piecesOf(permission("r-1", edit, tool = "Edit"))).map { it.first }
+                .filter { !it.startsWith("#") },
+        )
+    }
+
     @Test
     fun approval_every_field_is_shown_whole() {
         // Without line breaks, which end a piece here and there.

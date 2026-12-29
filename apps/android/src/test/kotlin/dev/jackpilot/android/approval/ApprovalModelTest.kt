@@ -112,6 +112,43 @@ class ApprovalModelTest {
     }
 
     @Test
+    fun approval_a_sheet_that_was_covered_begins_anew() {
+        line.open(first)
+        val open = rig.sheet()
+        rig.seeTheEnd(open)
+
+        // Another sheet lay over it, and its last tap comes twice.
+        model.uncovered(open)
+        model.shown(open)
+        assertFalse(open.isEndSeen, "nobody saw it under the other one")
+        rig.clock += DEAF_MS - 1
+        rig.seeTheEnd(open)
+        model.deny(open)
+        model.approve(open, prompt)
+        assertTrue(line.decisions.isEmpty() && prompt.asked.isEmpty(), "the tap was for the other one")
+        rig.clock += 1
+
+        // Android's own question lies over it, too, and goes before it says who it was.
+        val asked = rig.askForYes(open)
+        model.uncovered(open)
+        asked.step(YesStep.Succeeded)
+        assertEquals(listOf(first to Decision.Allow), line.decisions)
+    }
+
+    /** In dp, with letters twice as large as usual. */
+    @Test
+    fun approval_the_texts_above_the_buttons_leave_room_for_the_end() {
+        val end = 52
+        val buttons = 60
+        val gaps = 24
+        // From a small phone on its side to a tablet.
+        for (room in 250..1_200) {
+            val list = room - textsHeight(room, most = 224) - buttons - gaps
+            assertTrue(list >= end, "$list of $room")
+        }
+    }
+
+    @Test
     fun approval_rotation_background_and_a_new_process_are_no_yes() {
         line.open(first)
         val open = rig.sheet()
