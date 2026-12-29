@@ -29,6 +29,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -64,7 +65,7 @@ use crate::session::note;
 use crate::state::{PushConfig, State};
 
 /// For everything together: name lookup, connection, TLS and the answer.
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the server keeps a message for a phone it cannot reach: 12 hours, in seconds.
 const TTL: &str = "43200";
 /// The most that is ever buffered of an answer. hyper accepts no smaller limit.
@@ -166,6 +167,26 @@ impl Subscription {
             auth: decode(auth)?,
         })
     }
+
+    /// On a random topic and with keys that nobody keeps, so nobody can read what is sent there.
+    fn of_nobody(server: &Origin) -> Result<Self, PushError> {
+        let failed = |_| PushError::Encryption;
+        let random = SystemRandom::new();
+        let (mut topic, mut auth) = ([0_u8; 6], [0; SECRET_LEN]);
+        random.fill(&mut topic).map_err(failed)?;
+        random.fill(&mut auth).map_err(failed)?;
+        let key = EphemeralPrivateKey::generate(&ECDH_P256, &random).map_err(failed)?;
+        let public = key.compute_public_key().map_err(failed)?;
+        let topic: String = topic.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self {
+            endpoint: format!("{}/up{topic}?up=1", server.url()),
+            public_key: public
+                .as_ref()
+                .try_into()
+                .map_err(|_| PushError::Encryption)?,
+            auth,
+        })
+    }
 }
 
 fn decode<const N: usize>(text: &str) -> Result<[u8; N], PushError> {
@@ -191,14 +212,9 @@ impl Server {
     /// this machine trusts if there is no such file (as usual, `SSL_CERT_FILE` and `SSL_CERT_DIR` can
     /// replace those). This reads files, so call it once and keep the result.
     pub fn new(origin: &str, token: &str, ca_file: Option<&Path>) -> Result<Self> {
-        let (origin, path) =
-            Origin::parse(origin).map_err(|why| anyhow!("the address of the ntfy server {why}"))?;
+        let origin = Origin::of_server(origin)?;
         ensure!(
-            matches!(path, "" | "/"),
-            "the address of the ntfy server has more than scheme, host and port"
-        );
-        ensure!(
-            !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+            is_token(token),
             "the ntfy access token is empty or has characters that no token has"
         );
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))?;
@@ -222,16 +238,10 @@ impl Server {
         })
     }
 
-    /// [`Server::new`] for the daemon, which refuses `http` where others could read along.
+    /// [`Server::new`] for the settings of the owner, with an address that [`own_address`] accepts.
     pub(crate) fn configured(config: &PushConfig, token: &str) -> Result<Self> {
-        let server = Self::new(&config.server, token, config.ca_file.as_deref())?;
-        ensure!(
-            server.origin.https || server.origin.host.is_loopback() || config.plain_http,
-            "the address of the ntfy server is http, and not a loopback address like 127.0.0.1. The access \
-             token and the topics would cross the network in the clear. Use https. Only for a network that \
-             encrypts by itself, write \"plain_http\": true into the part `push` of config.json by hand"
-        );
-        Ok(server)
+        own_address(config)?;
+        Self::new(&config.server, token, config.ca_file.as_deref())
     }
 
     /// Encrypts `payload` for one phone and posts it, once. `Ok` means that the server took it, not
@@ -335,6 +345,73 @@ impl Server {
     }
 }
 
+/// The address of the server in the settings, in the one form that can be compared. Refuses `http` where others
+/// could read along, and the public server. No error quotes the address.
+pub(crate) fn own_address(config: &PushConfig) -> Result<String> {
+    let origin = Origin::of_server(&config.server)?;
+    ensure!(
+        !origin.host.is_public_ntfy(),
+        "the address is the one of the public ntfy server. Jack Pilot uses only your own server"
+    );
+    ensure!(
+        origin.https || origin.host.is_loopback() || config.plain_http,
+        "the address of the ntfy server is http, and not a loopback address like 127.0.0.1. The access \
+         token and the topics would cross the network in the clear. Use https. Only for a network that \
+         encrypts by itself, write \"plain_http\": true into the part `push` of config.json by hand"
+    );
+    Ok(origin.url())
+}
+
+/// Whether a server could have given this as an access token.
+pub(crate) fn is_token(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// What [`try_out`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Tried {
+    /// Server and token are right.
+    Good,
+    /// The server doesn't take the token.
+    Refused,
+    /// Why nobody can tell. It has neither the token nor the topic nor the server's address.
+    Trouble(String),
+}
+
+/// Posts one message to a random topic, to find out whether server and token are right. Nothing about a device or
+/// a session is in it, and it says nothing about whether a phone gets a push. Waits for the answer. An error is
+/// about the settings, and then nothing was sent.
+pub(crate) fn try_out(config: &PushConfig, token: &str, limit: Duration) -> Result<Tried> {
+    let mut server = Server::configured(config, token)?;
+    server.timeout = limit;
+    let try_it = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("cannot start the runtime")?;
+        let sent = runtime.block_on(async {
+            let nobody = Subscription::of_nobody(&server.origin)?;
+            server.send(&nobody, b"test").await
+        });
+        // Not by dropping it, which would wait for a name lookup that hangs.
+        runtime.shutdown_background();
+        anyhow::Ok(sent)
+    };
+    // In a thread of its own, because the caller can be in a runtime already.
+    let sent = thread::scope(|scope| scope.spawn(try_it).join());
+    let sent = sent.map_err(|_| anyhow!("the try of the ntfy server broke off"))??;
+    Ok(match sent {
+        // ntfy looks at the token first, and says 507 because nobody has subscribed to the topic.
+        Ok(()) | Err(PushError::Status(507)) => Tried::Good,
+        Err(PushError::Unauthorized) => Tried::Refused,
+        Err(PushError::Gone) => Tried::Trouble(
+            "the server does not know what to do with a message, so it may not be an ntfy server"
+                .into(),
+        ),
+        Err(e) => Tried::Trouble(reason(&e)),
+    })
+}
+
 /// Scheme, host and port, in the one form that can be compared.
 #[derive(PartialEq, Eq)]
 struct Origin {
@@ -388,6 +465,17 @@ impl Origin {
         Ok((Self { https, host, port }, path))
     }
 
+    /// For the address of a server, which has nothing after the port.
+    fn of_server(url: &str) -> Result<Self> {
+        let (origin, path) =
+            Self::parse(url).map_err(|why| anyhow!("the address of the ntfy server {why}"))?;
+        ensure!(
+            matches!(path, "" | "/"),
+            "the address of the ntfy server has more than scheme, host and port"
+        );
+        Ok(origin)
+    }
+
     /// The usual port is left out.
     fn url(&self) -> String {
         let scheme = if self.https { "https" } else { "http" };
@@ -414,6 +502,16 @@ impl Host {
             Self::Name(name) => name.parse().is_ok_and(|addr: Ipv4Addr| addr.is_loopback()),
             Self::V6(addr) => addr.is_loopback(),
         }
+    }
+
+    /// Whether it belongs to the public service of the makers of ntfy. The last two labels are compared one by one,
+    /// so that this code has the name of no public server: a search for those has to find nothing here.
+    fn is_public_ntfy(&self) -> bool {
+        let Self::Name(name) = self else {
+            return false;
+        };
+        let mut labels = name.trim_end_matches('.').rsplit('.');
+        (labels.next(), labels.next()) == (Some("sh"), Some("ntfy"))
     }
 
     fn server_name(&self) -> Result<ServerName<'static>> {
@@ -1543,6 +1641,117 @@ mod tests {
                 state.devices().forget_push(&PHONE, None).unwrap();
             }
             ntfy.until_cut(1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_gone_for_an_old_address_keeps_the_new_one() {
+        let dir = private_tempdir();
+        let (state, ntfy, keys, push, teller) = pushing(dir.path());
+        ntfy.next([ntfy::Answer::Held(410)]);
+        teller.tell(Kind::Done, 1, None);
+        ntfy.until(1);
+        // The device gives another address before the answer for the old one comes.
+        let new_keys = ntfy::Keys::new();
+        let to = push.check(&subscription(&ntfy, &new_keys)).unwrap();
+        let endpoint = to.endpoint.clone();
+        assert!(push.register(&PHONE, to).unwrap());
+        ntfy.release();
+        let got = ntfy.until(2);
+        assert_eq!(seqs(&keys, &got[..1]), [1]);
+        assert_eq!(seqs(&new_keys, &got[1..]), [1]);
+        assert!(endpoint.contains(got[1].topic()));
+        assert!(push.info(&PHONE).registered);
+        state.devices().flush().unwrap();
+        let file = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
+        assert!(file.contains(&endpoint));
+    }
+
+    fn settings(server: &str) -> PushConfig {
+        PushConfig {
+            server: server.into(),
+            ca_file: None,
+            plain_http: false,
+        }
+    }
+
+    #[test]
+    fn push_the_public_server_is_nobodys_own() {
+        // Not as one word, see `is_public_ntfy`.
+        let public = ["ntfy", "sh"].join(".");
+        let upper = public.to_uppercase();
+        for host in [
+            public.clone(),
+            format!("{public}."),
+            format!("{public}:8443"),
+            format!("eu.{public}"),
+            upper,
+        ] {
+            let mut config = settings(&format!("https://{host}"));
+            for plain_http in [false, true] {
+                config.plain_http = plain_http;
+                let error = own_address(&config).unwrap_err().to_string();
+                assert!(error.contains("your own server"), "{host}: {error}");
+                assert!(try_out(&config, TOKEN, TIMEOUT).is_err(), "{host}");
+            }
+        }
+        for own in [
+            "https://ntfy.example.internal",
+            "https://ntfy-sh.example.internal:8443",
+            "https://sh",
+            "https://ntfy",
+            "https://my-ntfy.example.sh",
+        ] {
+            assert_eq!(own_address(&settings(own)).unwrap(), own);
+        }
+    }
+
+    #[test]
+    fn push_a_try_tells_server_and_token_and_nothing_else() {
+        let ntfy = ntfy::Ntfy::open();
+        let config = settings(&ntfy.origin());
+        let status = ntfy::Answer::Status;
+        for (answer, expected) in [
+            (status(200), Tried::Good),
+            (status(202), Tried::Good),
+            (status(507), Tried::Good),
+            (status(401), Tried::Refused),
+            (status(403), Tried::Refused),
+        ] {
+            ntfy.next([answer]);
+            assert_eq!(try_out(&config, TOKEN, TIMEOUT).unwrap(), expected);
+        }
+        let moved = "HTTP/1.1 301 x\r\nLocation: http://192.0.2.10/\r\n\r\n".to_string();
+        for (answer, expected) in [
+            (status(404), "may not be an ntfy server"),
+            (status(429), "too many messages"),
+            (status(500), "status 500"),
+            (ntfy::Answer::Raw(moved), "redirect"),
+            (ntfy::Answer::Raw("hello\r\n\r\n".into()), "could not talk"),
+        ] {
+            ntfy.next([answer]);
+            let Tried::Trouble(why) = try_out(&config, TOKEN, TIMEOUT).unwrap() else {
+                panic!("without \"{expected}\"");
+            };
+            assert!(why.contains(expected), "{why}");
+            assert!(
+                !why.contains("127.0.0.1") && !why.contains("192.0.2"),
+                "{why}"
+            );
+        }
+        ntfy.next([ntfy::Answer::Held(200)]);
+        let short = Duration::from_millis(50);
+        let tried = try_out(&config, TOKEN, short).unwrap();
+        assert_eq!(tried, Tried::Trouble(PushError::TimedOut.to_string()));
+
+        let requests = ntfy.requests();
+        assert_eq!(requests.len(), 11);
+        let topics: HashSet<_> = requests.iter().map(|r| r.topic().to_string()).collect();
+        assert_eq!(topics.len(), requests.len(), "a topic was used twice");
+        let server = server(&ntfy.origin());
+        for topic in topics {
+            let endpoint = format!("{}/{topic}?up=1", ntfy.origin());
+            assert_eq!(server.topic(&endpoint), Ok(topic.as_str()));
         }
     }
 

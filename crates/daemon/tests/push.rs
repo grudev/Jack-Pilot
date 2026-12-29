@@ -308,9 +308,9 @@ async fn push_a_dead_subscription_is_forgotten_and_507_is_not_dead() {
 }
 
 const TURNS: u32 = 3;
-/// The daemon tries an event four times, and waits 31 seconds in between. If a turn waited for its two events,
-/// all turns together would need twice this time. They need a few seconds.
-const TOO_LONG: Duration = Duration::from_secs(31 * TURNS as u64);
+/// For one turn. The daemon gives up on a request after 10 seconds, so a turn that waited for a single one would need
+/// more than this. On a quiet Mac it needs a tenth of a second.
+const TOO_LONG: Duration = Duration::from_secs(9);
 
 /// Several turns with a question each, while no push gets through.
 async fn turns_go_on(server: String, ntfy: Option<Ntfy>) {
@@ -320,8 +320,8 @@ async fn turns_go_on(server: String, ntfy: Option<Ntfy>) {
     register(&setup, &keys[1], &endpoint).await;
     let mut news = Phone::control(&setup, &keys[1]).await;
     let (_, mut phone) = begin(&setup, &keys[0], "login-fix").await;
-    let began = Instant::now();
     for turn in 1..=TURNS as usize {
+        let began = Instant::now();
         phone.says("Make a file").await;
         assert_eq!(news.attention().await["kind"], "question");
         if let Some(ntfy) = &ntfy {
@@ -333,9 +333,9 @@ async fn turns_go_on(server: String, ntfy: Option<Ntfy>) {
         assert_eq!(news.attention().await["handled"], true);
         assert_eq!(news.attention().await["kind"], "done");
         phone.until_turns(turn).await;
+        let took = began.elapsed();
+        assert!(took < TOO_LONG, "turn {turn}: {took:?}");
     }
-    let took = began.elapsed();
-    assert!(took < TOO_LONG, "{took:?}");
     // Neither do requests of the device itself, on the connection that it has.
     let again = Keys::new().register(&endpoint);
     let done = news.requests(again).await;

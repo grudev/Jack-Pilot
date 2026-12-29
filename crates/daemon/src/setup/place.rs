@@ -16,7 +16,7 @@ use jack_pilot_proto::identity::write_private;
 use jack_pilot_proto::Fingerprint;
 
 use crate::admin::printable;
-use crate::cli::{self, drop_what_was_typed, find_jack_in, is_yes};
+use crate::cli::{self, ask_unseen, drop_what_was_typed, find_jack_in, is_yes};
 use crate::jack::launch;
 use crate::net::{this_machine, Present};
 use crate::service::launchd::{Agent, Status, LABEL};
@@ -100,6 +100,11 @@ pub trait Outside {
     /// Something on the disk is about to change or has just changed. A test can end the run here, as Ctrl-C
     /// could.
     fn point(&mut self, _what: &str) {}
+
+    /// As [`Self::ask`], for something secret: the terminal doesn't show what is typed. Only the push step needs it.
+    fn ask_unseen(&mut self, _question: &str) -> Result<Option<String>> {
+        bail!("nothing secret can be asked here")
+    }
 
     // Only the SSH step needs the following ones, so a pretend place can leave them out.
 
@@ -238,6 +243,14 @@ impl Place {
     /// One line without the space around it. `None` at the end of the input.
     pub fn ask_line(&mut self, question: &str) -> Result<Option<String>> {
         let answer = self.outside.ask(&format!("{} ", harmless(question)))?;
+        Ok(answer.map(|line| line.trim().to_string()))
+    }
+
+    /// [`Self::ask_line`] for something secret, which the terminal doesn't show.
+    pub fn ask_unseen(&mut self, question: &str) -> Result<Option<String>> {
+        let answer = self
+            .outside
+            .ask_unseen(&format!("{} ", harmless(question)))?;
         Ok(answer.map(|line| line.trim().to_string()))
     }
 
@@ -511,6 +524,10 @@ impl Outside for ThisMac {
             self.say("")?;
         }
         Ok((read > 0).then_some(line))
+    }
+
+    fn ask_unseen(&mut self, question: &str) -> Result<Option<String>> {
+        ask_unseen(question).map(Some)
     }
 
     fn run(&mut self, command: Command, limit: Duration) -> Result<Output> {

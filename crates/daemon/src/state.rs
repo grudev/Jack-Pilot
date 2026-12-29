@@ -289,13 +289,8 @@ impl State {
 
     /// The access token for the ntfy server. An error names the file and nothing that is in it.
     pub(crate) fn push_token(&self) -> Result<String> {
-        let mut file = self.folder.open_to_read(PUSH_TOKEN)?;
-        let mut token = String::new();
-        file.read_to_string(&mut token).with_context(|| {
-            format!("cannot read {}", self.folder.path_of(PUSH_TOKEN).display())
-        })?;
-        // An editor adds a line break.
-        Ok(token.trim_end().into())
+        let file = self.folder.open_to_read(PUSH_TOKEN)?;
+        read_push_token(file, &self.folder.path_of(PUSH_TOKEN))
     }
 }
 
@@ -435,7 +430,7 @@ impl Folder {
     /// Remove what a killed daemon left half-written. The lock is held, so no daemon is writing now.
     fn remove_leftovers(&self) -> Result<()> {
         remove_leftovers(&self.path, |name| {
-            is_leftover(name) || model::is_leftover(name)
+            is_leftover(name) || model::is_leftover(name) || is_half_a_push_token(name)
         })
     }
 }
@@ -514,6 +509,47 @@ pub(crate) fn peek_config(dir: &Path) -> Result<Config> {
     let config: Config = peek(dir, CONFIG)?.unwrap_or_default();
     config.check()?;
     Ok(config)
+}
+
+/// Where the access token for the ntfy server is, in this state folder.
+pub(crate) fn push_token_path(dir: &Path) -> PathBuf {
+    dir.join(PUSH_TOKEN)
+}
+
+/// [`State::push_token`] for who only looks, as with [`peek`]. `None` if there is no such file.
+pub(crate) fn peek_push_token(dir: &Path) -> Result<Option<String>> {
+    let Some((dir, _)) = open_dir(dir, false)? else {
+        return Ok(None);
+    };
+    let path = push_token_path(&dir);
+    let Some(file) = open_checked(&path, OpenOptions::new().read(true), 0)? else {
+        return Ok(None);
+    };
+    read_push_token(only_one_file(file, &path)?, &path).map(Some)
+}
+
+fn read_push_token(mut file: File, path: &Path) -> Result<String> {
+    let mut token = String::new();
+    file.read_to_string(&mut token)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    // An editor adds a line break.
+    Ok(token.trim_end().into())
+}
+
+/// Whether the setup left this file half-written: `push-token.tmp4242`. Not if its process still runs, because the
+/// setup can write it while a daemon starts.
+pub(crate) fn is_half_a_push_token(name: &str) -> bool {
+    let Some((PUSH_TOKEN, pid)) = name.split_once(".tmp") else {
+        return false;
+    };
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let runs = |pid: i32| {
+        // SAFETY: signal 0 is never sent, the call only looks for the process.
+        pid > 0 && pid as u32 != std::process::id() && unsafe { libc::kill(pid, 0) } == 0
+    };
+    !pid.parse().is_ok_and(runs)
 }
 
 pub(crate) fn only_one_file(file: File, path: &Path) -> Result<File> {
@@ -1147,12 +1183,17 @@ pub(crate) mod tests {
             "devices.tmp4242",
             "events.tmp7",
             "identity.tmp77",
+            // No process has this number.
+            "push-token.tmp99999999",
         ];
         let others = [
             "notes.tmp1",
             "devices.tmp",
             "devices.tmp1x",
             "devices.json.tmp1",
+            "push-token.tmp",
+            "push-token.tmp1x",
+            "push-token",
             "x",
         ];
         for name in ours.iter().chain(&others) {

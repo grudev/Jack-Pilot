@@ -1,4 +1,5 @@
-//! The checks of `doctor`, one file for each subject. A check only reads, never asks for a password, and
+//! The checks of `doctor`, one file for each subject. A check only reads (the one of the push server also sends it
+//! a message), never asks for a password, and
 //! writes no secret, no key and no path of the home folder. From `config.json` it writes the addresses to
 //! listen on and the names of the project folders. Of the model settings it writes which are missing, and
 //! never a value. What somebody else wrote goes through `printable`.
@@ -10,6 +11,7 @@ mod jack;
 mod key;
 mod macos;
 mod projects;
+mod push;
 mod remote_login;
 mod sleep;
 mod vpn;
@@ -27,6 +29,7 @@ pub(crate) use jack::{jack, model_settings};
 pub(crate) use key::key;
 pub(crate) use macos::{macos, macos_by, version_command};
 pub(crate) use projects::projects;
+pub(crate) use push::push;
 pub(crate) use remote_login::remote_login;
 pub(crate) use sleep::{minutes_until_sleep, sleep, sleep_command, ON_BATTERY, ON_POWER};
 pub(crate) use vpn::{configured, is_private, tunnels, vpn};

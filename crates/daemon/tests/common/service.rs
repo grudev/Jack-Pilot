@@ -423,6 +423,10 @@ impl Outside for Terminal {
         Ok(Some(format!("{answer}\n")))
     }
 
+    fn ask_unseen(&mut self, question: &str) -> Result<Option<String>> {
+        self.ask(question)
+    }
+
     fn run(&mut self, command: Command, limit: Duration) -> Result<Output> {
         self.note(format!("run {command:?}"));
         assert!(limit <= Duration::from_secs(20));

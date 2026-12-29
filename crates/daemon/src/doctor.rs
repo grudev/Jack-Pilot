@@ -1,7 +1,9 @@
 //! `jack-pilot doctor`: what is set up on this Mac and what is left to do. People read it, and programs and
 //! models read it as JSON.
 //!
-//! It only reads. Nothing here opens the state as the daemon does, which would create, repair and lock it.
+//! It changes nothing on this Mac. With a push server, it sends one message there, which tells nothing: see
+//! `checks/push.rs`. Everything else only reads. Nothing here opens the state as the daemon does, which would
+//! create, repair and lock it.
 //! And nothing that it writes may hold a secret, a key, anything from Jack's settings, or the name of the
 //! user: see `checks/`.
 
@@ -101,6 +103,7 @@ pub fn report(setup: &mut Setup) -> Report {
         checks::daemon(setup, daemon.is_some()),
         checks::listening(daemon, ready),
         checks::devices(&setup.state),
+        checks::push(config, &setup.state, setup.limit),
         checks::filevault(setup),
         checks::vpn(
             config.map(|c| &c.listen),

@@ -78,16 +78,25 @@ struct Told {
 /// Changes `config.json` with `edit`, if the result is valid, as [`while_stopped`] does it.
 pub(super) fn change(place: &mut Place, edit: impl FnOnce(&mut Config)) -> Result<()> {
     while_stopped(place, "config.json", |place, mut state| {
-        let mut config = state.config().clone();
-        edit(&mut config);
-        if config == *state.config() {
-            return Ok(());
-        }
-        place.point("before the change of config.json");
-        state.set_config(config)?;
-        place.point("after the change of config.json");
-        Ok(())
+        set(place, &mut state, edit)
     })
+}
+
+/// The change itself, for who has stopped the daemon already.
+pub(super) fn set(
+    place: &mut Place,
+    state: &mut State,
+    edit: impl FnOnce(&mut Config),
+) -> Result<()> {
+    let mut config = state.config().clone();
+    edit(&mut config);
+    if config == *state.config() {
+        return Ok(());
+    }
+    place.point("before the change of config.json");
+    state.set_config(config)?;
+    place.point("after the change of config.json");
+    Ok(())
 }
 
 /// Changes a file with the name `what` that a daemon reads at its start. A daemon that launchd runs is stopped
