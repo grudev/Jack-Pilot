@@ -139,6 +139,10 @@ pub mod error_code {
     pub const NOT_PENDING: &str = "not_pending";
     /// The push endpoint is not on the daemon's push server, or it is not a topic of ntfy. Nothing was stored.
     pub const BAD_ENDPOINT: &str = "bad_endpoint";
+    /// An interrupt had no effect: Jack refused it, or nothing was heard from Jack in time. As far as the
+    /// daemon knows, the turn goes on. `message` says so for a person, and what became of the request that
+    /// was open.
+    pub const CANNOT_INTERRUPT: &str = "cannot_interrupt";
 }
 
 /// Values of `by` that are not the name of a device. No device can take them: a device name never
@@ -694,9 +698,11 @@ pub enum ClientFrame {
     },
     /// A prompt. Sending the same `id` again is safe: it runs once.
     Say { id: String, text: String },
-    /// Stop the current turn. Open requests of that turn close with it. If Jack runs but no turn
-    /// does, there is nothing to do and the answer is still [`AgentFrame::Accepted`]. In a stopped
-    /// session it is [`error_code::NOT_RUNNING`].
+    /// Stop the current turn. Open requests of that turn close with it. The answer comes when the turn is
+    /// over, or with [`error_code::CANNOT_INTERRUPT`] if it goes on. That can take some seconds, and
+    /// other messages are carried out meanwhile. If Jack runs but no turn does, there is nothing to do
+    /// and the answer is still [`AgentFrame::Accepted`]. In a stopped session it is
+    /// [`error_code::NOT_RUNNING`].
     Interrupt { id: String },
     /// The answer to a [`PermissionRequest`]. It has no `author`: the daemon knows the device by the
     /// key of its connection, and ignores a name in the message.
@@ -875,7 +881,7 @@ pub enum AgentFrame {
     },
     /// The daemon did what the message with this id asks:
     /// - a prompt was handed to Jack, now or earlier;
-    /// - an interrupt was handed to Jack, or no turn was running;
+    /// - the turn that an interrupt was for is over, interrupted or not, or no turn was running;
     /// - a reply was the one that answered its request.
     Accepted {
         #[serde(rename = "ref")]
@@ -919,6 +925,11 @@ pub enum PilotMessage {
     /// Jack may have done a part of the work already.
     #[serde(rename = "pilot_turn_lost")]
     TurnLost,
+    /// Jack has begun a turn by itself, without a prompt, because work in the background has ended. It runs
+    /// until the next `result`, or until Jack ends. Comes before the first message or request of that turn.
+    /// One in which Jack says and asks nothing is seen only by its `result`, and does not have this.
+    #[serde(rename = "pilot_turn_started")]
+    TurnStarted,
     /// Jack runs now. `resumed` is false only the first time.
     #[serde(rename = "pilot_session_started")]
     SessionStarted {
@@ -956,6 +967,7 @@ impl Tagged for PilotMessage {
         &[
             "pilot_prompt",
             "pilot_turn_lost",
+            "pilot_turn_started",
             "pilot_session_started",
             "pilot_approvals_lost",
             "pilot_session_stopped",

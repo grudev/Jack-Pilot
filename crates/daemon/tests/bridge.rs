@@ -317,11 +317,12 @@ async fn bridge_interrupt_stops_a_turn() {
     std::fs::remove_file(&link).unwrap();
     assert_eq!(audited(&setup), [Value::Null; 0]);
 
-    assert_eq!(phone.interrupts().await, accepted());
+    let stop = phone.stops(&setup, 1).await;
     // Only one came to Jack.
     let stopped = json!({ "author": format!("device {DEVICE}"), "stopped": true });
     assert_eq!(interrupts(&setup, 1), [stopped]);
     setup.let_go("go");
+    assert_eq!(phone.outcome(&stop).await, accepted());
     phone.until_turns(1).await;
     let result = &phone.frames.last().unwrap()["msg"];
     assert_eq!(result["stop_reason"], "interrupted", "{result}");
@@ -367,11 +368,12 @@ async fn bridge_interrupt_without_a_turn_is_accepted() {
     // Jack takes everything on its line in order. So one that came before this one would be there too.
     phone.says("Two").await;
     phone.until_said("begun").await;
-    assert_eq!(phone.interrupts().await, accepted());
+    let stop = phone.stops(&setup, 1).await;
     let stopped = json!({ "author": format!("device {DEVICE}"), "stopped": true });
     assert_eq!(interrupts(&setup, 1), [stopped]);
     assert_eq!(audited(&setup).len(), 1);
     setup.let_go("go");
+    assert_eq!(phone.outcome(&stop).await, accepted());
     phone.until_turns(2).await;
 
     setup.ask(&["stop", &session]);
@@ -393,10 +395,11 @@ async fn bridge_a_busy_answer_to_an_interrupt_is_no_interruption() {
     let mut other = Phone::follow(&setup, &session).await;
     phone.says("One").await;
     phone.until_said("over").await;
-    assert_eq!(phone.interrupts().await, accepted());
+    let stop = phone.stops(&setup, 1).await;
     let too_late = json!({ "author": format!("device {DEVICE}"), "stopped": false });
     assert_eq!(interrupts(&setup, 1), [too_late]);
     setup.let_go("go");
+    assert_eq!(phone.outcome(&stop).await, accepted());
     phone.until_turns(1).await;
     phone.says("Two").await;
     phone.until_turns(2).await;
@@ -509,4 +512,237 @@ async fn bridge_the_end_of_the_line_is_told_once() {
     for frames in [&phone.frames, &other.frames, &late] {
         assert_eq!(approvals(frames), expected);
     }
+}
+
+/// The types of the messages in the log, after the first `result`.
+fn after_the_first_turn(setup: &Setup, session: &str) -> Vec<String> {
+    let log = setup.log(session).into_iter();
+    let kinds = log.map(|frame| {
+        let kind = frame["msg"]["type"].as_str().or(frame["type"].as_str());
+        kind.unwrap().to_string()
+    });
+    kinds.skip_while(|kind| kind != "result").skip(1).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_is_a_turn_until_its_result() {
+    // Of the first one, only the request can be seen, as with a real Jack. The last one is seen only by its
+    // result, so nobody can tell that it runs.
+    let asks = json!([{ "ask": "touch new.txt" }, { "wait": "one" }]);
+    let says = json!([{ "say": "more" }, { "say": "still" }, { "wait": "two" }]);
+    let turn = json!([{ "say": "begun" }, { "own": asks }, { "own": says }, { "own": [] }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    let request = phone.request(1).await;
+    let runs = |phone: Phone| phone.ready["running"].clone();
+    assert_eq!(runs(Phone::follow(&setup, &session).await), true);
+    assert_eq!(phone.decides(&request, "allow").await, accepted());
+    phone.resolved(&request).await;
+    assert_eq!(runs(Phone::follow(&setup, &session).await), true);
+    setup.let_go("one");
+    phone.until_said("still").await;
+    assert_eq!(runs(Phone::follow(&setup, &session).await), true);
+    setup.let_go("two");
+    phone.until_turns(4).await;
+    assert_eq!(runs(Phone::follow(&setup, &session).await), false);
+    let expected = [
+        "pilot_turn_started",
+        "permission_request",
+        "permission_resolved",
+        "result",
+        "pilot_turn_started",
+        "assistant",
+        "assistant",
+        "result",
+        "result",
+    ];
+    assert_eq!(after_the_first_turn(&setup, &session), expected);
+}
+
+/// The person sees that it was cut off, and the session goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_turn_is_known_after_a_restart_of_the_daemon() {
+    let own = json!([{ "ask": "touch new.txt" }, { "wait": "never" }]);
+    let script = json!({
+        "first": [[{ "say": "begun" }, { "own": own }]],
+        "resumed": [[{ "say": "back" }]],
+    });
+    let mut setup = Setup::new(script).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    phone.request(1).await;
+    setup.kill_daemon();
+    setup.start_daemon();
+    let is_start = |frame: &Value| frame["msg"]["type"] == "pilot_session_started";
+    setup.until_logged(&session, 2, "a start", is_start);
+    let expected = [
+        "pilot_turn_started",
+        "permission_request",
+        "permission_resolved",
+        "pilot_turn_lost",
+        "pilot_session_stopped",
+        "pilot_session_started",
+    ];
+    let kinds = after_the_first_turn(&setup, &session);
+    assert_eq!(kinds[..expected.len()], expected);
+    let mut phone = Phone::follow(&setup, &session).await;
+    assert_eq!(phone.ready["running"], false);
+    phone.says("Go on").await;
+    phone.until_said("back").await;
+    phone.until_turns(2).await;
+}
+
+/// Jack is not busy any more a moment before the end of each turn, and then it refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_refused_right_before_the_result_is_accepted() {
+    let turn = json!([{ "over": true }, { "say": "over" }, { "wait": "go" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    phone.until_said("over").await;
+    let stop = phone.stops(&setup, 1).await;
+    let refused = json!({ "author": format!("device {DEVICE}"), "stopped": false });
+    assert_eq!(interrupts(&setup, 1), [refused]);
+    setup.let_go("go");
+    assert_eq!(phone.outcome(&stop).await, accepted());
+    phone.until_turns(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_of_a_turn_that_ends_by_itself_is_not_called_interrupted() {
+    let turn = json!([{ "deaf": true }, { "say": "deaf" }, { "wait": "go" }, { "say": "after" }]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    phone.until_said("deaf").await;
+    let mut client = setup.client(&["interrupt", &session]);
+    setup.until_asked_to_stop(1);
+    let stop = phone.begin(json!({ "type": "interrupt" })).await;
+    eventually("both in the audit log", || {
+        (audited(&setup).len() == 2).then_some(())
+    });
+    setup.let_go("go");
+    assert_eq!(phone.outcome(&stop).await, accepted());
+    assert_eq!(client.end(), 0);
+    let said = text(&client.said);
+    assert_eq!(said, "The turn is over, or none was running.\n");
+    phone.until_turns(1).await;
+    let result = &phone.frames.last().unwrap()["msg"];
+    assert_eq!(result["result"], "turn 1", "{result}");
+    assert_eq!(result["stop_reason"], Value::Null, "{result}");
+    assert_eq!(
+        told(&setup, &session),
+        ["init", "deaf", "after", "end: turn 1"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_without_a_turn_claims_nothing() {
+    let mut setup = Setup::new(json!([])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    let before = setup.log(&session);
+    assert_eq!(phone.interrupts().await, accepted());
+    let mut client = setup.client(&["interrupt", &session]);
+    assert_eq!(client.end(), 0);
+    let said = text(&client.said);
+    assert_eq!(said, "The turn is over, or none was running.\n");
+    assert_eq!(setup.log(&session), before);
+    assert_eq!(audited(&setup), [Value::Null; 0]);
+
+    // Jack takes everything on its line in order. So an earlier one would be there too.
+    phone.says("Go on").await;
+    phone.until_turns(1).await;
+    assert_eq!(phone.interrupts().await, accepted());
+    assert_eq!(setup.asked_to_stop(), 0);
+}
+
+/// The turn of a prompt runs for the daemon a moment before Jack begins to work on it, and until then Jack refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_before_jack_has_begun_the_turn_can_be_sent_again() {
+    let turn = json!([
+        { "over": true }, { "say": "soon" }, { "wait": "begin" }, { "over": false }, { "say": "begun" }, { "wait": "go" },
+    ]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    // Only the stand-in says something by then. It is how the test knows that Jack refuses now.
+    phone.until_said("soon").await;
+    let refused = phone.interrupts().await;
+    assert_eq!(refused["code"], "cannot_interrupt", "{refused}");
+    let expected = "Jack did not take this stop. This turn goes on, and Jack may ask again. If it had only just \
+                    begun, another stop may work. Stopping the session ends the turn, but commands that still run \
+                    may go on.";
+    assert_eq!(refused["message"], expected);
+
+    setup.let_go("begin");
+    phone.until_said("begun").await;
+    let stop = phone.stops(&setup, 2).await;
+    let by = format!("device {DEVICE}");
+    let both = [false, true].map(|stopped| json!({ "author": by, "stopped": stopped }));
+    assert_eq!(interrupts(&setup, 2), both);
+    setup.let_go("go");
+    assert_eq!(phone.outcome(&stop).await, accepted());
+    phone.until_turns(1).await;
+    let result = &phone.frames.last().unwrap()["msg"];
+    assert_eq!(result["stop_reason"], "interrupted", "{result}");
+}
+
+/// Nobody can know then what Jack has done with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_is_refused_as_busy_if_the_line_ends_while_it_waits() {
+    let turn = json!([
+        { "deaf": true }, { "say": "deaf" }, { "wait": "end" }, { "hang_up": true }, { "wait": "go" },
+    ]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    phone.until_said("deaf").await;
+    let stop = phone.stops(&setup, 1).await;
+    setup.let_go("end");
+    let said = phone.outcome(&stop).await;
+    let text = "Jack cannot be interrupted any more until the session is resumed";
+    assert_eq!(
+        said,
+        json!({ "type": "error", "code": "busy", "message": text })
+    );
+    setup.let_go("go");
+    phone.until_turns(1).await;
+}
+
+/// Jack names no message when it refuses an interrupt. One that does is understood by that alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_that_jack_refuses_by_its_id_has_no_effect() {
+    let error = json!({ "type": "error", "code": "not_now", "ref": "interrupt", "message": "no" });
+    let turn = json!([
+        { "deaf": true }, { "say": "deaf" }, { "wait": "refuse" }, { "line": error.to_string() }, { "wait": "go" },
+    ]);
+    let mut setup = Setup::new(json!([turn])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut phone = Phone::follow(&setup, &session).await;
+    phone.says("Go on").await;
+    phone.until_said("deaf").await;
+    let stop = phone.stops(&setup, 1).await;
+    setup.let_go("refuse");
+    let said = phone.outcome(&stop).await;
+    assert_eq!(said["code"], "cannot_interrupt", "{said}");
+    let why = said["message"].as_str().unwrap();
+    assert!(why.starts_with("Jack did not take this stop."), "{why}");
+    setup.let_go("go");
+    phone.until_turns(1).await;
 }

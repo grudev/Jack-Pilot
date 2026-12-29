@@ -1534,7 +1534,13 @@ async fn client_commands_approve_deny_answer_and_interrupt() {
         assert!(errors.contains(what), "{args:?}: {errors}");
     };
 
-    let first = request(&setup, &session, 1);
+    // As the chat has it: a request is in the file a moment before anybody can answer it.
+    let request = |number: usize| {
+        let is_one = |m: &Value| m["type"].as_str().is_some_and(|t| t.ends_with("_request"));
+        let request = chat.until(number, "a request", is_one);
+        request["request_id"].as_str().unwrap().to_string()
+    };
+    let first = request(1);
     bad(&["approve", &session], 2, "required");
     bad(&["approve", &session, "all"], FAILED, "no open request");
     bad(&["answer", &session, &first, "1"], FAILED, "no question");
@@ -1549,9 +1555,9 @@ async fn client_commands_approve_deny_answer_and_interrupt() {
     let told = format!("already answered: allowed by {DEVICE}");
     bad(&["deny", &session, &first], ALREADY, &told);
 
-    let second = request(&setup, &session, 2);
+    let second = request(2);
     good(&["deny", &session, &second], &second);
-    let third = request(&setup, &session, 3);
+    let third = request(3);
     for wrong in [
         &["1"][..],
         &["1", "4"],
@@ -1564,7 +1570,7 @@ async fn client_commands_approve_deny_answer_and_interrupt() {
     }
     bad(&["approve", &session, &third], FAILED, "Nothing was sent");
     good(&["answer", &session, &third, "2", "3,1"], &third);
-    let fourth = request(&setup, &session, 4);
+    let fourth = request(4);
     good(&["answer", &session, &fourth, "--decline"], &fourth);
     let results = [
         "allowed".to_string(),
@@ -1575,13 +1581,13 @@ async fn client_commands_approve_deny_answer_and_interrupt() {
     setup.until_logged(&session, 4, "a result", is_msg("tool_result"));
     assert_eq!(outputs(&setup, &session), results);
 
-    assert_eq!(setup.ask(&["interrupt", &session])["type"], "accepted");
-    // That says that it is on its way to Jack.
-    eventually("an interrupt at Jack", || {
-        let done = std::fs::read_to_string(setup.root.join("bin/interrupts")).ok()?;
-        done.ends_with('\n').then_some(())
-    });
+    let mut stop = setup.client(&["--json", "interrupt", &session]);
+    setup.until_stops_are_done(1);
+    // It waits for the end of the turn.
+    assert!(stop.is_running());
     setup.let_go("go");
+    assert_eq!(stop.end(), 0, "{}", text(&stop.errors));
+    assert_eq!(stop.messages()[0]["type"], "accepted");
     let ended = chat.until(1, "the end of the turn", is_msg("result"));
     assert_eq!(ended["msg"]["stop_reason"], "interrupted");
     // Without a turn there is nothing to stop.
@@ -1650,4 +1656,38 @@ async fn client_listen_names_a_new_device() {
     assert_eq!(event, expected);
     // Every other command prints only its own answer.
     assert_eq!(setup.ask(&["sessions"])["result"], "sessions");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_says_that_jack_does_not_stop_its_own_turn() {
+    const WHY: &str = "Jack did not take this stop. This turn goes on, and Jack may ask again. If it had only just \
+                       begun, another stop may work. The open request was denied. Stopping the session ends the turn, but commands that still run may go on.";
+    let own = json!([{ "ask": "touch a.txt" }, { "ask": "touch b.txt" }, { "wait": "go" }]);
+    let mut setup = Setup::new(json!([[{ "say": "one" }, { "own": own }]])).await;
+    setup.pair();
+    let session = setup.start_session("login-fix");
+    let mut chat = setup.client(&["chat", &session]);
+    chat.types("Go on");
+    until(&chat.said, "[Jack goes on by itself]");
+    until(&chat.said, "touch a.txt");
+    until(&chat.errors, "May Jack use Bash for this?");
+    chat.interrupt();
+    until(&chat.errors, &format!("\n[{WHY}]\n"));
+    until(&chat.said, &format!("denied by {DEVICE}"));
+
+    // The same from a command of its own, which fails.
+    until(&chat.said, "touch b.txt");
+    let mut command = setup.client(&["interrupt", &session]);
+    assert_eq!(command.end(), FAILED);
+    assert_eq!(text(&command.said), "");
+    assert!(text(&command.errors).contains(WHY));
+
+    // The chat waits for the end of this turn, and has not called it over or interrupted before.
+    chat.close_input();
+    assert_eq!(text(&chat.said).matches("[the turn is over]").count(), 1);
+    setup.let_go("go");
+    assert_eq!(chat.end(), 0);
+    let said = text(&chat.said) + &text(&chat.errors);
+    assert_eq!(said.matches("[the turn is over]").count(), 2, "{said}");
+    assert!(!said.contains("interrupted"), "{said}");
 }

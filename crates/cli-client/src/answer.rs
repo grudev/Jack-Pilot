@@ -71,7 +71,7 @@ pub(crate) async fn interrupt(screen: Screen, client: &Client, session: &str) ->
         .await?;
     let raw = outcome(&mut link, &id).await?;
     link.close().await;
-    screen.show(&raw, "Interrupted, if a turn was running.")
+    screen.show(&raw, "The turn is over, or none was running.")
 }
 
 /// With the text for when it is done.

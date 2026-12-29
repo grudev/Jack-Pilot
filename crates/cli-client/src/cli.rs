@@ -122,6 +122,9 @@ enum Command {
     /// Stop the turn that runs when this reaches Jack, if there is one.
     /// This needs a Jack with the option `--bridge-fd`, which no released Jack has.
     ///
+    /// It waits for the end of that turn. If the turn goes on, it fails and says so. A request that was open by then
+    /// is denied, unless somebody has answered it.
+    ///
     /// That can be the turn of the next prompt already, also of one from another device. A command that has run
     /// for about 15 seconds by then may go on running, because Jack moves it to the background.
     Interrupt { session: String },

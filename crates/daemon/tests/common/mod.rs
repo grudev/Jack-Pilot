@@ -517,6 +517,27 @@ impl Setup {
         messages
     }
 
+    /// Waits until so many interrupts are on Jack's line, whatever it does with them.
+    pub fn until_asked_to_stop(&self, count: usize) {
+        eventually(&format!("{count} interrupts on Jack's line"), || {
+            (self.asked_to_stop() >= count).then_some(())
+        });
+    }
+
+    /// Waits until Jack has done what it does with so many interrupts. A turn that is let go before that ends by
+    /// itself.
+    pub fn until_stops_are_done(&self, count: usize) {
+        eventually(&format!("{count} interrupts carried out"), || {
+            let done = std::fs::read_to_string(self.root.join("bin/interrupts")).ok()?;
+            (done.matches('\n').count() >= count).then_some(())
+        });
+    }
+
+    pub fn asked_to_stop(&self) -> usize {
+        let came = std::fs::read_to_string(self.root.join("bin/came"));
+        came.unwrap_or_default().matches('\n').count()
+    }
+
     /// Waits until so many messages in the daemon's log are like this. No client is needed for it.
     pub fn until_logged(
         &self,

@@ -25,6 +25,7 @@ use tokio::sync::{watch, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::approvals::{By, Reply};
+use super::interrupt::{self, Asking, Outcome};
 use super::log::{self, note, History, Known, Writer};
 use super::process::{Failed, Process, Start, REPLACED};
 use super::project::{self, Project};
@@ -1131,24 +1132,19 @@ impl Session {
         history.hand_over(id, || slot.send(text))
     }
 
-    /// Stops the turn that runs. If none does, there is nothing to do, and `record` is not called: it writes
-    /// the entry in the audit log. `by` is the name of the device.
+    /// Stops the turn that runs, for a device. If none does, there is nothing to do, and `record` is not
+    /// called: it writes the entry in the audit log. `is_paired` is as for [`Session::answer`].
     ///
-    /// Success means that Jack was told, or that no turn ran. An interrupt names no turn: it stops the one
-    /// that runs when it reaches Jack. If the turn that was meant has just ended, that can be the turn of the
-    /// next prompt, whoever sent it. If none runs then, nothing is stopped, and nobody hears more about it.
-    /// Prompts that still wait get their turns all the same. Once begun, this goes on even if the caller stops
-    /// waiting.
-    pub async fn interrupt<F>(self: &Arc<Self>, by: String, record: F) -> Result<(), Error>
-    where
-        F: FnOnce() -> anyhow::Result<Recorded> + Send + 'static,
-    {
-        let this = self.clone();
-        let done = tokio::spawn(async move { this.interrupt_now(&by, record).await }).await;
-        done.unwrap_or_else(|e| Err(Error::new(ErrorKind::NotRecorded, e.to_string())))
-    }
-
-    async fn interrupt_now<F>(&self, by: &str, record: F) -> Result<(), Error>
+    /// Returns once Jack was told, and [`interrupt::known`] says what came of it. An interrupt names no turn: it
+    /// stops the one that runs when it reaches Jack. If the turn that was meant has just ended, that can be the
+    /// turn of the next prompt, whoever sent it. If none runs then, nothing is stopped. Prompts that still
+    /// wait get their turns all the same. Once begun, this goes on even if the caller stops waiting.
+    pub(super) async fn interrupt<F>(
+        self: &Arc<Self>,
+        device: Device,
+        is_paired: impl Fn() -> bool + Clone + Send + Sync + 'static,
+        record: F,
+    ) -> Result<Outcome, Error>
     where
         F: FnOnce() -> anyhow::Result<Recorded> + Send + 'static,
     {
@@ -1156,21 +1152,55 @@ impl Session {
         let process = process.filter(|process| process.state() != State::Stopped);
         let ended = || Error::new(ErrorKind::NotRunning, "Jack does not run");
         let process = process.ok_or_else(ended)?;
-        if !*process.history().in_turn().borrow() {
-            return Ok(());
-        }
-        let cannot = |why| Error::new(ErrorKind::CannotInterrupt(why), why);
+        let Some(turn) = process.history().turn() else {
+            return Ok(interrupt::no_turn());
+        };
         let line = process.line().ok_or_else(|| cannot(NO_LINE))?;
         if line.has_ended() {
             return Err(cannot(LINE_ENDED));
         }
+        // Before anything waits, because Jack may ask for more.
+        let open = process.approvals().asked_now();
+        let by = open.iter();
+        let by = by.map(|_| self.by(device.clone(), is_paired.clone()));
+        let by = by.collect();
+        let asking = Asking { turn, open, by };
+        let this = self.clone();
+        let name = device.name;
+        let done = tokio::spawn(async move { this.interrupt_now(&name, asking, record).await });
+        done.await
+            .unwrap_or_else(|e| Err(Error::new(ErrorKind::NotRecorded, e.to_string())))
+    }
+
+    async fn interrupt_now<F>(&self, by: &str, asking: Asking, record: F) -> Result<Outcome, Error>
+    where
+        F: FnOnce() -> anyhow::Result<Recorded> + Send + 'static,
+    {
         let recorded = blocking(move || {
             record().map_err(|e| Error::new(ErrorKind::NotRecorded, format!("{e:#}")))
         });
-        if line.interrupt(recorded.await?, Author::Device(by)) {
-            Ok(())
-        } else {
-            Err(cannot(LINE_ENDED))
+        let recorded = recorded.await?;
+        let ended = || cannot(LINE_ENDED);
+        let process = self.process.as_ref().ok_or_else(ended)?;
+        // It ended while the disk was slow, and nobody meant the next one.
+        if process.history().turn() != Some(asking.turn) {
+            return Ok(interrupt::no_turn());
+        }
+        let line = process.line().ok_or_else(ended)?;
+        let send = || line.interrupt(recorded, Author::Device(by));
+        let (history, approvals) = (process.history(), process.approvals());
+        let stops = process.stops();
+        let told = stops.stop(asking, history, approvals, ended(), send);
+        told.ok_or_else(ended)
+    }
+
+    fn by(&self, device: Device, is_paired: impl Fn() -> bool + Send + Sync + 'static) -> By {
+        By {
+            device,
+            session: (self.id.to_string(), self.name()),
+            audit: self.audit.clone(),
+            is_paired: Box::new(is_paired),
+            after_stop: false,
         }
     }
 
@@ -1185,12 +1215,7 @@ impl Session {
     ) -> Result<(), Error> {
         let ended = || Error::new(ErrorKind::NotPending, "Jack does not run");
         let process = self.process.as_ref().ok_or_else(ended)?;
-        let by = By {
-            device,
-            session: (self.id.to_string(), self.name()),
-            audit: self.audit.clone(),
-            is_paired: Box::new(is_paired),
-        };
+        let by = self.by(device, is_paired);
         process.approvals().answer(request, reply, by).await
     }
 
@@ -1215,8 +1240,8 @@ impl Session {
         end.ok().and_then(|end| end.clone()).ok_or_else(unseen)
     }
 
-    /// Whether a turn runs: true from a prompt until Jack's `result` for the last prompt it was given.
-    /// Work that a turn left in the background does not count.
+    /// Whether a turn runs: true from a prompt until Jack's `result` for the last prompt it was given, and
+    /// while Jack is in a turn that it began by itself. Work in the background does not count.
     pub fn in_turn(&self) -> watch::Receiver<bool> {
         match &self.process {
             Some(process) => process.history().in_turn(),
@@ -1251,6 +1276,10 @@ impl Claim {
     pub fn reopen(&self) {
         self.session.files().removed = false;
     }
+}
+
+fn cannot(why: &'static str) -> Error {
+    Error::new(ErrorKind::CannotInterrupt(why), why)
 }
 
 /// For what waits for the disk.

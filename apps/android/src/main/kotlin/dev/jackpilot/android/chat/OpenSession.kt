@@ -21,6 +21,7 @@ import dev.jackpilot.core.session.Scheduler
 import dev.jackpilot.core.session.SessionClient
 import dev.jackpilot.core.wire.AgentFrame
 import dev.jackpilot.core.wire.Decision
+import dev.jackpilot.core.wire.ErrorCode
 import dev.jackpilot.core.wire.PendingRequest
 import dev.jackpilot.core.wire.PermissionRequest
 import dev.jackpilot.core.wire.QuestionRequest
@@ -71,6 +72,9 @@ sealed interface ChatProblem {
 
     /** The Mac didn't pass the interrupt on. [message] is its own text. */
     data class StopRefused(val message: String) : ChatProblem
+
+    /** Jack's turn goes on. [message] is the Mac's own text, also about the request that was open. */
+    data class StopNoEffect(val message: String) : ChatProblem
 
     /** The connection broke before the Mac said anything about the interrupt. */
     data object StopUnclear : ChatProblem
@@ -611,7 +615,10 @@ class OpenSession internal constructor(
                 ReplyResult.Accepted ->
                     if (log.turnsEnded == turnAsked) asking = Interrupt.Taken
                 ReplyResult.AlreadyAnswered -> Unit
-                is ReplyResult.Failed -> trouble = ChatProblem.StopRefused(result.message)
+                is ReplyResult.Failed -> trouble = when (result.code) {
+                    ErrorCode.CANNOT_INTERRUPT -> ChatProblem.StopNoEffect(result.message)
+                    else -> ChatProblem.StopRefused(result.message)
+                }
                 ReplyResult.Unclear -> trouble = ChatProblem.StopUnclear
             }
             publish()

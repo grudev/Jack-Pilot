@@ -785,6 +785,14 @@ fn agent_frames() -> Samples<Incoming<AgentFrame>> {
             }),
         ),
         (
+            "agent_frame.error.cannot_interrupt.json",
+            Known(AgentFrame::Error {
+                code: error_code::CANNOT_INTERRUPT.into(),
+                reference: Some("i-0001".into()),
+                message: "Jack did not take this stop.".into(),
+            }),
+        ),
+        (
             "agent_frame.error.no_ref.json",
             Known(AgentFrame::Error {
                 code: error_code::PROTO_MISMATCH.into(),
@@ -812,6 +820,10 @@ fn pilot_messages() -> Samples<Incoming<PilotMessage>> {
         (
             "pilot_message.turn_lost.json",
             Known(PilotMessage::TurnLost),
+        ),
+        (
+            "pilot_message.turn_started.json",
+            Known(PilotMessage::TurnStarted),
         ),
         (
             "pilot_message.session_started.json",
@@ -986,6 +998,15 @@ fn push_messages_match_the_samples() {
 }
 
 #[test]
+fn turn_started_matches_the_sample() {
+    let messages = pilot_messages();
+    let wanted = "pilot_message.turn_started.json";
+    let (file, message) = messages.iter().find(|(file, _)| *file == wanted).unwrap();
+    assert_eq!(*message, Known(PilotMessage::TurnStarted));
+    check_pilot_message(file, message);
+}
+
+#[test]
 fn attention_messages_match_the_samples() {
     let hellos = control_hellos();
     let wanted = "control_hello.hello.last_event.json";
@@ -1123,6 +1144,7 @@ variants!(PendingRequest, pending_request, PENDING_REQUESTS, {
 variants!(PilotMessage, pilot_message, PILOT_MESSAGES, {
     PilotMessage::Prompt { .. } => "pilot_prompt",
     PilotMessage::TurnLost => "pilot_turn_lost",
+    PilotMessage::TurnStarted => "pilot_turn_started",
     PilotMessage::SessionStarted { .. } => "pilot_session_started",
     PilotMessage::ApprovalsLost => "pilot_approvals_lost",
     PilotMessage::SessionStopped { .. } => "pilot_session_stopped",

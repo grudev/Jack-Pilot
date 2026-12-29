@@ -14,6 +14,7 @@ mod bridge_tests;
 mod children;
 mod conversation;
 mod folder;
+mod interrupt;
 mod log;
 mod manager;
 mod name;
@@ -125,6 +126,8 @@ pub enum ErrorKind {
     Busy,
     /// A turn runs, and the daemon has no line to this Jack, for this reason.
     CannotInterrupt(&'static str),
+    /// A turn runs, and an interrupt did not end it.
+    NoEffect(interrupt::NoEffect),
     /// Jack skips a prompt without text and never answers it.
     EmptyPrompt,
     /// The id of a prompt is empty, too long or has control characters. Or another prompt has it, which
@@ -152,6 +155,7 @@ impl ErrorKind {
             Self::NoSuchSession => error_code::NO_SUCH_SESSION,
             Self::NotRunning => error_code::NOT_RUNNING,
             Self::NotPending => error_code::NOT_PENDING,
+            Self::NoEffect(_) => error_code::CANNOT_INTERRUPT,
             // There is no code of their own for these. After `busy` a client tries again by itself, and each
             // time a Jack would start that cannot be used.
             Self::JackNotSupported | Self::JackSilent => error_code::NOT_RUNNING,
@@ -233,6 +237,7 @@ impl fmt::Display for Error {
                 "Jack did not answer in time and was stopped. An MCP server that does not answer can be the \
                  reason."
             }
+            ErrorKind::NoEffect(why) => return why.fmt(f),
             ErrorKind::OldJackRuns => "the last Jack of this session may still be running",
             ErrorKind::BadName(why) | ErrorKind::CannotInterrupt(why) => why,
             ErrorKind::NameTaken => "another open session has this name",

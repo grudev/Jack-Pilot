@@ -12,12 +12,15 @@
 //! **Jack's own numbers never leave the daemon.** Each Jack begins them anew, and a late answer could allow
 //! another command than the one that a person saw. So each request gets an id that is never used again.
 //!
+//! **After an interrupt that had no effect** the daemon says no to what was open when it came, for the device
+//! that sent it. That is an answer like any other, so it never takes the place of one that was given.
+//!
 //! What Jack has to ask for is not decided here but at its start, see `jack/launch.rs`. The guard refuses
 //! before Jack asks, and then there is no request.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use jack_pilot_proto::wire::{
@@ -44,6 +47,10 @@ const MAX_ANSWER: usize = 512 << 10;
 pub(super) const MAX_OPEN: usize = MAX_DAEMON_FRAME - (64 << 10);
 /// How long to look where a file lies. A folder of another machine may never answer.
 const LOOK: Duration = Duration::from_secs(2);
+/// How long an interrupt waits for its no to what was open. The no gets there all the same, if it can.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// In the audit log, beside a no that nobody gave by hand.
+const AFTER_STOP: &str = "Jack was asked to stop and did not end its turn";
 
 const OF_GIT: &str = "The target belongs to git, which can run commands from there without asking.";
 const MAYBE_OF_GIT: &str = "It could not be checked whether the target belongs to git.";
@@ -66,6 +73,8 @@ pub(super) struct By {
     pub audit: Audit,
     /// Whether the device is still trusted.
     pub is_paired: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Whether this is the no after an interrupt without effect.
+    pub after_stop: bool,
 }
 
 /// The open requests of one Jack.
@@ -87,6 +96,30 @@ struct Open {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// The answer that Jack was given and has not confirmed yet.
     given: Option<Given>,
+    end: End,
+}
+
+/// Whether Jack got a yes, once the request is closed.
+type End = Arc<OnceLock<bool>>;
+
+/// A request that was open when an interrupt came.
+pub(super) struct Asked {
+    request: Arc<PendingRequest>,
+    end: End,
+}
+
+/// What became of one of those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AfterStop {
+    Denied,
+    /// Somebody has said yes, or their yes is on its way.
+    Allowed,
+    /// The same for a question: it has an answer.
+    Answered,
+    /// It was closed without a yes, and not by this.
+    Closed,
+    /// The no could not be written down, or Jack has not confirmed it.
+    Unclear,
 }
 
 struct Given {
@@ -173,6 +206,7 @@ impl Approvals {
             bytes,
             turn: Arc::default(),
             given: None,
+            end: Arc::default(),
         });
         Ok(())
     }
@@ -184,7 +218,13 @@ impl Approvals {
         let Some(at) = open.iter().position(|open| open.jacks == closed.id) else {
             return Ok(());
         };
-        let Open { request, given, .. } = open.remove(at);
+        let Open {
+            request,
+            given,
+            end,
+            ..
+        } = open.remove(at);
+        let _ = end.set(closed.yes);
         let ours = given
             .as_ref()
             .filter(|given| given.yes == closed.yes && !closed.cancelled);
@@ -242,7 +282,13 @@ impl Approvals {
             return Err("Jack refused an answer in it, and nobody can give that one again");
         };
         if is_late {
-            let Open { request, given, .. } = open.remove(at);
+            let Open {
+                request,
+                given,
+                end,
+                ..
+            } = open.remove(at);
+            let _ = end.set(false);
             self.recorder
                 .add(Entry::closed(&request, false, resolved_by::DAEMON));
             tell(given, Fate::TooLate);
@@ -260,7 +306,8 @@ impl Approvals {
         if let Some(line) = &self.line {
             line.end();
         }
-        for Open { request, .. } in open.drain(..) {
+        for Open { request, end, .. } in open.drain(..) {
+            let _ = end.set(false);
             self.recorder
                 .add(Entry::closed(&request, false, resolved_by::DAEMON));
         }
@@ -272,6 +319,44 @@ impl Approvals {
         let this = self.clone();
         let done = tokio::spawn(async move { this.answer_now(&id, &reply, by).await }).await;
         done.unwrap_or_else(|e| Err(Error::new(ErrorKind::NotRecorded, e.to_string())))
+    }
+
+    /// What waits for an answer right now.
+    pub fn asked_now(&self) -> Vec<Asked> {
+        let asked = |open: &Open| Asked {
+            request: open.request.clone(),
+            end: open.end.clone(),
+        };
+        self.open().iter().map(asked).collect()
+    }
+
+    /// Says no to a request because an interrupt had no effect. One that somebody has answered stays as it is.
+    pub async fn deny_after_stop(self: &Arc<Self>, asked: &Asked, by: By) -> AfterStop {
+        let id = id_of(&asked.request);
+        let reply = match &*asked.request {
+            PendingRequest::PermissionRequest(_) => Reply::Decision(Decision::Deny),
+            PendingRequest::QuestionRequest(_) => Reply::Declined,
+        };
+        let by = By {
+            after_stop: true,
+            ..by
+        };
+        let done = timeout(PATIENCE, self.answer(id.into(), reply, by)).await;
+        if matches!(done, Ok(Ok(()))) {
+            return AfterStop::Denied;
+        }
+        // Held for both, so that it is not closed in between.
+        let open = self.open();
+        let given = open.iter().find(|open| id_of(&open.request) == id);
+        let given = given.and_then(|open| open.given.as_ref());
+        match (asked.end.get(), given) {
+            (Some(true), _) | (None, Some(Given { yes: true, .. })) => match &*asked.request {
+                PendingRequest::PermissionRequest(_) => AfterStop::Allowed,
+                PendingRequest::QuestionRequest(_) => AfterStop::Answered,
+            },
+            (Some(false), _) => AfterStop::Closed,
+            (None, _) => AfterStop::Unclear,
+        }
     }
 
     async fn answer_now(&self, id: &str, reply: &Reply, by: By) -> Result<(), Error> {
@@ -388,11 +473,13 @@ impl By {
     ) -> Result<Recorded, Error> {
         blocking(move || {
             let (session, none) = (self.session(), BTreeMap::new());
-            let action = match &reply {
-                Reply::Decision(decision) => entry(session, &request, Some(*decision), &none),
-                Reply::Chosen(answers) => entry(session, &request, Some(Decision::Allow), answers),
-                Reply::Declined => entry(session, &request, None, &none),
+            let (decision, answers) = match &reply {
+                Reply::Decision(decision) => (Some(*decision), &none),
+                Reply::Chosen(answers) => (Some(Decision::Allow), answers),
+                Reply::Declined => (None, &none),
             };
+            let reason = self.after_stop.then_some(AFTER_STOP);
+            let action = entry(session, &request, decision, answers, reason);
             let recorded = self.audit.record(Who::device(&self.device), action);
             recorded.map_err(|e| Error::new(ErrorKind::NotRecorded, format!("{e:#}")))
         })
@@ -421,12 +508,13 @@ impl By {
     }
 }
 
-/// `None` as the decision means that a person did not want to answer.
+/// `None` as the decision means that a person did not want to answer. `reason` is only for a no.
 fn entry<'a>(
     session: audit::Session<'a>,
     request: &'a PendingRequest,
     decision: Option<Decision>,
     answers: &'a BTreeMap<String, Vec<String>>,
+    reason: Option<&'a str>,
 ) -> Action<'a> {
     match request {
         PendingRequest::PermissionRequest(asked) => {
@@ -444,6 +532,7 @@ fn entry<'a>(
                     request,
                     tool,
                     input,
+                    reason,
                 }
             }
         }
@@ -453,6 +542,7 @@ fn entry<'a>(
             questions: &asked.questions,
             declined: decision.is_none(),
             answers,
+            reason,
         },
     }
 }
@@ -471,7 +561,7 @@ pub(super) fn check(request: &PendingRequest, waiting: usize) -> (usize, Option<
     let (session, none) = (audit::Session { id: "", name: "" }, BTreeMap::new());
     let refused = if !is_readable(&text) {
         Some("it is nested too deep to be shown")
-    } else if !audit::fits(entry(session, request, None, &none), more) {
+    } else if !audit::fits(entry(session, request, None, &none, Some(AFTER_STOP)), more) {
         Some("it is too long to be recorded whole")
     } else if waiting + text.len() > MAX_OPEN {
         Some("too much waits for an answer already")

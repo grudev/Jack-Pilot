@@ -107,6 +107,7 @@ class ChatLogTest {
     private val samples: Map<String, Becomes> = mapOf(
         "agent_frame.accepted.json" to notHistory,
         "agent_frame.error.json" to notHistory,
+        "agent_frame.error.cannot_interrupt.json" to notHistory,
         "agent_frame.error.no_ref.json" to notHistory,
         "agent_frame.error.not_pending.json" to notHistory,
         "agent_frame.ready.json" to notHistory,
@@ -135,6 +136,7 @@ class ChatLogTest {
             // It comes alone here, without the 42 messages before it.
             ChatRow.TurnLost("43.0", ts(43), emptyList(), mayBeIncomplete = true),
         ),
+        "pilot_message.turn_started.json" to Becomes.Hidden("what Jack does in it has rows"),
         "pilot_message.line_dropped.json" to
             row(43, ts(43), Kind.LineDropped("too_long", 20_000_000)),
         "pilot_message.line_dropped.no_was.json" to
@@ -394,6 +396,50 @@ class ChatLogTest {
         chat.init()
         chat.lost()
         assertEquals(2, chat.log.turnsEnded)
+    }
+
+    @Test
+    fun chat_jacks_own_turn_is_a_turn() {
+        val began = """{"type":"pilot_turn_started"}"""
+        val chat = Chat()
+        chat.started()
+        chat.prompt("p-1")
+        chat.init()
+        chat.result()
+        assertFalse(chat.inTurn)
+        assertEquals(emptyList(), chat.frame(began))
+        assertTrue(chat.inTurn)
+        assertEquals(1, chat.log.turnsEnded)
+        chat.result()
+        assertFalse(chat.inTurn)
+        assertEquals(2, chat.log.turnsEnded)
+
+        // A prompt that waits behind it is not answered by its result.
+        chat.frame(began)
+        chat.prompt("p-2")
+        chat.result()
+        assertTrue(chat.inTurn)
+        chat.init()
+        chat.result()
+        assertFalse(chat.inTurn)
+        assertEquals(4, chat.log.turnsEnded)
+
+        // Nor is one lost with it that had its answer. A new Jack begins without a turn.
+        chat.frame(began)
+        val lost = assertIs<ChatRow.TurnLost>(chat.lost().single())
+        assertEquals(emptyList(), lost.prompts)
+        chat.stopped()
+        assertFalse(chat.inTurn)
+        chat.started(resumed = true)
+        assertFalse(chat.inTurn)
+
+        // The same where the Mac's word counts, because something is missing.
+        chat.gap()
+        chat.log.setInTurn(false)
+        chat.frame(began)
+        assertTrue(chat.inTurn)
+        chat.result()
+        assertFalse(chat.inTurn)
     }
 
     @Test

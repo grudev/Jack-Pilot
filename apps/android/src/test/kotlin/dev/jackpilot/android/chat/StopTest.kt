@@ -5,11 +5,17 @@ import dev.jackpilot.android.net.OnInterrupt
 import dev.jackpilot.android.ui.components.StopButton
 import dev.jackpilot.core.session.LinkState
 import dev.jackpilot.core.wire.AgentFrame
+import dev.jackpilot.core.wire.ClientFrame
+import dev.jackpilot.core.wire.ErrorCode
+import dev.jackpilot.core.wire.Incoming
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 
 /** Stop and the waiting prompts, from the button to the Mac, with the real client and core. */
 class StopTest {
@@ -195,6 +201,65 @@ class StopTest {
         phone.until("stop") { model.stop == StopButton.Stop }
         settle()
         assertEquals(4, history.interrupts.size)
+    }
+
+    /** The history's Mac, but Jack doesn't take an interrupt, and the Mac says so with [text]. */
+    private inner class Refuses(private val text: String) : WebSocketListener() {
+        private val mac = history.listener()
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val message = (ClientFrame.decode(text) as Incoming.Known).message
+            if (message is ClientFrame.Interrupt) {
+                val error = AgentFrame.Error(ErrorCode.CANNOT_INTERRUPT, message.id, this.text)
+                webSocket.send(error.encode())
+            } else {
+                mac.onMessage(webSocket, text)
+            }
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) =
+            mac.onClosing(webSocket, code, reason)
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+            mac.onFailure(webSocket, t, response)
+    }
+
+    @Test
+    fun chat_stop_that_jack_refuses_is_not_called_taken() {
+        // As long as the longest that the daemon writes, so that nothing of it is cut off.
+        val text = "Jack did not take this stop. This turn goes on, and Jack may ask again. " +
+            "If it had only just begun, another stop may work. " +
+            "The open request had a yes, so its command may run. " +
+            "Stopping the session ends the turn, but commands that still run may go on."
+        rig.sessionListener = { Refuses(text) }
+        history.started(approvals = true)
+        turn()
+        turnEnds()
+        val chat = open()
+        seen(chat)
+        assertNull(phone.onMain { model.stop })
+
+        // Jack goes on by itself: a turn like any other, with Stop.
+        history.add("""{"type":"pilot_turn_started"}""")
+        phone.until("stop") { model.stop == StopButton.Stop }
+        assertEquals(ChatItem.Working, phone.onMain { model.items.last() })
+        phone.onMain { model.stop() }
+        phone.until("refused") { model.returned.isNotEmpty() }
+        phone.onMain {
+            val card = model.returned.single()
+            assertEquals(R.string.chat_stop_no_effect to text, card.why to card.message)
+            // Nothing says that it is over, or that Jack was reached.
+            assertNull(model.turnHint)
+            assertEquals(StopButton.Stop, model.stop)
+            assertTrue(chat.inTurn)
+            assertEquals(ChatItem.Working, model.items.last())
+            model.seen(card)
+        }
+
+        // Only the result ends it.
+        turnEnds()
+        phone.until("over") { !chat.inTurn }
+        assertNull(phone.onMain { model.stop })
     }
 
     @Test

@@ -342,6 +342,9 @@ class SamplesTest {
         "agent_frame.error.not_pending.json" to Known(
             AgentFrame.Error(ErrorCode.NOT_PENDING, "a-0001", "This request was already answered."),
         ),
+        "agent_frame.error.cannot_interrupt.json" to Known(
+            AgentFrame.Error(ErrorCode.CANNOT_INTERRUPT, "i-0001", "Jack did not take this stop."),
+        ),
         "agent_frame.error.no_ref.json" to
             Known(AgentFrame.Error(ErrorCode.PROTO_MISMATCH, null, "This daemon speaks version 1.")),
         "agent_frame.unknown.json" to futureType,
@@ -368,6 +371,7 @@ class SamplesTest {
     private val pilotMessages: Samples<PilotMessage> = mapOf(
         "pilot_message.prompt.json" to Known(PilotMessage.Prompt("p-0001", "Fix the login test.")),
         "pilot_message.turn_lost.json" to Known(PilotMessage.TurnLost),
+        "pilot_message.turn_started.json" to Known(PilotMessage.TurnStarted),
         "pilot_message.session_started.json" to
             Known(PilotMessage.SessionStarted(resumed = true, approvals = true)),
         "pilot_message.session_started.no_approvals.json" to
@@ -500,6 +504,13 @@ class SamplesTest {
         for (secret in listOf("ntfy", "upAbCdEf", registerPush.publicKey, registerPush.authSecret)) {
             assertEquals(false, secret in shown, shown)
         }
+    }
+
+    @Test
+    fun turn_started_matches_the_sample() {
+        val file = "pilot_message.turn_started.json"
+        assertEquals(Known(PilotMessage.TurnStarted), pilotMessages.getValue(file))
+        checkPilotMessage(file, pilotMessages.getValue(file))
     }
 
     @Test

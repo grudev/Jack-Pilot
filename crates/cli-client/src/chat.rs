@@ -507,8 +507,13 @@ impl Chat<'_> {
                         let error = Some((code.as_str(), message.as_str()));
                         if self.interrupts.contains(reference) {
                             self.interrupts.retain(|id| id != reference);
-                            let text =
-                                format!("[nothing was interrupted: {}]", printable(&message));
+                            let why = printable(&message);
+                            // The daemon's text says all of it, also what became of the open request.
+                            let text = if code == error_code::CANNOT_INTERRUPT {
+                                format!("[{why}]")
+                            } else {
+                                format!("[nothing was interrupted: {why}]")
+                            };
                             self.screen.note(&raw, &text)?;
                             continue;
                         }
@@ -675,6 +680,8 @@ impl Chat<'_> {
                 notes.turns += 1;
                 self.waits = true;
             }
+            // Its result is one more.
+            Step::OwnTurn => notes.turns += 1,
             Step::TurnOver => notes.turns = notes.turns.saturating_sub(1),
             Step::Started => notes.stopped = false,
             Step::Stopped { requested } => {

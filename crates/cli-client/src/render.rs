@@ -22,6 +22,8 @@ pub(crate) enum Step<'a> {
     None,
     /// A prompt with this id is in the session. It gets a turn.
     Prompt(&'a str),
+    /// Jack has begun a turn by itself.
+    OwnTurn,
     TurnOver,
     Started,
     Stopped {
@@ -43,6 +45,7 @@ pub(crate) fn pilot(frame: &AgentFrame) -> Option<PilotMessage> {
 pub(crate) fn step<'a>(frame: &AgentFrame, pilot: Option<&'a PilotMessage>) -> Step<'a> {
     match pilot {
         Some(PilotMessage::Prompt { id, .. }) => Step::Prompt(id),
+        Some(PilotMessage::TurnStarted) => Step::OwnTurn,
         Some(PilotMessage::SessionStarted { .. }) => Step::Started,
         Some(PilotMessage::SessionStopped { requested }) => Step::Stopped {
             requested: *requested,
@@ -213,6 +216,7 @@ fn daemon(author: Option<&str>, message: &PilotMessage) -> Option<String> {
             format!("> [{author}] {}", paragraph(text))
         }
         PilotMessage::TurnLost => "[Jack ended in the middle of this turn]".into(),
+        PilotMessage::TurnStarted => "[Jack goes on by itself]".into(),
         PilotMessage::SessionStarted { resumed, approvals } => {
             let what = if *resumed { "goes on" } else { "started" };
             let approvals = match approvals {
@@ -350,6 +354,10 @@ mod tests {
             (
                 json!({ "type": "pilot_approvals_lost" }),
                 "[approvals and interrupts are not available any more until the session is resumed]",
+            ),
+            (
+                json!({ "type": "pilot_turn_started" }),
+                "[Jack goes on by itself]",
             ),
         ] {
             let frame = json!({ "type": "frame", "seq": 1, "ts": 1, "msg": msg });

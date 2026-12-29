@@ -482,6 +482,8 @@ internal class ChatModel(
             ChatProblem.StopNotSent -> giveBack(R.string.home_not_sent, null, null)
             is ChatProblem.StopRefused ->
                 giveBack(R.string.chat_stop_refused, shown(problem.message, MESSAGE), null)
+            is ChatProblem.StopNoEffect ->
+                giveBack(R.string.chat_stop_no_effect, shown(problem.message, MESSAGE), null)
             ChatProblem.StopUnclear -> giveBack(R.string.chat_stop_unclear, null, null)
             else -> Unit
         }

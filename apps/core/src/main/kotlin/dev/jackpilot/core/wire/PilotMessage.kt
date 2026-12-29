@@ -22,6 +22,14 @@ sealed interface PilotMessage : WireMessage {
     }
 
     /**
+     * Jack has begun a turn by itself, without a prompt. It runs until the next `result`, or until Jack ends.
+     * One in which Jack says and asks nothing is seen only by its `result`, and does not have this.
+     */
+    data object TurnStarted : PilotMessage {
+        override fun toJson() = buildJsonObject { put("type", "pilot_turn_started") }
+    }
+
+    /**
      * Jack runs now. [resumed] is false only the first time.
      *
      * @property approvals whether this Jack asks the daemon for approvals and its turns can be
@@ -80,6 +88,7 @@ sealed interface PilotMessage : WireMessage {
                 when (name) {
                     "pilot_prompt" -> Prompt(text("id"), text("text"))
                     "pilot_turn_lost" -> TurnLost
+                    "pilot_turn_started" -> TurnStarted
                     "pilot_session_started" ->
                         SessionStarted(flag("resumed"), optionalFlag("approvals"))
                     "pilot_approvals_lost" -> ApprovalsLost

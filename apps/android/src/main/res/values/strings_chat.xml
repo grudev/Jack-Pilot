@@ -70,9 +70,10 @@
 
     <string name="chat_stop">Stop</string>
     <string name="chat_stopping">Asking…</string>
-    <string name="chat_stop_taken">Your Mac took it. The turn is over once Jack says so here. A command that has run for a while may go on in the background.</string>
+    <string name="chat_stop_taken">A turn that was running is over once Jack says so here. A command that has run for a while may go on in the background.</string>
     <string name="chat_cannot_interrupt">This Jack can’t be interrupted.</string>
     <string name="chat_stop_refused">Your Mac couldn’t pass on the stop: %1$s</string>
+    <string name="chat_stop_no_effect">Stop had no effect: %1$s</string>
     <string name="chat_stop_unclear">The connection broke. Jack may have been told to stop all the same.</string>
 
     <string name="chat_not_running">Jack isn’t running in this session.</string>

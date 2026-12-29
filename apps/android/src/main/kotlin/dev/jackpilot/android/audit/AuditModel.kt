@@ -331,8 +331,13 @@ internal class AuditModel(
         )
         "prompt" -> Words(R.string.audit_prompt)
         "approved" -> Words(R.string.audit_approved)
-        "denied" -> Words(R.string.audit_denied)
-        "answered" -> Words(R.string.audit_answered)
+        // With a reason, nobody has answered by hand.
+        "denied" -> Words(
+            if (entry.reason == null) R.string.audit_denied else R.string.audit_denied_after_stop,
+        )
+        "answered" -> Words(
+            if (entry.reason == null) R.string.audit_answered else R.string.audit_denied_after_stop,
+        )
         "interrupt" -> Words(R.string.audit_interrupt)
         "revoked" -> entry.device?.let {
             val name = it.name?.let { name -> "${shown(name)} (${it.fingerprint.short})" }

@@ -270,6 +270,13 @@ impl Phone {
         self.ask(json!({ "type": "interrupt" })).await
     }
 
+    /// Sends an interrupt, and waits until so many have come to Jack since its start. Returns the id of this one.
+    pub async fn stops(&mut self, setup: &Setup, count: usize) -> String {
+        let id = self.begin(json!({ "type": "interrupt" })).await;
+        setup.until_asked_to_stop(count);
+        id
+    }
+
     /// Waits until so many messages of Jack or the daemon are like this.
     pub async fn until(&mut self, count: usize, is: impl Fn(&Value) -> bool) {
         self.until_frames(count, |frame| frame["type"] == "frame" && is(&frame["msg"]))
