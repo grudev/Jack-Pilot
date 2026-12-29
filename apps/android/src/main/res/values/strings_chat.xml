@@ -46,6 +46,8 @@
     <string name="chat_tool_denied">%1$s was denied by %2$s</string>
     <string name="chat_request_answered">A request was answered by %1$s</string>
     <string name="chat_request_denied">A request was denied by %1$s</string>
+    <string name="chat_nobody_answered">“%1$s”: nobody could answer any more</string>
+    <string name="chat_request_nobody">A request: nobody could answer any more</string>
 
     <string name="chat_turn_lost">Jack stopped in the middle of this. The answer won’t come. Jack may already have done part of the work, so look before you send it again.</string>
     <string name="chat_maybe_more">Messages are missing, so there may be more prompts than these.</string>
@@ -73,7 +75,7 @@
     <string name="chat_stop_taken">A turn that was running is over once Jack says so here. A command that has run for a while may go on in the background.</string>
     <string name="chat_cannot_interrupt">This Jack can’t be interrupted.</string>
     <string name="chat_stop_refused">Your Mac couldn’t pass on the stop: %1$s</string>
-    <string name="chat_stop_no_effect">Stop had no effect: %1$s</string>
+    <string name="chat_stop_no_effect">Stop had no effect: %1$s Jack Pilot’s README has the steps to end a command that is left: “End a command that still runs”.</string>
     <string name="chat_stop_unclear">The connection broke. Jack may have been told to stop all the same.</string>
 
     <string name="chat_not_running">Jack isn’t running in this session.</string>

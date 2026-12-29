@@ -29,7 +29,7 @@
     <string name="home_start_title">New session in %1$s</string>
     <string name="home_rename_title">Rename session</string>
     <string name="home_stop_title">Stop “%1$s”?</string>
-    <string name="home_stop_text">The session ends. A command that Jack has started may go on running on your Mac.</string>
+    <string name="home_stop_text">The session ends. A command that Jack has started may go on running on your Mac. Jack Pilot’s README has the steps to end it: “End a command that still runs”.</string>
 
     <string name="home_name">Name</string>
     <string name="home_name_lock_screen">This name appears on your lock screen.</string>

@@ -229,7 +229,7 @@ class StopTest {
         // As long as the longest that the daemon writes, so that nothing of it is cut off.
         val text = "Jack did not take this stop. This turn goes on, and Jack may ask again. " +
             "If it had only just begun, another stop may work. " +
-            "The open request had a yes, so its command may run. " +
+            "The open request had a yes, so it may still be carried out. " +
             "Stopping the session ends the turn, but commands that still run may go on."
         rig.sessionListener = { Refuses(text) }
         history.started(approvals = true)

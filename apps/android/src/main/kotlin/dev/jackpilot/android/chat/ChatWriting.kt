@@ -3,6 +3,7 @@ package dev.jackpilot.android.chat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -11,6 +12,8 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,6 +35,9 @@ import dev.jackpilot.android.ui.theme.JackPairs
 import dev.jackpilot.android.ui.theme.JackShapes
 import dev.jackpilot.android.ui.theme.JackType
 
+/** Below each card and hint, so that without any of them there is none. */
+private val Gap = 8.dp
+
 /** Below the list: what needs a word, and the field. */
 @Composable
 internal fun Writing(model: ChatModel) {
@@ -45,21 +51,8 @@ internal fun Writing(model: ChatModel) {
                 ),
             )
             .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        ApprovalBar(model.approval)
-        ResumeBar(model)
-        model.notice?.let {
-            Card {
-                Said(stringResource(it))
-                JackButton(stringResource(R.string.chat_close), model::closeNotice)
-            }
-        }
-        // One at a time, the oldest first.
-        model.returned.firstOrNull()?.let { ReturnedCard(model, it) }
-        model.fieldProblem?.let { Hint(stringResource(it)) }
-        if (model.saysGoesLater) Hint(stringResource(R.string.chat_goes_later))
-        model.turnHint?.let { Hint(stringResource(it)) }
+        AboveField { Words(model) }
         InputBar(
             value = model.field,
             onValueChange = model::write,
@@ -69,6 +62,29 @@ internal fun Writing(model: ChatModel) {
             onStop = model::stop,
         )
     }
+}
+
+/** Gets what the field below it leaves, and scrolls, so that long words never push Stop out of view. */
+@Composable
+internal fun ColumnScope.AboveField(words: @Composable () -> Unit) {
+    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { words() }
+}
+
+@Composable
+private fun Words(model: ChatModel) {
+    ApprovalBar(model.approval)
+    ResumeBar(model)
+    model.notice?.let {
+        Card {
+            Said(stringResource(it))
+            JackButton(stringResource(R.string.chat_close), model::closeNotice)
+        }
+    }
+    // One at a time, the oldest first.
+    model.returned.firstOrNull()?.let { ReturnedCard(model, it) }
+    model.fieldProblem?.let { Hint(stringResource(it)) }
+    if (model.saysGoesLater) Hint(stringResource(R.string.chat_goes_later))
+    model.turnHint?.let { Hint(stringResource(it)) }
 }
 
 /** What became of a request that is not on the sheet, and the way back to those that are open. */
@@ -134,6 +150,7 @@ private fun Card(content: @Composable () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
+            .padding(bottom = Gap)
             .background(JackPairs.Deny.container, JackShapes.Row)
             .semantics { liveRegion = LiveRegionMode.Polite }
             .padding(horizontal = 15.dp, vertical = 12.dp),
@@ -148,5 +165,10 @@ private fun Said(text: String) {
 
 @Composable
 private fun Hint(text: String) {
-    Text(text, color = JackColors.SecondaryText, style = JackType.Small)
+    Text(
+        text,
+        Modifier.padding(bottom = Gap),
+        color = JackColors.SecondaryText,
+        style = JackType.Small,
+    )
 }

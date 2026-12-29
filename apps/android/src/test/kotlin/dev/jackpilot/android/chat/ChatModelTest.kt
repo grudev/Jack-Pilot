@@ -27,6 +27,7 @@ import dev.jackpilot.core.wire.Decision
 import dev.jackpilot.core.wire.Incoming
 import dev.jackpilot.core.wire.PermissionRequest
 import dev.jackpilot.core.wire.QuestionRequest
+import dev.jackpilot.core.wire.ResolvedBy
 import dev.jackpilot.core.wire.SessionInfo
 import java.io.File
 import java.nio.file.Files
@@ -916,5 +917,28 @@ class ChatModelTest {
         session.link = LinkState.Offline(OfflineReason.Off)
         assertTrue(model.needsSession(LinkState.Connecting))
         assertFalse(model.needsSession(LinkState.Offline(OfflineReason.Off)))
+    }
+
+    @Test
+    fun chat_a_request_that_nobody_could_answer_was_denied_by_nobody() {
+        fun closed(key: String, isQuestion: Boolean?, subject: String?, by: String) =
+            note(key, ChatRow.Kind.Asked(isQuestion, subject, by, refused = true))
+        val session = StandIn()
+        session.rows = listOf(
+            closed("1.0", false, "Bash", ResolvedBy.DAEMON),
+            closed("2.0", true, "Which color?", ResolvedBy.DAEMON),
+            closed("3.0", null, null, ResolvedBy.DAEMON),
+            closed("4.0", false, "Bash", "Phone 1"),
+        )
+        val notes = model(session).seen().filterIsInstance<ChatItem.Note>()
+        assertEquals(
+            listOf(
+                R.string.chat_nobody_answered to listOf<Any>("Bash"),
+                R.string.chat_nobody_answered to listOf<Any>("Which color?"),
+                R.string.chat_request_nobody to emptyList(),
+                R.string.chat_tool_denied to listOf<Any>("Bash", "Phone 1"),
+            ),
+            notes.map { it.text to it.args },
+        )
     }
 }
