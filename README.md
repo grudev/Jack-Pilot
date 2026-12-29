@@ -202,6 +202,23 @@ No released Jack has this option. With a released one, `jack-pilot-client chat` 
 
 **A command that you approve runs as you.** It can do what you can do on this Mac. It could also let in a device of its own, or use the key of a terminal client on the same Mac, and approve later requests with it. The other paired devices would hear of the new one, but not that another program uses a key that is already paired. So approve only what you understand, and look at the list of devices now and then with `jack-pilot devices`.
 
+#### End a command that still runs
+
+An approved command can go on after its session was stopped. To end it, stop the session first. Then, in a terminal on the Mac:
+
+1. List what is left:
+
+   ```sh
+   ps -axwwo ppid,pgid,etime,command | awk '$1 == 1 && /[_]_jack_bash_/ {print $2, $3, $4}'
+   ```
+
+   Each line is a command of Jack that no Jack waits for any more. The first number is its group, and the second says how long it has run.
+2. See what it is, with the group's number in place of `<group>`: `lsof -a -g <group> -d cwd` shows the names of its programs, and the folder that they work in. Go on only if both are what you expect.
+3. End it: `kill -- -<group>`. This ends all programs of that group at once. Copy the number from the list and check it before you press Return. It is never 1: `kill -- -1` would end all your programs.
+4. Do step 1 again. The line is gone.
+
+**No line doesn't mean that nothing runs.** A program that the command itself put into the background, with `&`, may be missing from the list. `lsof -d cwd | grep <folder of the project>` shows every program that works in that folder, your own ones too. If you are sure which one it is, `kill <PID>` with the number after its name ends it.
+
 ## What doesn't work yet
 
 - **Approvals and questions:** you can't allow a shell command or answer a question. The app and the terminal client can do it, but only [with a Jack that has `--bridge-fd`](#with-a-jack-that-has---bridge-fd), and no released one has it.
